@@ -18,7 +18,7 @@ import os
 import re
 
 SERVER_NAME = "gel-blot-analyzer"
-SERVER_VERSION = "9.9.1"           # reported in serverInfo (keep in step with APP_VERSION)
+SERVER_VERSION = "9.9.2"           # reported in serverInfo (keep in step with APP_VERSION)
 SERVER_TITLE = "Gel Blot Analyzer"
 DEFAULT_PORT = 47615
 # Windows Store (MSIX) builds: App Execution Alias declared in the package manifest, so AI apps
@@ -339,7 +339,9 @@ TOOLS = [
                                                 "auto-detected. [] = no ladder."},
                 "lane_labels": {"type": "array", "items": {"type": "string"},
                                 "description": "Top label for each lane, left to right."},
-                "label_lanes": {"type": "boolean", "default": True},
+                "label_lanes": {"type": "boolean",
+                                "description": "Name the lanes MWM / L1, L2, ... Default: yes, unless the "
+                                               "user has loaded or typed their own Top Labels, which are kept."},
                 "preset": {"type": "string", "description": "Ladder preset name."},
                 "expected_lanes": {"type": "integer", "minimum": 1},
                 "lanes": {"type": "array", "items": {"type": "array", "items": {"type": "number"}},

@@ -1,4 +1,4 @@
-# Conda environment configuration for Gel Blot Analyzer (v9.3)
+# Conda environment configuration for Gel Blot Analyzer (v9.4)
 #
 # To create this environment, run:
 # > conda env create -f environment.yml

@@ -3578,7 +3578,14 @@ class AIBridge(QObject):
         # label_lanes=False means "keep the lane names the user already has". A detected
         # ladder still needs the wizard's Labels & MWM page (to mark the ladder lane and
         # place MW labels), so that page may run — but it must not rename the lanes.
-        rename_lanes = bool(a.get("label_lanes", True)) or bool(labels)
+        # Without label_lanes, Top Labels the user loaded or typed are kept (only the app's own
+        # default / earlier numbering is replaced by MWM / L1, L2, ...).
+        try:
+            _user_lbl = bool(self.win.top_labels_user_set())
+        except Exception:
+            _user_lbl = False
+        _ll = a.get("label_lanes")
+        rename_lanes = bool(labels) or (bool(_ll) if _ll is not None else not _user_lbl)
         markers = bool(a.get("label_lanes", True)) or bool(ladders)
         explicit = a.get("lanes")
         grid = (getattr(self, "_prep_memo", None) or {}).get("lane_grid")

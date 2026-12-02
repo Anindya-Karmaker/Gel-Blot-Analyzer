@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the in-app User Guide (user_guide.zip) from the Word user guide.
 
-    python build_user_guide.py ["USER_GUIDE_Gel Blot Analyzer v8.docx"] [--version 9.9.1]
+    python build_user_guide.py ["USER_GUIDE_Gel Blot Analyzer v8.docx"] [--version 9.9.2]
 
 The application's Help window (F1 / toolbar "?") reads user_guide.zip: guide.html plus
 img/*.png. Re-run this script whenever the .docx is edited, then rebuild the app (both
