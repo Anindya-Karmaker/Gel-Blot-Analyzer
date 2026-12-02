@@ -78,6 +78,7 @@ class Guide:
         self.styles = self._read_styles()
         self.numbering = self._read_numbering()
         self.num_counters = {}
+        self.num_restarted = {}     # numId -> levels whose startOverride was applied
         self.images = {}            # name -> PNG bytes
         self.img_seq = 0
         self.headings = []          # (level, anchor, text)
@@ -134,7 +135,24 @@ class Guide:
         nums = {}
         for num in n.findall(W + "num"):
             aid = wval(num.find(W + "abstractNumId"))
-            nums[num.get(W + "numId")] = {"abstract": aid, "levels": abstract.get(aid, {})}
+            levels = {k: dict(v) for k, v in abstract.get(aid, {}).items()}
+            restart = {}
+            # <w:lvlOverride><w:startOverride/> restarts the list at that level the first
+            # time this w:num is used (Word continues numbering across w:nums that share an
+            # abstractNum unless they carry a startOverride).
+            for ov in num.findall(W + "lvlOverride"):
+                il = int(ov.get(W + "ilvl") or 0)
+                so = ov.find(W + "startOverride")
+                lvl = ov.find(W + "lvl")
+                if lvl is not None:
+                    levels[il] = {
+                        "fmt": wval(lvl.find(W + "numFmt")) or levels.get(il, {}).get("fmt", "decimal"),
+                        "text": wval(lvl.find(W + "lvlText")) or levels.get(il, {}).get("text", ""),
+                        "start": int(wval(lvl.find(W + "start")) or levels.get(il, {}).get("start", 1)),
+                    }
+                if so is not None:
+                    restart[il] = int(wval(so) or 1)
+            nums[num.get(W + "numId")] = {"abstract": aid, "levels": levels, "restart": restart}
         return nums
 
     # ---------------------------------------------------------------- style helpers
@@ -188,6 +206,10 @@ class Guide:
         levels = num["levels"]
         counters = self.num_counters.setdefault(key, {})
         lv = levels.get(ilvl, {"fmt": "bullet", "text": "•", "start": 1})
+        used = self.num_restarted.setdefault(num_id, set())
+        if ilvl in num.get("restart", {}) and ilvl not in used:
+            counters[ilvl] = num["restart"][ilvl] - 1     # startOverride: begin again here
+        used.add(ilvl)
         counters[ilvl] = counters.get(ilvl, lv["start"] - 1) + 1
         for deeper in [k for k in counters if k > ilvl]:
             del counters[deeper]
