@@ -86,7 +86,7 @@ else:
 
 # Application metadata used by the splash screen.
 APP_NAME = "Gel Blot Analyzer"
-APP_VERSION = "9.9.2"
+APP_VERSION = "9.9.1"
 APP_DEVELOPER = "Anindya Karmaker"
 
 APP_GLOBAL_WINDOW_HEIGHT = 1000
@@ -37829,7 +37829,7 @@ if __name__ == "__main__":
                     return False
                 auto = [str(x).strip() for x in (getattr(self, '_auto_top_labels', None) or [])]
                 builtin = (["MWM"] + ["L%d" % k for k in range(1, 10)] + ["MWM"],
-                           ["MWM"] + ["S%d" % k for k in range(1, 10)] + ["MWM"])   # current / pre-9.9.2 default
+                           ["MWM"] + ["S%d" % k for k in range(1, 10)] + ["MWM"])   # current / pre-9.9.1 default
                 return cur != auto and cur not in builtin
 
             def update_all_labels(self):
@@ -39204,7 +39204,7 @@ if __name__ == "__main__":
                 marker_labels_data = config_data.get("marker_labels", {})
                 self.top_label = [str(label).strip() for label in marker_labels_data.get("top", []) if str(label).strip()]
                 # Labels loaded with an image are the user's, unless they were saved as the
-                # app's own numbering ("top_auto", 9.9.2+).
+                # app's own numbering ("top_auto", 9.9.1+).
                 if marker_labels_data.get("top_auto"):
                     self._auto_top_labels = list(self.top_label)
 
