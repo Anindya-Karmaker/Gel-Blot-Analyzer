@@ -1882,6 +1882,10 @@ if __name__ == "__main__":
                 "essentially flat background.",
         }
         DEFAULT_AREA_METHOD = ROLLING_BALL_METHOD
+        # Default Min Prominence of the band finder (fraction of the lane trace range). 0.05 gave
+        # the best F1 on 129 user-curated lanes from 14 gels (0.86 vs 0.36 at 0.00; 0.03 ties)
+        # and cut false ladder peaks from ~11 to ~1 per ladder (TRAINING_GELS/_tools/prominence_sweep.py).
+        DEFAULT_MIN_PROMINENCE = 0.05
 
         def gaussian_deconv_enabled(app):
             """True when the user has switched on Settings ▸ Experimental Features ▸ Gaussian
@@ -9627,7 +9631,7 @@ if __name__ == "__main__":
                     'smoothing_sigma': settings.get('smoothing_sigma', 0.0),
                     'peak_height_factor': settings.get('peak_height_factor', 0.0),
                     'peak_distance': settings.get('peak_distance', 10),
-                    'peak_prominence_factor': settings.get('peak_prominence_factor', 0.02),
+                    'peak_prominence_factor': settings.get('peak_prominence_factor', DEFAULT_MIN_PROMINENCE),
                     'min_band_width': settings.get('min_band_width', 3),
                     'area_subtraction_method': settings.get('area_subtraction_method', DEFAULT_AREA_METHOD),
                     'auto_adjust_rb_radius': settings.get('auto_adjust_rb_radius', False),
@@ -13737,7 +13741,7 @@ if __name__ == "__main__":
                 # ── Step 4: Band detection parameters ────────────────────
                 self._band_method     = self.band_settings.get('area_subtraction_method', DEFAULT_AREA_METHOD)
                 self._band_smooth     = self.band_settings.get('smoothing_sigma', 0.5)
-                self._band_prom       = self.band_settings.get('peak_prominence_factor', 0.02)
+                self._band_prom       = self.band_settings.get('peak_prominence_factor', DEFAULT_MIN_PROMINENCE)
                 # Auto Gel always starts band detection with no height floor (MW + sample
                 # lanes), even when the app carries a saved value from an earlier image.
                 self._band_height     = 0.0
@@ -16833,7 +16837,7 @@ if __name__ == "__main__":
                         'peaks': [int(p) for p, _a, _b in regions_override],
                         'peak_regions': [[int(_a), int(_b)] for _p, _a, _b in regions_override],
                         'regions_are_manual': True,
-                        'prominence': float(eff.get('peak_prominence_factor', 0.02)),
+                        'prominence': float(eff.get('peak_prominence_factor', DEFAULT_MIN_PROMINENCE)),
                         'is_inverted': bool(eff.get('is_inverted', False)),
                         'profile_len': int(lane_arr.shape[0]),
                     }}
@@ -17653,7 +17657,7 @@ if __name__ == "__main__":
                                     'peak_regions': [[int(p['fence_left']), int(p['fence_right'])]
                                                      for p in _ov],
                                     'regions_are_manual': True,
-                                    'prominence': float(_eff.get('peak_prominence_factor', 0.02)),
+                                    'prominence': float(_eff.get('peak_prominence_factor', DEFAULT_MIN_PROMINENCE)),
                                     'is_inverted': bool(_eff.get('is_inverted', False)),
                                     'profile_len': int(_ld['pil'].height),
                                 }
@@ -19592,7 +19596,7 @@ if __name__ == "__main__":
                     'rolling_ball_radius': 50,
                     'peak_height_factor': 0.0,   # no height floor by default (MW + sample lanes)
                     'peak_distance': 10,
-                    'peak_prominence_factor': 0.00,
+                    'peak_prominence_factor': DEFAULT_MIN_PROMINENCE,
                     'valley_offset_pixels': 0,  # Added to persist settings
                     'band_estimation_method': "Mean",
                     'area_subtraction_method': DEFAULT_AREA_METHOD,
