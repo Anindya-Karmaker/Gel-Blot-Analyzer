@@ -18,7 +18,7 @@ import os
 import re
 
 SERVER_NAME = "gel-blot-analyzer"
-SERVER_VERSION = "9.9.0"           # reported in serverInfo (keep in step with APP_VERSION)
+SERVER_VERSION = "9.9.1"           # reported in serverInfo (keep in step with APP_VERSION)
 SERVER_TITLE = "Gel Blot Analyzer"
 DEFAULT_PORT = 47615
 # Windows Store (MSIX) builds: App Execution Alias declared in the package manifest, so AI apps
@@ -84,12 +84,19 @@ You operate Gel Blot Analyzer, a desktop app for gel / western-blot images: mole
 (MW) ladder labels, lane labels, arrows, band densitometry and quantification. Every action
 happens live in the user's window (purple AI cursor).
 
-QUICKEST PATH ("analyze this gel"): auto_analyze_gel(path=<image file>) does everything; if it
-returns status='needs_user_input', ask the user and call it again with the answer.
+WORK INDEPENDENTLY (Full control, the default): do the whole task without stopping to ask the
+user. The tools decide uncertain points themselves (lane count, ladder, crop) and report them as
+"assumed" / "assumptions_to_report"; mention those in your final answer. Never invent sample
+amounts: without them, report the suspected standards and skip quantify_with_standards.
+
+DEFAULT PATH ("analyze / label / quantify this gel"): auto_analyze_gel(path=<image file>). It is
+the app's Auto Analyze Gel wizard and the most accurate route: it fixes polarity, straightens,
+finds the lanes (from the comb wells on a whole gel), labels the ladder and measures every band.
+Use it instead of building lanes by hand.
 
 OTHERWISE START WITH: get_status -> (open_image) -> inspect_gel. inspect_gel tells you the band
 polarity, lanes, ladder lane, real bands per lane, possible standards, the tilt of the gel, and
-QUESTIONS to ask the user. If questions_for_user is not empty, ask the user before quantifying.
+points to report (assumptions_to_report).
 If inspect_gel reports a tilt, call image_operation(operation='straighten') first, then crop.
 
 GOLDEN RULES
@@ -103,8 +110,7 @@ GOLDEN RULES
  3. "Analyze / quantify / measure this gel" = auto_analyze_gel (the app's Auto Analyze Gel
     wizard). It straightens a tilted gel, crops any whole-gel image (raw file, export or photo)
     to the lanes between the ladders, finds lanes, labels the ladder, measures every band and
-    removes noise peaks. Do NOT crop first and do NOT pass region unless the user gave one. If it returns
-    status='needs_user_input', ask the user its question and call it again with the answer.
+    removes noise peaks. Do NOT crop first and do NOT pass region unless the user gave one.
     A user's own ladder: pass ladder_values=[band sizes, top to bottom]. It removes noise peaks
     (only bands >= 5x the noise and >= 1% of the lane's strongest band are kept).
     Band fitting uses the dialog's IMPORTANT SETTINGS first: Min Prominence is tuned (one
@@ -112,8 +118,8 @@ GOLDEN RULES
     bands; peaks are only added/removed one by one where no slider value fits. To adjust by
     hand, change Min Prominence (set_control) before touching individual peaks.
  4. Standards: if inspect_gel reports a standard-series candidate (same band position, similar
-    size, different intensity), ASK the user whether those lanes are standards and their
-    amounts. Then quantify_with_standards(standards=[{lane, quantity}, ...]).
+    size, different intensity) and the user gave the amounts, call
+    quantify_with_standards(standards=[{lane, quantity}, ...]); otherwise report the candidates.
  5. RESULTS COME FROM THE EXPORTED FILE. After densitometry call export_results(path,
     format='xlsx' or 'csv'): it writes the same workbook as the results window's "Export All
     Lanes to Excel" (Summary, one sheet per lane, Standard Curve Data, Band Comparisons) and
@@ -150,12 +156,13 @@ Unsure what to do? Call get_workflow_guide(task).
 
 WORKFLOW_GUIDES = {
     "overview": [
-        "get_status; if image is null -> open_image(path).",
-        "inspect_gel(gel_type='protein'|'dna'|'rna'|'western').",
-        "Ask the user every item in questions_for_user (ladder lane? standards and amounts?).",
-        "fix_band_polarity if inspect_gel says polarity = light_bands.",
-        "Only MW labels needed -> label_mw_ladder(lane=<ladder lane>, preset=<ladder name>).",
-        "Densitometry needed -> auto_analyze_gel(densitometry=true, ladder_lanes=[...], lane_labels=[...]).",
+        "DEFAULT: auto_analyze_gel(path=<image>, preset=<ladder name>) -- the Auto Analyze Gel wizard does "
+        "polarity, straightening, lanes (comb wells on a whole gel), ladder labels and densitometry in one call.",
+        "Only labels needed -> auto_analyze_gel(densitometry=false) (lanes + MW labels); label_mw_ladder "
+        "only to relabel one ladder lane.",
+        "Work independently: do not stop to ask; report the tool's 'assumed' / 'assumptions_to_report' items "
+        "in your final answer.",
+        "inspect_gel(gel_type=...) only to read what the gel shows (polarity, lanes, standards).",
         "Standards confirmed -> quantify_with_standards(standards=[{lane: n, quantity: q}, ...]).",
         "export_results(path='.../results.xlsx' or '.csv') and quote the numbers from the returned file contents.",
         "Ratios / loading-control normalisation -> compare_bands(...); a report -> export_pdf_report(path).",
@@ -176,7 +183,7 @@ WORKFLOW_GUIDES = {
     "western_blot": [
         "Raw chemiluminescence/fluorescence exports are light on dark -> fix_band_polarity.",
         "A prestained ladder is often invisible on the chemiluminescence image: if inspect_gel finds "
-        "no ladder, ask the user for the ladder lane, or label from the colorimetric/marker image.",
+        "no ladder, say so in your answer, or label from the colorimetric/marker image.",
         "auto_analyze_gel(densitometry=true) for band intensities; normalise to a loading control with "
         "compare_bands(within_lane={target_band: <target>, reference_band: <loading control>}) - "
         "a_over_b per lane is the normalised signal - then export_results so it is in the file.",
@@ -231,7 +238,7 @@ WORKFLOW_GUIDES = {
     "standards": [
         "Standards = same protein/DNA loaded at known, different amounts (dilution series).",
         "inspect_gel lists standard_series_candidates: same band position, similar size, intensity changes.",
-        "ASK the user: 'Are lanes X-Y standards? What amount is in each lane?' Never guess amounts.",
+        "Quantify only with amounts the user gave; never guess amounts -- otherwise report the candidate lanes.",
         "Run densitometry first (auto_analyze_gel), then "
         "quantify_with_standards(standards=[{lane: 2, quantity: 50}, {lane: 3, quantity: 100}, ...], unit='ng').",
         "Use model='Power (Log-Log)' if R2 < 0.95 with 'Linear' (slightly saturating standards).",
@@ -1081,11 +1088,11 @@ _OVR = {
         "USE THIS for 'analyze / quantify / measure this gel'. Give path=<image file> (it opens the image "
         "itself) or call it after open_image. No other arguments unless the user gave values. It does "
         "everything in order: straightens a tilted gel, "
-        "crops any whole-gel image (raw file, export or photo) to the lanes between the two ladders (above "
-        "the dye front, below the wells), makes bands dark on white, finds the lanes, labels the MW "
+        "finds the lanes of a whole gel from its comb wells (no crop) or else crops the image to the lanes "
+        "between the two ladders (above the dye front, below the wells), makes bands dark on white, labels the MW "
         "ladder and measures every band (noise peaks removed). Do NOT crop the image yourself and do NOT "
-        "pass region unless the user asked for a specific area: the tool finds the lane region itself. If it returns status='needs_user_input', "
-        "ask the user the question and call it again with the answer, e.g. expected_lanes=12. If the "
+        "pass region unless the user asked for a specific area: the tool finds the lane region itself. In Full control it never stops to ask: an uncertain "
+        "lane count is estimated and reported under 'assumed' (pass expected_lanes=N to override). If the "
         "user names their own ladder sizes, pass ladder_values."),
     "label_mw_ladder": (
         "Only MW labels (no densitometry): finds the ladder bands in one lane and writes the ladder "
@@ -1131,14 +1138,13 @@ ESSENTIAL_TOOLS = ("get_status", "open_image", "inspect_gel", "auto_analyze_gel"
 ESSENTIAL_INSTRUCTIONS = """You operate Gel Blot Analyzer, a gel and western-blot analysis app, live in the user's window.
 To analyze a gel, call ONE tool:
    auto_analyze_gel(path=<the image file>)
-It opens the image and does everything: straightens and crops the gel, makes bands dark on
-white, finds lanes, labels the ladder, measures every band. If it returns
-status='needs_user_input', ask the user its question, then call auto_analyze_gel again with the
-answer (e.g. expected_lanes=12). If the user gives their own ladder sizes, add
+It opens the image and does everything: straightens the gel, makes bands dark on white, finds
+the lanes, labels the ladder, measures every band. Work independently: do not stop to ask the
+user; the tool decides uncertain points and reports them as "assumed". If the user gives their own ladder sizes, add
 ladder_values=[sizes, top to bottom] to the call.
 Then:
-- Standards: ask the user which lanes are standards and their amounts. NEVER invent amounts.
-  Then quantify_with_standards(standards=[{lane, quantity}, ...]).
+- Standards: only with amounts the user gave, quantify_with_standards(standards=[{lane, quantity}, ...]).
+  NEVER invent amounts; otherwise report the suspected standard lanes.
 - export_results(path) and report the numbers it returns; export_pdf_report(path) for a report.
 Do not invert the image yourself: polarity is measured and fixed automatically.
 Do not crop the image yourself or pass region: auto_analyze_gel crops to the lanes itself.

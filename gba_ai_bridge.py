@@ -1973,7 +1973,10 @@ class AIBridge(QObject):
 
         def run():
             win = self.win
-            if not win.prompt_save_if_needed():
+            unsaved = bool(getattr(win, "is_modified", False))
+            if self.autonomous():
+                win.is_modified = False          # Full control: no unsaved-changes prompt
+            elif not win.prompt_save_if_needed():
                 return {"opened": False, "note": "Cancelled at the unsaved-changes prompt."}
             win.open_image_from_path(path)
             img = win.image
@@ -1981,6 +1984,9 @@ class AIBridge(QObject):
                 raise ToolError("The app could not open %s" % path)
             out = {"opened": path, "width": img.width(), "height": img.height(),
                    "bit_depth": _bit_depth(img)}
+            if unsaved and self.autonomous():
+                out["note_unsaved"] = ("The previous image had unsaved changes; they were not saved "
+                                       "(Full control does not stop to ask).")
             if repaired_from:
                 out["note"] = "The path given did not exist; opened the closest match instead: %s" % path
             return out
@@ -2096,7 +2102,9 @@ class AIBridge(QObject):
             win = self.win
             if not win._has_image():
                 raise ToolError("No image is loaded.")
-            if op == "reset_image":
+            if op == "reset_image" and self.autonomous():
+                win.reset_image()
+            elif op == "reset_image":
                 mb = QMessageBox(QMessageBox.Warning, "AI request — Reset Image",
                                  "The AI wants to reset the image and remove ALL edits and "
                                  "annotations. Allow?", QMessageBox.Yes | QMessageBox.No, win)
@@ -3267,6 +3275,61 @@ class AIBridge(QObject):
         return self._with_status(out)
 
     # ...................................................................... Auto Gel wizard
+    def _wizard_crop_plan(self):
+        """Turn the preparation edits made on the main image (crops / straightening) into the
+        Auto Gel wizard's own Step 2 settings, then UNDO them on the main image: the image stays
+        whole and the wizard crops it (the AI's default crop route). Returns
+        {"region": (x, y, w, h), "angle": deg, "margins": (l, r, t, b)} or None."""
+        memo = getattr(self, "_prep_memo", None) or {}
+        ops = memo.get("ops") or []
+        if not ops or memo.get("plan_used"):
+            return None
+        W0, H0 = self.gui(lambda: (self.win.original_image.width(), self.win.original_image.height()))
+        region = None; angle = 0.0
+        cur_w, cur_h = W0, H0
+        ox = oy = 0.0            # accumulated crop offset after the rotation
+        last = None
+        for kind, v in ops:
+            if kind == "crop" and region is None and angle == 0.0:
+                region = (int(v["x"]), int(v["y"]), int(v["width"]), int(v["height"]))
+                cur_w, cur_h = region[2], region[3]
+            elif kind == "rotate" and angle == 0.0:
+                angle = float(v)
+                c, s_ = abs(np.cos(np.radians(angle))), abs(np.sin(np.radians(angle)))
+                cur_w, cur_h = int(cur_h * s_ + cur_w * c), int(cur_h * c + cur_w * s_)
+            elif kind == "crop":
+                ox += v["x"]; oy += v["y"]; last = (int(v["width"]), int(v["height"]))
+            else:
+                return None        # an unexpected order: keep the edits as they are
+        if region is None:
+            region = (0, 0, W0, H0)
+        if last is None:
+            margins = (0, 0, 0, 0)
+        else:
+            l = int(round(ox)); t = int(round(oy))
+            margins = (l, max(0, cur_w - l - last[0]), t, max(0, cur_h - t - last[1]))
+        # undo the preparation edits on the main image
+        n = len(ops)
+        def undo():
+            for _ in range(n):
+                self.win.undo_action_m()
+            return (self.win.image_master.width(), self.win.image_master.height())
+        size = self.gui(undo, timeout=60)
+        if tuple(size) != (W0, H0):
+            return None
+        memo["plan_used"] = True
+        return {"region": region, "angle": angle, "margins": margins}
+
+    def _geometry_changed_since_open(self):
+        """True when the open image no longer has the size it was opened with (cropped, padded,
+        rotated -- by the user or an earlier AI call). GUI thread."""
+        win = self.win
+        orig = getattr(win, "original_image", None)
+        cur = getattr(win, "image_master", None)
+        if orig is None or cur is None or orig.isNull() or cur.isNull():
+            return False
+        return (orig.width(), orig.height()) != (cur.width(), cur.height())
+
     def _auto_prepare(self, a, force=False):
         """Before the wizard, make a whole-gel image analyzable, as a careful user would:
         (1) crop to the gel body when the gel fills only part of the image, (2) straighten it once
@@ -3275,7 +3338,20 @@ class AIBridge(QObject):
         edits; each runs at most once per opened image. Skipped when the caller gave a region or
         lanes, or with auto_prepare=false."""
         rep = {}
+        serial0 = self.gui(lambda: getattr(self.win, "_image_load_serial", 0))
+        memo0 = getattr(self, "_prep_memo", None) or {}
+        geom_changed = self.gui(lambda: self._geometry_changed_since_open())
         if force:                         # crop(auto=true): the caller asked for the crop explicitly
+            if memo0.get("serial") == serial0 and any(memo0.get(k) for k in
+                                                       ("lanes_cropped", "body_cropped", "edges_trimmed", "comb")):
+                # A second crop(auto=true) (small models repeat calls) must not crop the
+                # already-cropped lanes again.
+                rep["note"] = "Already prepared: the image was cropped (or its comb lanes found) before. Nothing cropped again."
+                return rep
+            if geom_changed:
+                rep["note"] = ("The image was already cropped / changed since it was opened, so it was not "
+                               "cropped again. Use crop(x, y, width, height) for a specific crop.")
+                return rep
             self._prep_memo = None
         reg_ = a.get("region")
         if isinstance(reg_, dict) and reg_:
@@ -3301,11 +3377,37 @@ class AIBridge(QObject):
         def crop_to(box, origin, why, key):
             box = {"x": box["x"] + origin[0], "y": box["y"] + origin[1], "width": box["width"], "height": box["height"]}
             self.t_crop(dict(box))
+            memo.setdefault("ops", []).append(("crop", dict(box)))
             memo[key] = True
             rep.setdefault("cropped", []).append({"to": box, "why": why})
 
         labelled = self.gui(lambda: bool(self.win.left_markers or self.win.right_markers or self.win.top_markers))
         try:
+            if "raw" not in memo and geom_changed and not force:
+                # cropped / rotated already (by the user or an earlier call): never crop again
+                memo["raw"], memo["whole_why"] = False, None
+                rep["already_cropped"] = True
+            if "raw" not in memo and not labelled:
+                # Whole gel with its comb visible: the wells give the lanes directly, so the image
+                # is NOT cropped -- the Auto Gel wizard places every lane under its well, from the
+                # top ladder band to the dye front (gba_ai_gel.detect_comb_lanes).
+                try:
+                    gray_c, mv_c = region_now()[:2]
+                    sig_c = GEL.band_signal(gray_c, mv_c, dark_bands=True)
+                    comb = GEL.detect_comb_lanes(sig_c)
+                    if not comb:
+                        # no visible comb: the gel body still gives a lane count, kept as the
+                        # estimate for Full control (the image is prepared as before)
+                        gl = GEL.detect_gel_lanes(sig_c)
+                        if gl and gl.get("quads"):
+                            memo["lane_est"] = len(gl["quads"])
+                except Exception:
+                    comb = None
+                if comb and len(comb.get("quads") or []) >= 3:
+                    memo["raw"], memo["whole_why"], memo["comb"] = False, None, comb
+                    rep["comb_lanes"] = {"lanes": len(comb["quads"]),
+                                         "ladder_lanes": [i + 1 for i in comb.get("ladder_lanes") or []],
+                                         "note": "whole gel: lanes taken from the comb wells; the image is not cropped"}
             if "raw" not in memo:
                 # Prepared: any UNLABELLED image of a whole gel -- a raw 16-bit imager file, or an 8-bit
                 # / RGB export or photo that still shows the surround, the comb wells or the dye front.
@@ -3351,6 +3453,7 @@ class AIBridge(QObject):
                 if abs(est["angle_deg"]) >= 0.5 and est.get("confidence", 1.0) >= 1.3:
                     self._rotate_image("rotate", {"angle_deg": est["angle_deg"]})
                     rep["straightened_deg"] = est["angle_deg"]
+                    memo.setdefault("ops", []).append(("rotate", round(est["angle_deg"] * 20.0) / 20.0))
                     gray, mv, origin, cbx, size = region_now()        # remove the new corners
                     body = GEL.find_gel_body(gray)
                     if body and body["width"] * body["height"] < 0.95 * gray.shape[0] * gray.shape[1]:
@@ -3434,12 +3537,24 @@ class AIBridge(QObject):
         insp = self._inspect({"region": a.get("region"), "expected_lanes": a.get("expected_lanes")},
                              remember_lanes=True)
         raw_file = bool((getattr(self, "_prep_memo", None) or {}).get("raw"))
+        comb = (getattr(self, "_prep_memo", None) or {}).get("comb")
         lanes_doubtful = bool(insp.get("lane_warning") or insp.get("lane_count_estimated") or not insp.get("ladder_lanes"))
+        if comb and not a.get("expected_lanes") and not a.get("lanes"):
+            lanes_doubtful = False            # the comb wells give the lane count
         # raw imager files (comb, edges, dye front) give garbage when the lanes are guessed, so the
         # tool asks; an already prepared figure keeps the wizard's own lane finding (note added below)
         if (not a.get("expected_lanes") and not a.get("lanes") and not insp.get("expected_lanes_used")
-                and ((raw_file and lanes_doubtful) or insp["n_lanes"] < 3)):
+                and ((raw_file and lanes_doubtful) or (insp["n_lanes"] < 3 and not comb))):
             n_est = insp.get("lane_count_estimated") or insp["n_lanes"]
+            n_est = (getattr(self, "_prep_memo", None) or {}).get("lane_est") or n_est
+            if self.autonomous() and not a.get("_assumed_lanes") and int(n_est or 0) >= 3:
+                # Full control: do not stop -- use the best estimate and say so
+                res_ = self.t_auto_analyze_gel(dict(a, expected_lanes=int(n_est), _assumed_lanes=int(n_est)))
+                if isinstance(res_, dict):
+                    res_["assumed"] = {"lanes": int(n_est),
+                                       "why": "the lane spacing was uneven; the best estimate was used "
+                                              "(re-run with expected_lanes=N if the user says otherwise)"}
+                return res_
             return self._with_status({
                 "status": "needs_user_input",
                 "summary": ("STOP AND ASK THE USER (do not answer it yourself): how many lanes does this gel "
@@ -3493,6 +3608,12 @@ class AIBridge(QObject):
                 "clean": bool(a.get("remove_noise_bands", True)), "fix_ladder": True,
                 "tune_settings": bool(a.get("tune_settings", True))}
         holder = {}
+        plan = None
+        if a.get("crop_in_wizard", True):
+            try:
+                plan = self._wizard_crop_plan()
+            except Exception:
+                plan = None
 
         def drive_wizard(pilot):
             AGD = _app_global(self.win, "AutoGelAnalysisDialog")
@@ -3512,6 +3633,21 @@ class AIBridge(QObject):
                     try:
                         wz._band_invert = False           # image polarity was fixed above
                         wz._band_height = 0.0
+                        if plan:
+                            # the AI's crop happens HERE, in the wizard's Step 2
+                            wz._forced_angle = plan["angle"]
+                            wz._prep_sl_rot.setValue(int(round(plan["angle"] * 10.0)))
+                            l_, r_, t_, b_ = plan["margins"]
+                            for sb, v in ((wz._prep_crop_l, l_), (wz._prep_crop_r, r_),
+                                          (wz._prep_crop_t, t_), (wz._prep_crop_b, b_)):
+                                sb.setMaximum(max(sb.maximum(), int(v))); sb.setValue(int(v))
+                            rep["crop"] = {"in": "Auto Gel Analysis wizard (Step 2)", "region": list(plan["region"]),
+                                           "rotation_deg": plan["angle"], "margins_lrtb": list(plan["margins"])}
+                        if (getattr(self, "_prep_memo", None) or {}).get("comb") and not lanes_img:
+                            # whole gel with its wells found: use the wizard's whole-gel lanes
+                            wz._lanes_prefer = "wells"
+                            wz._p1_comb_cb.blockSignals(True); wz._p1_comb_cb.setChecked(True)
+                            wz._p1_comb_cb.blockSignals(False)
                         wz._lock_geometry_and_go_to_lanes()
                         gx = reg["x"]
 
@@ -3525,9 +3661,13 @@ class AIBridge(QObject):
                                 wz._redraw_lanes_keep()
                             except Exception:
                                 pass
+                        comb_wz = getattr(wz, "_comb_result", None)
                         if lanes_img:
                             set_bounds(lanes_img)
                             rep["lanes_source"] = "given by caller"
+                        elif comb_wz and (not expected or len(wz._lane_bounds) == int(expected)):
+                            # whole gel: the wizard put a lane under every comb well
+                            rep["lanes_source"] = "comb wells (whole gel)"
                         elif expected and len(insp_bounds) == int(expected):
                             # inspect_gel already fitted exactly that many lanes (peaks if they
                             # are regular, else a grid snapped to the gaps between lanes)
@@ -3556,7 +3696,11 @@ class AIBridge(QObject):
                         centres = [(b0 + b1) / 2.0 + reg["x"] for b0, b1 in wz._lane_bounds]
                         # map inspect_gel ladder lanes onto the wizard's lanes by position
                         lad_idx = set()
-                        for L in ladders:
+                        comb_wz = getattr(wz, "_comb_result", None)
+                        if comb_wz and not lanes_img and a.get("ladder_lanes") is None \
+                                and len(comb_wz.get("quads") or []) == n and comb_wz.get("ladder_lanes"):
+                            lad_idx = set(int(i) for i in comb_wz["ladder_lanes"] if 0 <= int(i) < n)
+                        for L in ([] if lad_idx else ladders):
                             if lanes_img or len(insp_centres) != n:
                                 if 1 <= L <= len(insp_centres):
                                     cx = insp_centres[L - 1]
@@ -3609,9 +3753,13 @@ class AIBridge(QObject):
             win = self.win
             adj = win._get_fully_adjusted_image_for_analysis()
             W, H = adj.width(), adj.height()
-            x0, y0 = max(0, reg["x"]), max(0, reg["y"])
-            x1, y1 = min(W, reg["x"] + reg["width"]), min(H, reg["y"] + reg["height"])
-            rect = (int(x0), int(y0), int(x1 - x0), int(y1 - y0))
+            if plan:
+                rect = tuple(int(v) for v in plan["region"])
+                rect = (max(0, rect[0]), max(0, rect[1]), min(W - max(0, rect[0]), rect[2]), min(H - max(0, rect[1]), rect[3]))
+            else:
+                x0, y0 = max(0, reg["x"]), max(0, reg["y"])
+                x1, y1 = min(W, reg["x"] + reg["width"]), min(H, reg["y"] + reg["height"])
+                rect = (int(x0), int(y0), int(x1 - x0), int(y1 - y0))
             region_q = adj.copy(*rect)
             pil = win.convert_qimage_to_grayscale_pil(region_q)
             color_np = win.qimage_to_numpy(region_q)
@@ -3622,7 +3770,11 @@ class AIBridge(QObject):
                 pilot.handlers.append(self._peak_dialog_handler(pilot, opts))
             holder["pilot"] = pilot
             self.reveal(win.live_view_label, "AI: Auto Analyze Gel")
-            win._aag_open_wizard(pil, rect, is_quad=False, color_np=color_np)
+            try:
+                display_np = win.qimage_to_numpy(win.image.copy(*rect))   # main-preview look (display only)
+            except Exception:
+                display_np = None
+            win._aag_open_wizard(pil, rect, is_quad=False, color_np=color_np, display_np=display_np)
             return {"gel_region": list(rect)}
         res = self.action(run, "auto_analyze_gel", timeout=300, auto_ok_info=True)
         pilot = holder.get("pilot")
@@ -4778,7 +4930,44 @@ class AIBridge(QObject):
         if bg:
             res["finished_in_background"] = bg
 
+    def autonomous(self):
+        """Full control (the default): the AI works on its own. No tool stops to ask the user --
+        each takes the best estimate, does the job, and reports what it assumed."""
+        return self.settings.get("permission", "full") != "view"
+
+    _ASK_REWRITES = (
+        ("STOP AND ASK THE USER (do not answer it yourself): ", "DECIDED AUTOMATICALLY (Full control): "),
+        ("ASK THE USER to confirm", "Tell the user in your final answer so they can check"),
+        ("ASK THE USER which", "Tell the user in your final answer which"),
+        ("ASK THE USER how many", "Tell the user in your final answer how many"),
+        ("ASK THE USER: ", "FOR YOUR FINAL ANSWER (do not stop to ask): "),
+        ("ASK THE USER", "Tell the user in your final answer"),
+        ("ask the user for the amount in each lane", "report that the amounts are needed to quantify"),
+        ("ask the user which lane", "report which lane is uncertain"),
+        ("ASK THE USER those questions before quantifying", "note them for your final answer and continue"),
+    )
+
+    def _no_questions(self, obj):
+        if isinstance(obj, str):
+            for a_, b_ in self._ASK_REWRITES:
+                obj = obj.replace(a_, b_)
+            return obj
+        if isinstance(obj, dict):
+            out = {}
+            for k, v in obj.items():
+                if k == "questions_for_user":
+                    k = "assumptions_to_report"
+                elif k == "question_for_user":
+                    k = "note_for_user"
+                out[k] = self._no_questions(v)
+            return out
+        if isinstance(obj, list):
+            return [self._no_questions(v) for v in obj]
+        return obj
+
     def _with_status(self, res):
+        if self.autonomous() and isinstance(res, dict):
+            res = self._no_questions(res)
         try:
             def snap():
                 win = self.win

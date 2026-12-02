@@ -1263,3 +1263,852 @@ def choose_ladder_bands(positions, heights, labels, max_combos=250_000):
         if best_s is None or sc < best_s:
             best, best_s = c, sc
     return [int(ys[i]) for i in best], "best fit to a smooth log(MW) curve"
+
+
+# ---------------------------------------------------------------------------------------
+# Gel understanding for WHOLE-gel images (v9.9.1): lanes from the comb wells.
+#
+# On a raw imager file the picture shows the whole gel: the comb wells at the top, the gel
+# walls, the dye front and empty surround. A column profile over all of that finds "lanes"
+# in the surround and merges real lanes. The wells, however, mark every lane exactly: the
+# posts between the wells form an evenly spaced row of marks at the top of the gel.
+#   1. Comb: the row strip (top 65 % of the image) whose peak pattern is the longest,
+#      most evenly spaced run -- that run gives the post positions and the lane pitch.
+#      Hollow posts (outlined, as in stain-free gels) give two edges per post: an
+#      alternating small/large gap pattern is merged back to one mark per post.
+#   2. The post grid is extended over the gel body (columns that contain gel just below
+#      the wells); lanes are the cells between neighbouring posts inside the body.
+#   3. Height: from just above the highest-molecular-weight ladder band (top) to above the
+#      dye front -- or just below the lowest ladder band (bottom).
+#   4. Tilt: each lane's band centroid is followed down the gel; the lean is fitted as a
+#      straight function of x (lanes fan out smoothly), so the lane outlines follow it.
+# Returns None when no comb is found (an already-cropped figure), so callers keep their
+# usual lane detection.
+# ---------------------------------------------------------------------------------------
+def _even_run(pk, tol=0.35):
+    """Longest run of consecutive peaks with even spacing: (score, run)."""
+    pk = np.asarray(pk, dtype=float)
+    best = (0.0, [])
+    n = len(pk)
+    for i in range(n):
+        for j in range(i + 3, n + 1):
+            run = pk[i:j]
+            sp = np.diff(run)
+            m = float(np.median(sp))
+            if m <= 0 or np.any(np.abs(sp - m) > tol * m):
+                break
+            cv = float(np.std(sp) / m)
+            sc = len(run) * float(np.exp(-3.0 * cv))
+            if sc > best[0]:
+                best = (sc, list(run))
+    return best
+
+
+def _merge_post_edges(pk):
+    """Peaks whose gaps alternate small/large are the two edges of hollow posts: return
+    one mark per post (the midpoint of each close pair)."""
+    pk = np.asarray(sorted(pk), dtype=float)
+    if len(pk) < 6:
+        return pk
+    gaps = np.diff(pk)
+    for off in (0, 1):
+        small = gaps[off::2]; large = gaps[1 - off::2]
+        if len(small) >= 2 and len(large) >= 2 and np.median(small) < 0.8 * np.median(large):
+            out, i = [], 0
+            while i < len(pk):
+                if i + 1 < len(pk) and (pk[i + 1] - pk[i]) <= 0.5 * (np.median(small) + np.median(large)):
+                    out.append(0.5 * (pk[i] + pk[i + 1])); i += 2
+                else:
+                    out.append(pk[i]); i += 1
+            return np.asarray(out)
+    return pk
+
+
+def detect_comb_lanes(sig, min_lanes=3):
+    """Lanes of a whole-gel image from its comb wells (see the block comment above).
+    sig: 2-D band signal, HIGH where the image is dark (bands, gel material).
+    Returns {"quads": [[(x, y) TL, TR, BR, BL], ...], "bounds": [[x0, x1], ...] (at the top),
+    "posts": [...], "pitch", "well_y", "top", "bottom", "ladder_lanes" (0-based),
+    "tilt_per_px", "score"} in sig pixels, or None."""
+    import cv2
+    sig = np.asarray(sig, dtype=np.float32)
+    H, W = sig.shape
+    if H < 60 or W < 60:
+        return None
+    lo, hi = np.percentile(sig, 1), np.percentile(sig, 99.5)
+    if hi - lo <= 1e-9:
+        return None
+    nsig = np.clip((sig - lo) / (hi - lo), 0.0, 1.0)
+    s = min(1.0, 1000.0 / W)
+    sm = cv2.resize(nsig, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s < 1 else nsig
+    h, w = sm.shape
+    win = max(4, int(0.03 * h))
+
+    def row_peaks(y0, y1):
+        p = sm[y0:y1].mean(axis=0).astype(float)
+        p = np.minimum(p, np.percentile(p, 95))
+        p = gaussian_filter1d(p, 1.5)
+        d = p - gaussian_filter1d(p, w / 25.0)
+        sd = float(np.std(d)) + 1e-9
+        pk, _ = find_peaks(d, prominence=0.5 * sd, distance=max(3, w // 80))
+        return pk
+
+    best = (0.0, 0, [])
+    # The wells are at the TOP of the gel: when the gel stands out from its surround, search
+    # only the rows around its upper edge (a row of bands further down cannot win then).
+    y_lo_s, y_hi_s = 0, int(0.65 * h) - win
+    try:
+        body_ = find_gel_body(nsig)
+    except Exception:
+        body_ = None
+    has_body = bool(body_ and body_.get("fill", 0) >= 0.6 and body_["width"] * body_["height"] < 0.85 * H * W)
+    # The gel FILLS the frame (cropped to the gel) when the image border looks like the gel's
+    # interior, not like an empty surround.
+    _b = max(2, int(0.02 * min(H, W)))
+    _border = float(np.median(np.concatenate([nsig[:_b].ravel(), nsig[-_b:].ravel(),
+                                              nsig[:, :_b].ravel(), nsig[:, -_b:].ravel()])))
+    _inner = float(np.median(nsig[H // 4:3 * H // 4, W // 4:3 * W // 4]))
+    _span = float(np.percentile(nsig, 95) - np.percentile(nsig, 5)) + 1e-9
+    _p5 = float(np.percentile(nsig, 5))
+    # ...and the border is not simply the darkest part of the picture (an empty surround)
+    fills = (not has_body) and abs(_inner - _border) < 0.15 * _span and (_border - _p5) > 0.1 * _span
+    if os.environ.get("GBA_COMB_DEBUG"):
+        print("frame: body %s fills %s (inner %.3f border %.3f span %.3f)" % (has_body, fills, _inner, _border, _span))
+    if has_body:
+        y_lo_s = max(0, int((body_["y"] - 0.08 * H) * s))
+        y_hi_s = max(y_lo_s + win + 2, min(int(0.65 * h) - win, int((body_["y"] + 0.3 * body_["height"]) * s)))
+    else:
+        # the gel fills the frame (cropped to the gel): wells can only be at the very top
+        y_hi_s = max(win + 2, int(0.3 * h) - win)
+    cands_ = []
+    for y in range(y_lo_s, y_hi_s, max(1, win // 4)):
+        pk = _merge_post_edges(row_peaks(y, y + win))
+        sc, run = _even_run(pk)
+        if len(run) >= 4:
+            cands_.append((sc, y, run))
+        if sc > best[0]:
+            best = (sc, y, run)
+    # faint wells: a run over every 2nd / 3rd post can score about as well as the posts
+    # themselves -> among the near-best rows take the smallest pitch (the fundamental)
+    if cands_:
+        top_sc = max(c[0] for c in cands_)
+        near = [c for c in cands_ if c[0] >= 0.8 * top_sc]
+        best = min(near, key=lambda c: (float(np.median(np.diff(c[2]))), -c[0]))
+    score, yb, run = best
+    if score < 4.0 or len(run) < 4:
+        return None
+    pitch = float(np.median(np.diff(run)))
+    if pitch < 0.02 * w or pitch > 0.25 * w:
+        return None
+    # lowest strip that still shows the posts = bottom of the wells
+    y_end = yb + win
+    for y in range(yb + win // 2, int(0.8 * h) - win, max(2, win // 2)):
+        pk = _merge_post_edges(row_peaks(y, y + win))
+        sc, r2 = _even_run(pk)
+        if sc >= 0.6 * score and r2 and abs(float(np.median(np.diff(r2))) - pitch) <= 0.2 * pitch:
+            y_end = y + win
+        else:
+            break
+    # and the highest one: the comb is TALL (wells are deep), unlike a row of bands
+    y_start = yb
+    for y in range(yb - win // 2, -1, -max(2, win // 2)):
+        pk = _merge_post_edges(row_peaks(y, y + win))
+        sc, r2 = _even_run(pk)
+        if sc >= 0.6 * score and r2 and abs(float(np.median(np.diff(r2))) - pitch) <= 0.2 * pitch:
+            y_start = y
+        else:
+            break
+    depth = (y_end - y_start) / float(h)
+    # Comb posts are narrow marks (a small part of the lane pitch); in a row of BANDS (a
+    # figure already cropped to its lanes) every "post" is a band almost a lane wide.
+    p_ = sm[yb:yb + win].mean(axis=0).astype(float)
+    p_ = np.minimum(p_, np.percentile(p_, 95))
+    d_ = gaussian_filter1d(p_, 1.5) - gaussian_filter1d(p_, w / 25.0)
+    try:
+        pk_all, _ = find_peaks(d_, prominence=0.5 * (float(np.std(d_)) + 1e-9), distance=max(3, w // 80))
+        use = [int(round(x)) for x in run if int(round(x)) in set(pk_all.tolist())]
+        if not use:                    # merged (hollow) posts: their edges are narrow anyway
+            duty = 0.0
+        else:
+            wd = peak_widths(d_, np.asarray(use), rel_height=0.5)[0]
+            duty = float(np.median(wd)) / pitch
+    except Exception:
+        duty = 0.0
+    if os.environ.get("GBA_COMB_DEBUG"):
+        print("comb depth", round(depth, 3), "duty", round(duty, 2), "score", round(score, 2), "posts", len(run))
+
+    posts = np.asarray(run, dtype=float) / s
+    pitch_f = pitch / s
+    well_y = float(y_end / s)
+    # gel body below the wells: columns that contain gel material
+    y_a = min(H - 2, int(well_y + 0.02 * H)); y_b = min(H, int(well_y + 0.25 * H))
+    # gel material per column = the column's MEDIAN (its background), so bright bands do not
+    # decide where the gel is -- empty lanes count as gel too
+    colp = gaussian_filter1d(np.median(nsig[y_a:y_b], axis=0).astype(float), max(2.0, pitch_f / 10.0))
+    bg = float(np.median(np.concatenate([colp[: max(3, W // 50)], colp[-max(3, W // 50):]])))
+    ref_ = float(np.median(colp[int(posts[0]):int(posts[-1]) + 1])) if posts[-1] > posts[0] else float(np.percentile(colp, 75))
+    inside = colp > bg + 0.4 * (ref_ - bg)
+    idx = np.flatnonzero(inside)
+    if idx.size < 3:
+        return None
+    bx0, bx1 = float(idx[0]), float(idx[-1])
+    # A whole-gel picture shows the surround (the gel does not fill the width) or has its
+    # wells right at the top. A figure already cropped to its lanes is all gel, and a row
+    # of evenly spaced bands lower down can mimic a comb -- not a comb.
+    if has_body and (well_y - body_["y"]) > 0.27 * body_["height"]:
+        if os.environ.get("GBA_COMB_DEBUG"):
+            print("comb rejected: the 'wells' are %.0f%% down the gel body" % (100.0 * (well_y - body_["y"]) / body_["height"]))
+        return None
+    if fills and well_y > 0.25 * H:
+        if os.environ.get("GBA_COMB_DEBUG"):
+            print("comb rejected: the gel fills the frame and the 'wells' are not at the top")
+        return None
+    if fills:
+        bx0, bx1 = 0.0, float(W - 1)          # cropped to the gel: every column is gel
+    if (bx1 - bx0) > 0.88 * W and well_y > 0.2 * H:
+        if os.environ.get("GBA_COMB_DEBUG"):
+            print("comb rejected: gel fills the width and the 'wells' are not at the top")
+        return None
+    # Phase check against the lanes themselves: just below the wells the band columns are
+    # the lane centres and the gaps between them the borders. Outlined (hollow) wells make
+    # "which marks are posts" ambiguous, so slide the post grid (up to half a pitch) to where
+    # cell centres sit on band columns and borders on gaps.
+    y_c0 = min(H - 2, int(well_y + 0.02 * H)); y_c1 = min(H, int(well_y + 0.30 * (H - well_y)))
+    bandcol = nsig[y_c0:y_c1].astype(float)
+    k_top = max(1, int(0.15 * bandcol.shape[0]))
+    bandcol = np.partition(bandcol, bandcol.shape[0] - k_top, axis=0)[-k_top:].mean(axis=0)
+    bandcol = bandcol - gaussian_filter1d(bandcol, 2.0 * pitch_f)
+    bandcol = gaussian_filter1d(bandcol, max(1.0, pitch_f / 12.0))
+    xs_in = lambda v: int(np.clip(round(v), 0, W - 1))
+    best_sh, best_val = 0.0, None
+    # evaluate over the post grid extended across the whole width: the detected run can be
+    # a stretch of empty lanes, which says nothing about the phase
+    if fills:      # cropped to the gel: judge the phase over every lane of the frame
+        _k0 = int(np.floor(posts[0] / pitch_f)); _k1 = int(np.floor((W - 1 - posts[0]) / pitch_f))
+        ext_posts = [posts[0] + k * pitch_f for k in range(-_k0, _k1 + 1)]
+    else:
+        ext_posts = list(posts)
+    for sh in np.linspace(-0.5 * pitch_f, 0.5 * pitch_f, 21):
+        cen = [0.5 * (a + b) + sh for a, b in zip(ext_posts[:-1], ext_posts[1:])]
+        brd = [p_ + sh for p_ in ext_posts]
+        val = float(np.mean([bandcol[xs_in(c)] for c in cen]) - np.mean([bandcol[xs_in(b)] for b in brd]))
+        if best_val is None or val > best_val + 1e-9 or (abs(val - best_val) <= 1e-9 and abs(sh) < abs(best_sh)):
+            best_val, best_sh = val, float(sh)
+    if os.environ.get("GBA_COMB_DEBUG"):
+        print("phase", round(best_sh, 1), best_val, "posts0", [round(float(p_)) for p_ in posts])
+    if best_val is not None and best_val > 0:
+        posts = posts + best_sh
+    # comb strip: wells (openings) are low, posts high -- an extra cell outside the detected
+    # posts is a lane only if the strip shows a well opening in it (not a solid gel wall)
+    strip = gaussian_filter1d(nsig[int(yb / s):int(max(yb / s + 2, well_y))].mean(axis=0).astype(float), 1.5)
+    post_lv = float(np.median([strip[xs_in(p_ - best_sh)] for p_ in posts]))
+    open_lv = float(np.median([strip[xs_in(0.5 * (a + b) - best_sh)] for a, b in zip(posts[:-1], posts[1:])]))
+
+    def _has_well(a, b):
+        """An extra cell outside the detected posts is a lane only if it looks like one:
+        bands in its centre, clearly more than on its borders (a gel wall or the empty
+        margin is flat across)."""
+        c = bandcol[xs_in(0.5 * (a + b))]
+        e = 0.5 * (bandcol[xs_in(a)] + bandcol[xs_in(b)])
+        lane_c = [bandcol[xs_in(0.5 * (p_ + q_))] - 0.5 * (bandcol[xs_in(p_)] + bandcol[xs_in(q_)])
+                  for p_, q_ in zip(posts[:-1], posts[1:])]
+        ref = float(np.median(lane_c)) if lane_c else 0.0
+        return (c - e) >= 0.15 * ref and ref > 0
+    # Real wells are OPEN: just above the comb row, between the posts, the picture looks like
+    # the surround. A row of evenly spaced bands on a gel with no visible wells mimics a comb,
+    # but above it is solid gel. Compare the level above the row with the gel level below it.
+    xs_cells = [int(0.5 * (a + b)) for a, b in zip(posts[:-1], posts[1:])]
+    if xs_cells:
+        ya1 = int(yb / s); ya0 = max(0, ya1 - int(0.06 * H))
+        yg0 = min(H - 1, int(well_y + 0.08 * H)); yg1 = min(H, int(well_y + 0.25 * H))
+        half_ = max(2, int(0.15 * pitch_f))
+        def _lvl(y0_, y1_):
+            vals = [float(np.median(nsig[y0_:y1_, max(0, x - half_):min(W, x + half_)])) for x in xs_cells]
+            return float(np.median(vals))
+        closed_above = False
+        if ya1 - ya0 >= 4 and yg1 - yg0 >= 4:
+            above, gel_lv = _lvl(ya0, ya1), _lvl(yg0, yg1)
+            f_open = (above - bg) / (gel_lv - bg) if abs(gel_lv - bg) > 1e-6 else 1.0
+            if os.environ.get("GBA_COMB_DEBUG"):
+                print("comb openness: above %.3f gel %.3f surround %.3f -> fraction %.2f" % (above, gel_lv, bg, f_open))
+            closed_above = f_open > 0.6
+    else:
+        closed_above = False
+    # all post marks along the comb strip (full resolution): the grid may continue over
+    # wells whose lanes are empty -- a post where the next one is expected keeps it going
+    try:
+        _pk_s = row_peaks(yb, yb + win)
+        post_marks = [float(x) / s + best_sh for x in _merge_post_edges(_pk_s)]
+    except Exception:
+        post_marks = []
+
+    def _post_near(x_):
+        return any(abs(m_ - x_) <= 0.25 * pitch_f for m_ in post_marks)
+    # extend the post grid across the body
+    grid = list(posts)
+    x = posts[0] - pitch_f
+    while x > bx0 - 0.5 * pitch_f and (fills or _has_well(x, x + pitch_f) or _post_near(x)):
+        grid.insert(0, x); x -= pitch_f
+    x = posts[-1] + pitch_f
+    while x < bx1 + 0.5 * pitch_f and (fills or _has_well(x - pitch_f, x) or _post_near(x)):
+        grid.append(x); x += pitch_f
+    cells = [(a, b) for a, b in zip(grid[:-1], grid[1:])
+             if bx0 + 0.3 * pitch_f <= 0.5 * (a + b) <= bx1 - 0.3 * pitch_f]
+    if len(cells) < min_lanes:
+        return None
+    cells = [(max(0.0, a), min(float(W - 1), b)) for a, b in cells]
+
+    y0s = int(min(H - 2, well_y + 0.01 * H))
+
+    def _reject(lane_bands, counts):
+        # ...and the ladder confirms it: above a real comb the ladder has (almost) no bands.
+        if closed_above and counts and max(counts) >= 4:
+            # only the gel between its top edge and the comb counts: the wells' own edges and the
+            # gel's top edge (DNA gels: wells cut into the gel) are not ladder bands
+            y_top_comb = int(y_start / s - 0.5 * pitch_f)
+            y_from = int(body_["y"] + 0.04 * H) if has_body else 0
+            for i in [k for k, c in enumerate(counts) if c >= 0.8 * max(counts)]:
+                a_, b_ = cells[i]
+                if y_top_comb - y_from < 20:
+                    break
+                try:
+                    up, _ = detect_bands(lane_profile(nsig, int(a_), int(b_), y_from, y_top_comb), is_ladder=True)
+                except Exception:
+                    up = []
+                if len(up) >= 3 and len(up) >= 0.5 * counts[i]:
+                    if os.environ.get("GBA_COMB_DEBUG"):
+                        print("comb rejected: closed above and ladder lane %d has %d bands above, %d below"
+                              % (i + 1, len(up), counts[i]))
+                    return True
+        return False
+
+    fin = _finish_lanes(nsig, cells, y0s, pitch_f, bx0, bx1, anchor_y=well_y, reject=_reject)
+    if fin is None:
+        return None
+    fin.update({"posts": [float(p) for p in grid], "well_y": well_y, "score": float(score),
+                "source": "comb wells"})
+    return fin
+
+
+def _lane_lean(nsig, cells, top, bottom, pitch):
+    """How the lanes lean (x shift per px of height), measured directly: for every lane the
+    band pattern of the upper half is cross-correlated with that of the lower half within the
+    lane's neighbourhood. lean(x) = a + b*x, fitted robustly; 0 when the lanes do not agree
+    (straight lanes stay straight)."""
+    H, W = nsig.shape
+    t, b = int(top), int(bottom)
+    if b - t < 40:
+        return 0.0, 0.0
+    mid = (t + b) // 2
+    up = nsig[t:mid].astype(float); lo = nsig[mid:b].astype(float)
+    def colprof(blk):
+        k = max(1, int(0.2 * blk.shape[0]))
+        c = np.partition(blk, blk.shape[0] - k, axis=0)[-k:].mean(axis=0)
+        return gaussian_filter1d(c - gaussian_filter1d(c, 2.0 * pitch), max(1.0, pitch / 15.0))
+    pu, pl = colprof(up), colprof(lo)
+    dy = float((b + mid) / 2.0 - (mid + t) / 2.0)
+    xs, leans, wts = [], [], []
+    for a_, b_ in cells:
+        cx = 0.5 * (a_ + b_); wdt = b_ - a_
+        lo_i = int(max(0, cx - 0.8 * wdt)); hi_i = int(min(W, cx + 0.8 * wdt))
+        u = pu[lo_i:hi_i]; l_ = pl[lo_i:hi_i]
+        if len(u) < 8 or np.std(u) < 1e-4 or np.std(l_) < 1e-4:
+            continue
+        u = (u - u.mean()) / u.std(); l_ = (l_ - l_.mean()) / l_.std()
+        maxs = int(0.35 * wdt); best = (-9.0, 0)
+        for sh in range(-maxs, maxs + 1):
+            if sh >= 0:
+                c = float(np.mean(u[:len(u) - sh] * l_[sh:])) if len(u) - sh > 4 else -9
+            else:
+                c = float(np.mean(u[-sh:] * l_[:len(l_) + sh])) if len(u) + sh > 4 else -9
+            if c > best[0]:
+                best = (c, sh)
+        if best[0] > 0.5:
+            xs.append(cx); leans.append(best[1] / dy); wts.append(best[0])
+    if len(leans) < 4:
+        return 0.0, 0.0
+    xs = np.asarray(xs); ln = np.asarray(leans); wv = np.asarray(wts)
+    med = float(np.median(ln)); mad = float(np.median(np.abs(ln - med))) + 1e-4
+    keep = np.abs(ln - med) <= 3.0 * mad + 0.01
+    if keep.sum() < 4:
+        return 0.0, 0.0
+    # one common lean (a tilted gel); the x-dependent part was too noisy to trust -- fanning
+    # lanes are handled by the ladder refinement instead
+    lean0 = float(np.median(ln[keep]))
+    spread = float(np.median(np.abs(ln[keep] - lean0)))
+    # straight lanes, or lanes that disagree: keep them upright
+    if abs(lean0) * dy * 2 < 0.06 * pitch or spread > 0.6 * abs(lean0):
+        return 0.0, 0.0
+    return lean0, 0.0
+
+
+def _finish_lanes(nsig, cells, y0s, pitch_f, bx0, bx1, anchor_y=None, reject=None):
+    """Shared by the comb and the gel-body routes: ladders, lane height (top ladder band to the
+    dye front), ladder refinement between end ladders, lean, outlines."""
+    H, W = nsig.shape
+    lane_bands = []
+    for a, b in cells:
+        prof = lane_profile(nsig, int(a), int(b), y0s, H)
+        try:
+            bands, _ = detect_bands(prof, is_ladder=True)
+        except Exception:
+            bands = []
+        lane_bands.append(sorted(y0s + bb["y"] for bb in bands))
+    counts = [len(bb) for bb in lane_bands]
+    if reject is not None and reject(lane_bands, counts):
+        return None
+    if not counts or max(counts) < 3:
+        top, bottom, ladders = y0s, H - 1, []
+    else:
+        mx = max(counts)
+        ladders = [i for i, c in enumerate(counts) if c >= max(4, 0.8 * mx)]
+        if len(ladders) > 2:
+            # Dense sample lanes can have nearly as many bands as a ladder. Ladders usually
+            # sit at the ends of the gel: keep the end lanes among the candidates, else the two
+            # richest band patterns.
+            n_c = len(cells)
+            ends = [i for i in ladders if i in (0, n_c - 1)]
+            if ends:
+                ladders = sorted(ends)
+            else:
+                ladders = sorted(sorted(ladders, key=lambda i: -counts[i])[:2])
+        lad = [lane_bands[i] for i in ladders]
+        sp = float(np.median(np.concatenate([np.diff(l_) for l_ in lad if len(l_) > 1]))) if lad else 20.0
+        def _run(ys_):
+            ys_ = sorted(ys_)
+            if len(ys_) < 3:
+                return ys_
+            typ = float(np.median(np.diff(ys_)))
+            runs, cur = [], [ys_[0]]
+            for a_, b_ in zip(ys_[:-1], ys_[1:]):
+                if b_ - a_ > 5.0 * typ:     # only a really isolated mark (gel edge) is cut off
+                    runs.append(cur); cur = []
+                cur.append(b_)
+            runs.append(cur)
+            return max(runs, key=len)
+        samples = [i for i in range(len(cells)) if i not in ladders]
+        # dye front: a band row in the lower gel shared by most SAMPLE lanes
+        dye = None
+        low = sorted(y for i in samples for y in lane_bands[i] if y > y0s + 0.55 * (H - y0s))
+        tol = max(8.0, 0.01 * H)
+        for y in low:
+            n_with = sum(1 for i in samples if any(abs(v - y) <= 2 * tol for v in lane_bands[i]))
+            if samples and n_with >= max(3, int(0.7 * len(samples))):
+                dye = y; break
+        lad = [_run([v for v in lane_bands[i] if dye is None or v < dye - tol]) for i in ladders]
+        lad = [l_ for l_ in lad if l_]
+        if not lad:
+            lad = [lane_bands[i] for i in ladders]
+        first = min(l_[0] for l_ in lad)
+        top = max(float(y0s), first - 0.8 * sp)
+        last = max(l_[-1] for l_ in lad)
+        bottom = min(float(H - 1), (0.5 * (dye + last)) if dye is not None else last + 0.8 * sp)
+        if bottom - top < 0.2 * H:
+            top, bottom = float(y0s), float(H - 1)
+
+    # Refinement from the ladders (band level): lanes often fan out below the wells, so
+    # the comb pitch alone can add or drop a lane. With a ladder at each end of the gel,
+    # the lanes are the band columns between the two ladders (gaps of two spacings are
+    # empty lanes), measured where the bands are.
+    refined = False
+    lad_cols = []
+    try:
+        y_t, y_b = int(top), int(bottom)
+        raw_cols = [c for c in find_ladder_columns(nsig[y_t:y_b])
+                    if bx0 - 0.3 * pitch_f <= c["x"] <= bx1 + 0.3 * pitch_f]
+        merged_ = []
+        cmid = 0.5 * (bx0 + bx1)
+        for c in sorted(raw_cols, key=lambda c: c["x"]):     # one ladder = one column
+            if merged_ and c["x"] - merged_[-1]["x"] < 1.0 * pitch_f:
+                # two "ladders" within one lane: the outer one is the gel wall -> keep the inner
+                if abs(c["x"] - cmid) < abs(merged_[-1]["x"] - cmid):
+                    merged_[-1] = c
+            else:
+                merged_.append(c)
+        mxb = max([c["bands"] for c in merged_] or [0])
+        lad_cols = [c["x"] for c in merged_ if c["bands"] >= 0.85 * mxb]
+        cols_ = [c["x"] for c in merged_]
+        span_ = bx1 - bx0
+        if os.environ.get("GBA_COMB_DEBUG"):
+            print("refine: body", int(bx0), int(bx1), "ladder cols", cols_, "cells", len(cells))
+        if len(lad_cols) >= 2 and lad_cols[0] <= bx0 + 0.3 * span_ and lad_cols[-1] >= bx1 - 0.3 * span_:
+            xl_, xr_ = float(lad_cols[0]), float(lad_cols[-1])
+            # The lanes between (and including) the two ladders, found where the bands are,
+            # with the application's own lane detector (Supplementary Note 1). Used when its
+            # layout is regular and agrees with the comb within one lane; else the comb stays.
+            a0 = int(max(0, xl_ - 0.6 * pitch_f)); a1 = int(min(W, xr_ + 0.6 * pitch_f))
+            res_ = detect_lanes(nsig[y_t:y_b, a0:a1])
+            bnds = [[float(u) + a0, float(v) + a0] for u, v in (res_.get("bounds") or [])]
+            if os.environ.get("GBA_COMB_DEBUG"):
+                print("refine: detect_lanes", len(bnds), res_.get("method"), "comb cells", len(cells))
+            harmonic = any(abs(len(bnds) - k * len(cells)) <= 1 for k in (2, 3))
+            if (len(bnds) >= 3 and not lane_layout_warning(bnds)
+                    and (abs(len(bnds) - len(cells)) <= 1 or harmonic)):
+                cells = [(max(0.0, u), min(float(W - 1), v)) for u, v in bnds]
+                ladders = sorted(set(int(np.argmin([abs(0.5 * (u + v) - c_) for u, v in cells]))
+                                     for c_ in lad_cols))
+                refined = True
+        if not refined and len(cells) <= 6:
+            # few, wide "lanes": the comb may have locked onto every 2nd / 3rd post -- check
+            # the band columns across the whole gel body
+            a0 = int(max(0, bx0)); a1 = int(min(W, bx1))
+            res_ = detect_lanes(nsig[y_t:y_b, a0:a1])
+            bnds = [[float(u) + a0, float(v) + a0] for u, v in (res_.get("bounds") or [])]
+            if (len(bnds) >= 3 and not lane_layout_warning(bnds)
+                    and any(abs(len(bnds) - k * len(cells)) <= 1 for k in (2, 3))):
+                cells = [(max(0.0, u), min(float(W - 1), v)) for u, v in bnds]
+                refined = True
+                lane_bands = []
+    except Exception:
+        pass
+
+    # Lean (the first method, which the user prefers): follow each lane's band centroid down
+    # the gel and fit lean = alpha + beta * x, so the lane outlines bend with a tilted or fanning gel.
+    ys = np.linspace(top, bottom, 9)
+    xs_c, slopes, wts = [], [], []
+    for a, b in cells:
+        cx = 0.5 * (a + b); half = 0.7 * (b - a)
+        py, px, pw = [], [], []
+        for y_lo, y_hi in zip(ys[:-1], ys[1:]):
+            lo_ = int(max(0, cx - half)); hi_ = int(min(W, cx + half + 1))
+            prof = nsig[int(y_lo):int(y_hi), lo_:hi_].mean(axis=0)
+            prof = prof - prof.min()
+            t_ = float(prof.sum())
+            if t_ <= 1e-6:
+                continue
+            py.append(0.5 * (y_lo + y_hi)); px.append(float((np.arange(lo_, hi_) * prof).sum() / t_)); pw.append(t_)
+        if len(py) >= 4:
+            try:
+                m_, _c = np.polyfit(py, px, 1, w=np.sqrt(pw))
+                slopes.append(float(m_)); xs_c.append(cx); wts.append(float(np.sum(pw)))
+            except Exception:
+                pass
+    alpha = beta = 0.0
+    if len(slopes) >= 3:
+        sl = np.clip(np.asarray(slopes), -0.15, 0.15)
+        xc = np.asarray(xs_c); wv = np.asarray(wts)
+        try:
+            beta, alpha = np.polyfit(xc, sl, 1, w=np.sqrt(wv))
+            res = sl - (alpha + beta * xc)
+            keep = np.abs(res) <= max(0.01, 2.5 * float(np.median(np.abs(res))))
+            if keep.sum() >= 3:
+                beta, alpha = np.polyfit(xc[keep], sl[keep], 1, w=np.sqrt(wv[keep]))
+        except Exception:
+            alpha = beta = 0.0
+    lean = lambda x_: float(np.clip(alpha + beta * x_, -0.12, 0.12))
+
+    y_anchor = 0.5 * (top + bottom) if (refined or anchor_y is None) else anchor_y
+
+    def bx(x_, y_):                     # a lane border at height y_ (anchored at the wells,
+        return float(np.clip(x_ + lean(x_) * (y_ - y_anchor), 0, W - 1))   # or mid-gel)
+    quads = [[(bx(a, top), top), (bx(b, top), top), (bx(b, bottom), bottom), (bx(a, bottom), bottom)]
+             for a, b in cells]
+    return {"quads": quads, "bounds": [[q[0][0], q[1][0]] for q in quads], "pitch": pitch_f,
+            "top": float(top), "bottom": float(bottom), "ladder_lanes": ladders,
+            "tilt_per_px": [float(alpha), float(beta)], "refined_by_ladders": bool(refined),
+            "body_x": [bx0, bx1]}
+
+
+def _detect_gel_lanes_wells(sig, min_lanes=3):
+    """Lanes of a WHOLE-gel image. 1) From the comb wells (detect_comb_lanes). 2) If no comb
+    is visible (faint wells, blots, DNA gels with no well row), from the gel body: the gel is
+    found against its surround and the lanes are detected inside it with the application's
+    lane detector, then given the same height (top ladder band to dye front) and lean.
+    Returns the detect_comb_lanes dict (with "source") or None for an image that is already
+    cropped to its lanes / no clear gel."""
+    r = detect_comb_lanes(sig, min_lanes=min_lanes)
+    if r:
+        return r
+    sig = np.asarray(sig, dtype=np.float32)
+    H, W = sig.shape
+    lo, hi = np.percentile(sig, 1), np.percentile(sig, 99.5)
+    if hi - lo <= 1e-9:
+        return None
+    nsig = np.clip((sig - lo) / (hi - lo), 0.0, 1.0)
+    body = find_gel_body(nsig)
+    if not body or body.get("fill", 0) < 0.6 or body["width"] * body["height"] > 0.8 * H * W:
+        if os.environ.get("GBA_COMB_DEBUG"):
+            print("body route: no separate gel body", body)
+        return None
+    x0, y0 = int(body["x"]), int(body["y"]); x1 = min(W, x0 + int(body["width"])); y1 = min(H, y0 + int(body["height"]))
+    # keep the band area: the rows of the body that carry band signal (no comb, no gel foot)
+    res = detect_lanes(nsig[y0:y1, x0:x1])
+    bnds = [[float(u) + x0, float(v) + x0] for u, v in (res.get("bounds") or [])]
+    if os.environ.get("GBA_COMB_DEBUG"):
+        print("body route: body", body, "lanes", len(bnds), res.get("method"), "warn", lane_layout_warning(bnds) if bnds else None)
+    if len(bnds) < min_lanes or lane_layout_warning(bnds):
+        return None
+    pitch = float(np.median([v - u for u, v in bnds]))
+    fin = _finish_lanes(nsig, [(u, v) for u, v in bnds], y0 + int(0.01 * H), pitch, float(x0), float(x1))
+    if fin is None:
+        return None
+    fin.update({"source": "gel body", "well_y": float(y0), "score": 0.0, "posts": []})
+    return fin
+
+
+# ---------------------------------------------------------------------------------------
+# Whole-gel lanes from the BANDS themselves (v9.9.1, final). Every band is a short horizontal
+# stroke (a ridge of the band signal down the column, so vertical smears and the ladder's
+# continuous signal do not join strokes; strokes spanning several lanes are split at their
+# gaps). Junk is dropped by shape (bands are wide and flat, about one lane wide), strokes are
+# sheared by the lean that stacks them into the sharpest columns, the columns are the lanes
+# (empty lanes fill wide gaps), and the lanes run over the band zone. The result is compared
+# with the comb-wells / gel-body layout and the layout that holds the bands better is used.
+# ---------------------------------------------------------------------------------------
+
+def band_blobs(nsig):
+    """Band strokes: (cx, cy, x0, x1, y0, y1, w, strength). Bands are horizontal RIDGES of the
+    band signal (a peak down each column), so vertical smears and ladders' continuous signal do
+    not join strokes; a stroke spanning several lanes is split at its column minima."""
+    import cv2
+    from scipy.ndimage import gaussian_filter
+    from scipy.signal import find_peaks
+    H, W = nsig.shape
+    s = min(1.0, 1200.0 / max(H, W))
+    sm = cv2.resize(nsig.astype(np.float32), None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s < 1 else nsig.astype(np.float32)
+    h, w = sm.shape
+    sg = max(1.5, 0.004 * h)
+    rid = -gaussian_filter(sm, sigma=(sg, 1.0), order=(2, 0))
+    rid[rid < 0] = 0
+    v = rid[rid > 0]
+    if v.size < 100:
+        return [], s
+    med = float(np.median(v)); mad = float(np.median(np.abs(v - med))) * 1.4826 + 1e-9
+    m = (rid > med + 4.0 * mad).astype(np.uint8)
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((1, 3), np.uint8))
+    n, lab, st, _ = cv2.connectedComponentsWithStats(m)
+    raw = []
+    for i in range(1, n):
+        x, y, bw, bh, area = st[i]
+        if bw < max(6, 0.012 * w) or bh > 0.08 * h:
+            continue
+        raw.append((x, y, bw, bh, i))
+    if not raw:
+        return [], s
+    wmed0 = float(np.median([r[2] for r in raw]))
+    out = []
+    for x, y, bw, bh, i in raw:
+        msk = lab[y:y + bh, x:x + bw] == i
+        colw = (rid[y:y + bh, x:x + bw] * msk).sum(axis=0)
+        pieces = [(0, bw)]
+        if bw > 1.6 * wmed0:
+            c = gaussian_filter1d(colw, 1.5)
+            pk, _ = find_peaks(-c, distance=max(3, int(0.6 * wmed0)), prominence=0.15 * float(c.max()))
+            cuts = [0] + [int(p_) for p_ in pk] + [bw]
+            pieces = [(a, b_) for a, b_ in zip(cuts[:-1], cuts[1:]) if b_ - a >= max(6, 0.4 * wmed0)]
+        for a, b_ in pieces:
+            sub = msk[:, a:b_]; ys, xs = np.nonzero(sub)
+            if xs.size == 0: continue
+            wt = rid[y + ys, x + a + xs]
+            cx = float((xs + x + a) @ wt / wt.sum()); cy = float((ys + y) @ wt / wt.sum())
+            out.append((cx / s, cy / s, (x + a) / s, (x + b_) / s, (y + ys.min()) / s, (y + ys.max() + 1) / s,
+                        (b_ - a) / s, float(wt.sum())))
+    return out, s
+
+def detect_band_lanes(sig, min_lanes=3):
+
+    import cv2
+    sig = np.asarray(sig, np.float32); H, W = sig.shape
+    lo, hi = np.percentile(sig, 1), np.percentile(sig, 99.5)
+    if hi - lo < 1e-9: return None
+    ns = np.clip((sig - lo) / (hi - lo), 0, 1)
+    blobs, _ = band_blobs(ns)
+    if len(blobs) < 6: return None
+    b = np.array(blobs)
+    hgt = np.maximum(1.0, b[:, 5] - b[:, 4])
+    asp = b[:, 6] / hgt
+    flat = asp >= 3.0
+    if flat.sum() < 6: return None
+    # typical band width from the strongest flat strokes
+    strong = flat & (b[:, 7] >= np.percentile(b[flat, 7], 50))
+    wmed = float(np.median(b[strong, 6]))
+    keep = (asp >= 2.5) & (b[:, 6] >= 0.4 * wmed) & (b[:, 6] <= 1.7 * wmed)
+    keep &= (b[:, 1] > 0.05 * H) & (b[:, 1] < 0.97 * H)       # not the frame edge / comb strip
+    keep &= (b[:, 0] > 0.02 * W) & (b[:, 0] < 0.98 * W)
+    b = b[keep]
+    if len(b) < 6: return None
+    wmed = float(np.median(b[:, 6])); ymid = float(np.median(b[:, 1]))
+    # lean: the shear that stacks the strokes into the sharpest columns
+    bins = max(2.0, wmed / 6.0)
+    best = (-1, 0.0)
+    for ln in np.arange(-0.15, 0.1501, 0.0025):
+        xs = b[:, 0] - ln * (b[:, 1] - ymid)
+        hst, _ = np.histogram(xs, bins=np.arange(0, W + bins, bins), weights=np.sqrt(b[:, 7]))
+        hst = gaussian_filter1d(hst.astype(float), 1.0)
+        sc = float(np.sum(hst ** 2))
+        if sc > best[0] * 1.0005: best = (sc, float(ln))
+    lean = best[1]
+    xs = b[:, 0] - lean * (b[:, 1] - ymid)
+    order = np.argsort(xs); xs_s = xs[order]; bs = b[order]
+    clusters = [[0]]
+    for i in range(1, len(xs_s)):
+        if xs_s[i] - xs_s[clusters[-1][-1]] <= 0.45 * wmed: clusters[-1].append(i)
+        else: clusters.append([i])
+    cents = []
+    cl_str = [float(np.sum(np.sqrt(bs[c, 7]))) for c in clusters]
+    ref = float(np.median([v for v, c in zip(cl_str, clusters) if len(c) >= 2] or [max(cl_str)]))
+    for c, v in zip(clusters, cl_str):
+        if len(c) < 2 or v < 0.12 * ref:
+            continue                                   # a lone speck / a few faint marks
+        wts = np.sqrt(bs[c, 7]); cents.append((float(np.average(xs_s[c], weights=wts)), len(c), c))
+    if len(cents) < min_lanes: return None
+    cx = [c[0] for c in cents]
+    pitch = float(np.median(np.diff(cx)))
+    if pitch < 0.6 * wmed: return None
+    full = [cx[0]]; nb = [cents[0][1]]
+    for c, (x_, n_, _) in zip(cx[1:], cents[1:]):
+        k = int(round((c - full[-1]) / pitch))
+        for j in range(1, k): full.append(full[-1] + (c - full[-1]) / (k - j + 1)); nb.append(0)
+        full.append(c); nb.append(n_)
+    half = min(0.5 * pitch, 0.6 * wmed + 0.1 * pitch)
+    mids = [0.5 * (u + v) for u, v in zip(full[:-1], full[1:])]
+    edges = [full[0] - max(half, 0.5 * pitch)] + mids + [full[-1] + max(half, 0.5 * pitch)]
+    cells = [(max(0.0, u), min(W - 1.0, v)) for u, v in zip(edges[:-1], edges[1:])]
+    # vertical extent: where the strokes of the lanes are, ignoring stray marks far from them
+    in_lane = np.zeros(len(bs), bool)
+    for _x, _n, c in cents:
+        in_lane[c] = True
+    yy = np.sort(bs[in_lane, 1]); gaps = np.diff(yy) if len(yy) > 1 else np.array([])
+    typ = float(np.median(gaps)) if gaps.size else 0.0
+    # cut off isolated stragglers at either end (gap > 6x the typical stroke spacing)
+    lo_i, hi_i = 0, len(yy) - 1
+    while lo_i < hi_i and gaps.size and yy[lo_i + 1] - yy[lo_i] > max(6 * typ, 0.12 * H):
+        lo_i += 1
+    while hi_i > lo_i and gaps.size and yy[hi_i] - yy[hi_i - 1] > max(6 * typ, 0.12 * H):
+        hi_i -= 1
+    y_lo, y_hi = float(yy[lo_i]), float(yy[hi_i])
+    sel = in_lane & (bs[:, 1] >= y_lo) & (bs[:, 1] <= y_hi)
+    top = max(0.0, float(np.min(bs[sel, 4])) - 0.25 * wmed)
+    bot = min(H - 1.0, float(np.max(bs[sel, 5])) + 0.25 * wmed)
+    # lanes with no stroke inside the band zone at the outer edges are not lanes
+    while len(full) > min_lanes and nb[-1] == 0: full.pop(); nb.pop()
+    while len(full) > min_lanes and nb[0] == 0: full.pop(0); nb.pop(0)
+    # ladder: many strokes spread over the lane height; ladders sit at the ends of the gel
+    spread = []
+    yrng = max(1.0, float(np.max(b[:, 1]) - np.min(b[:, 1])))
+    lane_of = np.array([int(np.argmin([abs(x_ - f) for f in full])) for x_ in xs])
+    for i in range(len(full)):
+        ys_ = np.sort(b[lane_of == i, 1])
+        distinct = len(ys_) if len(ys_) < 2 else 1 + int(np.sum(np.diff(ys_) > 0.012 * yrng))
+        cover = (ys_[-1] - ys_[0]) / yrng if len(ys_) > 1 else 0.0
+        spread.append(distinct * (0.5 + cover))
+    mx = max(spread)
+    lad = [i for i, v in enumerate(spread) if v >= 0.6 * mx and v >= 4]
+    ends = [i for i in lad if i in (0, len(full) - 1)]
+    if ends:
+        lad = ends
+    elif len(lad) > 2:
+        lad = sorted(sorted(lad, key=lambda i: -spread[i])[:2])
+    # ladder lanes: the most bands down the lane (the app's band detector), at the ends preferred
+    try:
+        y0b, y1b = int(top), int(bot) + 1
+        cnt = []
+        for a_, c_ in cells:
+            m_ = 0.5 * (a_ + c_)
+            prof = lane_profile(ns, int(m_ - 0.3 * (c_ - a_)), int(m_ + 0.3 * (c_ - a_)) + 1, y0b, y1b)
+            bnd, _ = detect_bands(prof, is_ladder=True)
+            cnt.append(len(bnd))
+        mxc = max(cnt)
+        cand = [i for i, v in enumerate(cnt) if v >= max(4, 0.75 * mxc)]
+        ends = [i for i in cand if i in (0, len(cells) - 1)]
+        lad = ends if ends else sorted(sorted(cand, key=lambda i: -cnt[i])[:2])
+    except Exception:
+        pass
+    bx = lambda x_, y_: float(np.clip(x_ + lean * (y_ - ymid), 0, W - 1))
+    quads = [[(bx(a, top), top), (bx(c, top), top), (bx(c, bot), bot), (bx(a, bot), bot)] for a, c in cells]
+    return {"quads": quads, "bounds": [[q[0][0], q[1][0]] for q in quads], "pitch": pitch, "top": top,
+            "bottom": bot, "ladder_lanes": lad, "tilt_per_px": [lean, 0.0], "source": "bands",
+            "well_y": top, "score": 0.0, "posts": [], "n_blobs": int(len(b)),
+            "strokes": [tuple(map(float, r)) for r in b], "band_width": wmed,
+            "empty_lanes": int(sum(1 for n_ in nb if n_ == 0))}
+
+
+def detect_band_lanes_in_gel(sig, find_gel_body=None, min_lanes=3):
+    """Run detect_band_lanes inside the gel body when the image shows a surround."""
+    sig = np.asarray(sig, np.float32); H, W = sig.shape
+    x0 = y0 = 0; sub = sig
+    if find_gel_body is not None:
+        lo, hi = np.percentile(sig, 1), np.percentile(sig, 99.5)
+        ns = np.clip((sig - lo) / max(hi - lo, 1e-9), 0, 1)
+        try:
+            body = find_gel_body(ns)
+        except Exception:
+            body = None
+        if body and body.get("fill", 0) >= 0.6 and body["width"] * body["height"] < 0.85 * H * W:
+            x0, y0 = int(body["x"]), int(body["y"])
+            sub = sig[y0:min(H, y0 + int(body["height"])), x0:min(W, x0 + int(body["width"]))]
+    r = detect_band_lanes(sub, min_lanes=min_lanes)
+    if r is None or (x0 == 0 and y0 == 0):
+        return r
+    r["quads"] = [[(x + x0, y + y0) for x, y in q] for q in r["quads"]]
+    r["bounds"] = [[q[0][0], q[1][0]] for q in r["quads"]]
+    r["top"] += y0; r["bottom"] += y0; r["well_y"] += y0
+    r["strokes"] = [(cx + x0, cy + y0, a + x0, c + x0, d + y0, e + y0, w, st)
+                    for cx, cy, a, c, d, e, w, st in r["strokes"]]
+    return r
+
+
+def lane_fit_score(result, blobs):
+    """How well a lane layout explains the band strokes: weighted share of strokes whose centre
+    sits in the middle 70 % of a lane (at its own height, lean included), minus a penalty for
+    lanes without strokes and for strokes cut by a border."""
+    if not result or not blobs:
+        return -1.0
+    tot = 0.0; good = 0.0
+    quads = result["quads"]
+    has = [0] * len(quads)
+    for cx, cy, x0, x1, y0, y1, w, st in blobs:
+        wt = np.sqrt(st); tot += wt
+        for k, q in enumerate(quads):
+            (tlx, ty), (trx, _), (brx, by), (blx, _) = q
+            if not (ty - 5 <= cy <= by + 5):
+                continue
+            f = 0.0 if by == ty else (cy - ty) / (by - ty)
+            L = tlx + (blx - tlx) * f; R = trx + (brx - trx) * f
+            if L <= cx <= R:
+                wid = max(1.0, R - L)
+                if abs(cx - 0.5 * (L + R)) <= 0.35 * wid:
+                    good += wt
+                has[k] += 1
+                break
+    if tot <= 0:
+        return -1.0
+    empty = sum(1 for h in has if h == 0)
+    return good / tot - 0.04 * empty
+
+
+def band_lanes_plausible(r):
+    """A band-stroke layout is usable: >= 3 lanes, lane pitch 0.9-2.3 band widths, few empty lanes."""
+    return bool(r) and len(r["quads"]) >= 3 and 0.9 <= r["pitch"] / max(1.0, r["band_width"]) <= 2.3 \
+        and r["empty_lanes"] <= max(1, 0.3 * len(r["quads"]))
+
+
+def choose_lanes(sig, comb_fn=None, body_fn=None):
+    """Best whole-gel lane layout: the band-stroke layout or the wells / gel-body layout."""
+    B_ = detect_band_lanes_in_gel(sig, body_fn or find_gel_body)
+    C_ = (comb_fn or _detect_gel_lanes_wells)(sig)
+    okB = bool(B_) and len(B_["quads"]) >= 3 and 0.9 <= B_["pitch"] / max(1.0, B_["band_width"]) <= 2.3 \
+        and B_["empty_lanes"] <= max(1, 0.3 * len(B_["quads"]))
+    if not okB:
+        return C_, ("wells/body" if C_ else None), None
+    if C_ and C_.get("body_x"):
+        bx0_, bx1_ = C_["body_x"]; p_ = B_["pitch"]
+        keepq = [k for k, q in enumerate(B_["quads"])
+                 if bx0_ - 0.5 * p_ <= 0.25 * (q[0][0] + q[1][0] + q[2][0] + q[3][0]) <= bx1_ + 0.5 * p_]
+        if len(keepq) >= 3 and len(keepq) < len(B_["quads"]):
+            B_["quads"] = [B_["quads"][k] for k in keepq]
+            B_["bounds"] = [[q[0][0], q[1][0]] for q in B_["quads"]]
+            B_["ladder_lanes"] = [keepq.index(k) for k in B_["ladder_lanes"] if k in keepq]
+    if not C_:
+        return B_, "bands", None
+    st = B_["strokes"]
+    sb, sc = lane_fit_score(B_, st), lane_fit_score(C_, st)
+    return (B_, "bands", (sb, sc)) if sb >= sc else (C_, "wells/body", (sb, sc))
+
+
+
+def detect_gel_lanes(sig, min_lanes=3):
+    r, src, _sc = choose_lanes(sig)
+    if r is not None:
+        r["source"] = "bands" if src == "bands" else r.get("source", "comb wells")
+    return r

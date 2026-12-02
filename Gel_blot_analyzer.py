@@ -17,6 +17,34 @@ if __name__ == "__main__" and "--mcp-stdio" in sys.argv[1:]:
 import re
 import os
 import math
+
+_GBA_T0 = __import__("time").time()     # startup timing (GBA_STARTUP_PROBE)
+
+# --- Fast start of the packaged app (v9.9.1) -----------------------------------------------
+# PyInstaller's matplotlib runtime hook points MPLCONFIGDIR at a NEW temporary folder on every
+# launch (a work-around meant for one-file builds), so matplotlib rebuilt its font cache --
+# scanning every font installed on the computer -- each time the app started: ~20 s on a Mac
+# with many fonts, against 0.4 s with the cache kept. This app is a one-folder build whose
+# location does not change between launches, so the cache is kept in a permanent per-user
+# folder instead, keyed by the app's location and matplotlib version (moving or updating the
+# app simply builds a new cache once; matplotlib also rebuilds by itself if a cached font file
+# has gone). Runs before matplotlib is imported anywhere.
+if getattr(sys, "frozen", False):
+    try:
+        import hashlib as _hl
+        _mpl_key = _hl.md5(os.path.abspath(getattr(sys, "_MEIPASS", sys.executable))
+                           .encode("utf-8", "replace")).hexdigest()[:10]
+        try:
+            from importlib.metadata import version as _pkg_version
+            _mpl_key += "_" + _pkg_version("matplotlib")
+        except Exception:
+            pass
+        _mpl_dir = os.path.join(os.path.expanduser("~"), ".gel_blot_analyzer", "mpl_cache", _mpl_key)
+        os.makedirs(_mpl_dir, exist_ok=True)
+        if os.access(_mpl_dir, os.W_OK):
+            os.environ["MPLCONFIGDIR"] = _mpl_dir
+    except Exception:
+        pass   # fall back to PyInstaller's temporary folder (slow, but works)
 import copy
 import json
 import time
@@ -58,7 +86,7 @@ else:
 
 # Application metadata used by the splash screen.
 APP_NAME = "Gel Blot Analyzer"
-APP_VERSION = "9.9.0"
+APP_VERSION = "9.9.1"
 APP_DEVELOPER = "Anindya Karmaker"
 
 APP_GLOBAL_WINDOW_HEIGHT = 1000
@@ -1074,7 +1102,7 @@ if __name__ == "__main__":
         from PySide6.QtGui import (
             QPixmap, QIcon, QPalette,QKeySequence, QImage, QPolygonF,QPainter, QBrush, QColor, QFont, QClipboard, QFontMetricsF, QPainterPath,
             QPen, QTransform,QFontMetrics,QDesktopServices, QAction, QShortcut, QIntValidator, QFocusEvent, QDoubleValidator, QActionGroup,
-            QKeyEvent, QCursor,
+            QKeyEvent, QCursor, QTextCursor, QTextDocument, QTextCharFormat, QTextImageFormat,
         )
         from PySide6.QtCore import (
             Qt, QBuffer, QPoint, QPointF, QRect, QRectF, QUrl, QSize, QSizeF, QMimeData, Signal, QTimer, QEventLoop, QEvent,
@@ -1084,7 +1112,15 @@ if __name__ == "__main__":
         import os
         _splash("Loading numerical engine (NumPy)...", 50)
         import numpy as np
-        _splash("Loading plotting engine (Matplotlib)...", 60)
+        _mpl_first_run = False
+        try:
+            _mcd = os.environ.get("MPLCONFIGDIR")
+            if getattr(sys, "frozen", False) and _mcd and os.path.isdir(_mcd):
+                _mpl_first_run = not any(f.startswith("fontlist") for f in os.listdir(_mcd))
+        except Exception:
+            pass
+        _splash("Preparing fonts — first launch only, this can take up to a minute..." if _mpl_first_run
+                else "Loading plotting engine (Matplotlib)...", 60)
         import matplotlib.pyplot as plt
         import matplotlib.lines as mlines
         import matplotlib.patches as patches
@@ -1607,6 +1643,12 @@ if __name__ == "__main__":
                     '<rect x="6" y="6" width="12" height="12"'
                     ' fill="none" stroke="%s" stroke-width="1.7"/>'
                     % c)
+            if name == "help":
+                return ("0 0 24 24",
+                    '<circle cx="12" cy="12" r="9.2" fill="none" stroke="%s" stroke-width="1.8"/>'
+                    '<path d="M9.1 9.3a2.95 2.95 0 0 1 5.8.6c0 2-2.9 2.6-2.9 4.6" fill="none" '
+                    'stroke="%s" stroke-width="1.9" stroke-linecap="round"/>'
+                    '<circle cx="12" cy="17.4" r="1.25" fill="%s"/>' % (c, c, c))
             if name == "github":
                 return ("0 0 16 16", '<path fill="%s" d="%s"/>' % (c, "M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"))
             if name == "auto_lane":
@@ -2029,7 +2071,7 @@ if __name__ == "__main__":
             box taller/shorter (its width already follows the window). Double-click it to go
             back to the default height. `on_done(height)` is called when a drag ends (and
             with None after a reset) so the size can be remembered."""
-            SIZE = 14
+            SIZE = 16
 
             def __init__(self, target, on_done=None, min_h=40, max_h=1200):
                 super().__init__(target)
@@ -2082,7 +2124,9 @@ if __name__ == "__main__":
             def paintEvent(self, event):
                 p = QPainter(self)
                 p.setRenderHint(QPainter.Antialiasing, True)
-                p.setPen(QPen(self.palette().color(QPalette.Mid), 1.2))
+                # clearly visible on light and dark themes (the Mid grey was easy to miss)
+                c = QColor(self.palette().color(QPalette.Text)); c.setAlpha(150)
+                p.setPen(QPen(c, 1.6, Qt.SolidLine, Qt.RoundCap))
                 s = min(self.width(), self.height())
                 for k in (4, 8, 12):   # three diagonal ridges, like a window's size grip
                     p.drawLine(QPointF(s - 2, s - k), QPointF(s - k, s - 2))
@@ -2315,6 +2359,586 @@ if __name__ == "__main__":
                 except Exception:
                     pass
                 return figs
+
+
+        class UserGuideWindow(ManagedDialog):
+            """The User Guide, built into the app (Help button on the toolbar / F1; Fn+F1 on a Mac).
+
+            Reads user_guide.zip (guide.html + img/*.png, generated from the Word guide by
+            build_user_guide.py and bundled next to Icon.png). Nothing is opened outside the
+            app. Left: search box + contents tree; right: the guide in a QTextBrowser.
+
+            Search is live: every hit is highlighted (yellow, the current one orange),
+            Enter = next, Shift+Enter = previous (F3 / Shift+F3 too), and the contents tree
+            narrows to the sections that contain the text, with their hit counts.
+
+            Pictures: QTextBrowser draws an <img> scaled with a plain (non-smoothed)
+            painter, which turns downscaled screenshots jagged. So each picture is requested
+            as "img/figNNN.png?w=<logical width>" and loadResource hands back an image
+            pre-scaled (smoothly) to exactly that width x devicePixelRatio. Pictures wider
+            than the page are fitted to it on every resize.
+            """
+
+            GUIDE_FILE = "user_guide.zip"
+            _cache = None      # (path, mtime, html, {name: bytes}) shared by every open
+
+            @classmethod
+            def guide_path(cls):
+                for p in _resource_candidates(cls.GUIDE_FILE):
+                    if p and os.path.isfile(p):
+                        return p
+                return None
+
+            @classmethod
+            def _load_guide(cls):
+                import zipfile as _zf
+                path = cls.guide_path()
+                if not path:
+                    return None
+                mtime = os.path.getmtime(path)
+                c = cls._cache
+                if c and c[0] == path and c[1] == mtime:
+                    return c
+                with _zf.ZipFile(path) as z:
+                    html_text = z.read("guide.html").decode("utf-8")
+                    images = {n: z.read(n) for n in z.namelist() if n.startswith("img/")}
+                cls._cache = (path, mtime, html_text, images)
+                return cls._cache
+
+            def __init__(self, parent_app=None):
+                super().__init__(parent_app)
+                from PySide6.QtWidgets import (QTextBrowser, QTreeWidget, QTreeWidgetItem,
+                                               QSplitter, QToolButton)
+                self._QTreeWidgetItem = QTreeWidgetItem
+                self.setWindowTitle(f"Gel Blot Analyzer {APP_VERSION} — User Guide")
+                self.setModal(False)
+                self.setWindowFlags(self.windowFlags() | Qt.WindowMinMaxButtonsHint
+                                    | Qt.WindowCloseButtonHint)
+                self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
+                apply_dialog_geometry(self, "user_guide", 1100, 820, min_w=560, min_h=420)
+
+                guide = self._load_guide()
+                self._images_raw = guide[3] if guide else {}
+                self._img_cache = {}        # name -> QImage (full stored resolution)
+                self._img_natural = {}      # name -> (w, h) from the HTML
+                self._matches = []          # list of QTextCursor
+                self._current = -1
+                self._sections = []         # (level, title, block_position, tree_item)
+
+                outer = QVBoxLayout(self)
+                outer.setContentsMargins(6, 6, 6, 6)
+                splitter = QSplitter(Qt.Horizontal, self)
+                outer.addWidget(splitter)
+
+                # ---- left: search + contents
+                left = QWidget(splitter)
+                lv = QVBoxLayout(left); lv.setContentsMargins(0, 0, 0, 0); lv.setSpacing(4)
+                self.search_edit = QLineEdit(left)
+                self.search_edit.setPlaceholderText("Search the guide…  (Ctrl+F)")
+                self.search_edit.setClearButtonEnabled(True)
+                # (F3 / Shift+F3 also step through matches, but are not advertised: on a Mac they
+                # need Fn and were mistaken for the Help key, which is F1 / Fn+F1.)
+                _rk = "Return" if sys.platform == "darwin" else "Enter"
+                self.search_edit.setToolTip(f"Type to search. {_rk} = next match, "
+                                            f"Shift+{_rk} = previous, Esc = clear.")
+                lv.addWidget(self.search_edit)
+                nav = QHBoxLayout(); nav.setSpacing(4)
+                self.prev_btn = QToolButton(left); self.prev_btn.setText("▲")
+                self.prev_btn.setToolTip("Previous match (Shift+Return)" if sys.platform == "darwin" else "Previous match (Shift+Enter)")
+                self.next_btn = QToolButton(left); self.next_btn.setText("▼")
+                self.next_btn.setToolTip("Next match (Return)" if sys.platform == "darwin" else "Next match (Enter)")
+                self.count_label = QLabel("", left)
+                nav.addWidget(self.prev_btn); nav.addWidget(self.next_btn)
+                nav.addWidget(self.count_label, 1)
+                lv.addLayout(nav)
+                self.toc = QTreeWidget(left)
+                self.toc.setHeaderHidden(True)
+                self.toc.setColumnCount(1)
+                self.toc.setToolTip("Contents. While searching, only the sections that "
+                                    "contain the text are listed (with the number of hits).")
+                lv.addWidget(self.toc, 1)
+
+                # ---- right: zoom row + the guide
+                right = QWidget(splitter)
+                rv = QVBoxLayout(right); rv.setContentsMargins(0, 0, 0, 0); rv.setSpacing(4)
+                zrow = QHBoxLayout(); zrow.setSpacing(4)
+                self.top_btn = QPushButton("Top", right)
+                self.top_btn.setToolTip("Back to the title page")
+                self.zoom_out_btn = QPushButton("A−", right); self.zoom_out_btn.setToolTip("Smaller text (Ctrl+−)")
+                self.zoom_in_btn = QPushButton("A+", right); self.zoom_in_btn.setToolTip("Larger text (Ctrl+=)")
+                zrow.addWidget(self.top_btn); zrow.addStretch(1)
+                zrow.addWidget(QLabel(f"Version {APP_VERSION}", right))
+                zrow.addSpacing(10)
+                zrow.addWidget(self.zoom_out_btn); zrow.addWidget(self.zoom_in_btn)
+                rv.addLayout(zrow)
+
+                win = self
+
+                class _GuideBrowser(QTextBrowser):
+                    # Pinch (two fingers) and Ctrl/Cmd + wheel zoom the guide like A- / A+.
+                    def viewportEvent(self, ev):
+                        if win._zoom_event(ev):
+                            return True
+                        return super().viewportEvent(ev)
+
+                    def event(self, ev):
+                        if win._zoom_event(ev):
+                            return True
+                        return super().event(ev)
+
+                    def wheelEvent(self, ev):
+                        if win._zoom_event(ev):
+                            return
+                        super().wheelEvent(ev)
+
+                    def loadResource(self, rtype, url):
+                        if int(rtype) == int(QTextDocument.ImageResource):
+                            img = win._guide_image(url.toString())
+                            if img is not None:
+                                return img
+                        return super().loadResource(rtype, url)
+
+                self.browser = _GuideBrowser(right)
+                self.browser.setOpenLinks(False)
+                self.browser.setOpenExternalLinks(False)
+                self.browser.setUndoRedoEnabled(False)
+                # The guide is a printed-style document: always black on white, also in
+                # the dark theme (its colours and screenshots were designed for that).
+                self.browser.setStyleSheet(
+                    "QTextBrowser { background-color: #FFFFFF; color: #1A1C1E; "
+                    "selection-background-color: #3399FF; selection-color: white; }")
+                self.browser.document().setDocumentMargin(28)
+                rv.addWidget(self.browser, 1)
+
+                splitter.addWidget(left); splitter.addWidget(right)
+                splitter.setStretchFactor(0, 0); splitter.setStretchFactor(1, 1)
+                splitter.setSizes([280, 820])
+
+                if guide is None:
+                    self.browser.setHtml(
+                        "<h2>User Guide not found</h2><p>The file <b>user_guide.zip</b> is "
+                        "missing from this installation. Reinstall Gel Blot Analyzer, or run "
+                        "<code>build_user_guide.py</code> next to the program when running "
+                        "from source.</p>")
+                    self.search_edit.setEnabled(False)
+                else:
+                    html_text = guide[2]
+                    for m in re.finditer(r'<img src="([^"]+)" width="(\d+)" height="(\d+)"', html_text):
+                        self._img_natural[m.group(1)] = (int(m.group(2)), int(m.group(3)))
+                    self._base_html = html_text
+                    self.browser.setHtml(html_text)
+                    self._build_toc()
+
+                # ---- wiring
+                self._search_timer = QTimer(self); self._search_timer.setSingleShot(True)
+                self._search_timer.setInterval(180)
+                self._search_timer.timeout.connect(self._run_search)
+                self.search_edit.textChanged.connect(lambda _t: self._search_timer.start())
+                self.search_edit.returnPressed.connect(self._on_return)
+                self.next_btn.clicked.connect(lambda: self._step(+1))
+                self.prev_btn.clicked.connect(lambda: self._step(-1))
+                self.toc.itemClicked.connect(self._on_toc_clicked)
+                self.toc.itemActivated.connect(self._on_toc_clicked)
+                self.browser.anchorClicked.connect(self._on_anchor)
+                self.top_btn.clicked.connect(lambda: self.browser.verticalScrollBar().setValue(0))
+                self.zoom_in_btn.clicked.connect(lambda: self._zoom(+1))
+                self.zoom_out_btn.clicked.connect(lambda: self._zoom(-1))
+                for seq, fn in (("Ctrl+F", self._focus_search), ("F3", lambda: self._step(+1)),
+                                ("Shift+F3", lambda: self._step(-1)),
+                                ("Ctrl+G", lambda: self._step(+1)),
+                                ("Ctrl+Shift+G", lambda: self._step(-1)),
+                                ("Ctrl+=", lambda: self._zoom(+1)), ("Ctrl++", lambda: self._zoom(+1)),
+                                ("Ctrl+-", lambda: self._zoom(-1))):
+                    sc = QShortcut(QKeySequence(seq), self)
+                    sc.setContext(Qt.WidgetWithChildrenShortcut)
+                    sc.activated.connect(fn)
+                self.search_edit.installEventFilter(self)
+                # Pinch (trackpad, two fingers) and Ctrl/Cmd + mouse wheel zoom the guide, text
+                # AND pictures, like A- / A+.
+                try:
+                    self.browser.viewport().grabGesture(Qt.PinchGesture)
+                except Exception:
+                    pass
+                self._pinch_acc = 0.0
+                self._last_zoom_t = 0.0
+                self._fit_timer = QTimer(self); self._fit_timer.setSingleShot(True)
+                self._fit_timer.setInterval(60)
+                self._fit_timer.timeout.connect(self._fit_images)
+                self._last_fit_width = None
+                self._zoom_steps = 0
+                QTimer.singleShot(0, self._fit_images)
+
+            # ---------------------------------------------------------- pictures
+            def _guide_image(self, name):
+                """QImage for a guide picture, pre-scaled for "name?w=<px>" requests."""
+                base, _, query = name.partition("?")
+                data = self._images_raw.get(base)
+                if data is None:
+                    return None
+                full = self._img_cache.get(base)
+                if full is None:
+                    full = QImage.fromData(data)
+                    if full.isNull():
+                        return None
+                    self._img_cache[base] = full
+                want = None
+                m = re.match(r"w=(\d+)", query)
+                if m:
+                    want = int(m.group(1))
+                elif base in self._img_natural:
+                    want = self._img_natural[base][0]
+                if not want:
+                    return full
+                try:
+                    dpr = float(self.browser.devicePixelRatioF())
+                except Exception:
+                    dpr = 1.0
+                px = max(1, int(round(want * max(1.0, dpr))))
+                if px >= full.width():
+                    img = QImage(full)
+                    img.setDevicePixelRatio(full.width() / float(want))
+                    return img
+                img = full.scaledToWidth(px, Qt.SmoothTransformation)
+                img.setDevicePixelRatio(px / float(want))
+                return img
+
+            def _fit_images(self):
+                """Shrink pictures wider than the page to the page width (keeps aspect)."""
+                try:
+                    doc = self.browser.document()
+                    avail = int(self.browser.viewport().width() - 2 * doc.documentMargin() - 24)
+                except RuntimeError:
+                    return
+                if avail < 80 or avail == self._last_fit_width:
+                    return
+                self._last_fit_width = avail
+                edits = []
+                block = doc.begin()
+                while block.isValid():
+                    it = block.begin()
+                    while not it.atEnd():
+                        frag = it.fragment()
+                        if frag.isValid():
+                            fmt = frag.charFormat()
+                            if fmt.isImageFormat():
+                                imf = fmt.toImageFormat()
+                                base = imf.name().partition("?")[0]
+                                nat = self._img_natural.get(base)
+                                if nat:
+                                    indent = 0
+                                    try:
+                                        indent = int(block.blockFormat().leftMargin()
+                                                     + block.textList().format().indent() * 40
+                                                     if block.textList() else block.blockFormat().leftMargin())
+                                    except Exception:
+                                        pass
+                                    # A- / A+ (and pinch) scale the pictures with the text;
+                                    # never wider than the page.
+                                    zf = 1.0 + 0.1 * getattr(self, '_zoom_steps', 0)
+                                    w = int(round(min(nat[0] * zf, max(60, avail - indent))))
+                                    h = int(round(nat[1] * w / float(nat[0])))
+                                    if int(round(imf.width())) != w or imf.name() != "%s?w=%d" % (base, w):
+                                        edits.append((frag.position(), frag.length(), base, w, h))
+                        it += 1
+                    block = block.next()
+                if not edits:
+                    return
+                vbar = self.browser.verticalScrollBar()
+                frac = vbar.value() / float(vbar.maximum()) if vbar.maximum() > 0 else 0.0
+                cur = QTextCursor(doc)
+                cur.beginEditBlock()
+                for pos, length, base, w, h in edits:
+                    cur.setPosition(pos)
+                    cur.setPosition(pos + length, QTextCursor.KeepAnchor)
+                    f = QTextImageFormat()
+                    f.setName("%s?w=%d" % (base, w))
+                    f.setWidth(w); f.setHeight(h)
+                    cur.mergeCharFormat(f)
+                cur.endEditBlock()
+                QTimer.singleShot(0, lambda: vbar.setValue(int(round(frac * vbar.maximum()))))
+
+            def resizeEvent(self, event):
+                super().resizeEvent(event)
+                try:
+                    self._fit_timer.start()
+                except (AttributeError, RuntimeError):
+                    pass
+
+            def showEvent(self, event):
+                super().showEvent(event)
+                QTimer.singleShot(0, self._fit_images)
+
+            def _zoom(self, step):
+                """A+ / A-: every size in the guide is an explicit pt value (from the Word
+                styles), which QTextEdit.zoomIn() cannot change -- so the HTML is re-laid
+                out with all font sizes scaled (10 % per step), keeping the reading
+                position and the active search."""
+                new_steps = max(-5, min(10, self._zoom_steps + (1 if step > 0 else -1)))
+                if new_steps == self._zoom_steps or not getattr(self, "_base_html", None):
+                    return
+                self._zoom_steps = new_steps
+                factor = 1.0 + 0.1 * new_steps
+
+                def _scale(m):
+                    v = float(m.group(2)) * factor
+                    return "%s%.2fpt" % (m.group(1), v)
+
+                html_text = re.sub(r"(font-size:\s*)([\d.]+)pt", _scale, self._base_html)
+                vbar = self.browser.verticalScrollBar()
+                try:
+                    anchor_pos = self.browser.cursorForPosition(QPoint(0, 0)).position()
+                except Exception:
+                    anchor_pos = 0
+                cur_idx = self._current
+                self.browser.setHtml(html_text)
+                self._last_fit_width = None
+                self._fit_images()
+                self._build_toc()
+                term = self.search_edit.text().strip()
+                if term:
+                    self._run_search()
+                    if self._matches and 0 <= cur_idx < len(self._matches):
+                        self._current = cur_idx
+                        self._paint_matches()
+                        self.count_label.setText("%d of %d" % (cur_idx + 1, len(self._matches)))
+
+                def _restore():
+                    try:
+                        c = QTextCursor(self.browser.document())
+                        c.setPosition(min(anchor_pos, self.browser.document().characterCount() - 1))
+                        vbar.setValue(vbar.value() + self.browser.cursorRect(c).top())
+                    except RuntimeError:
+                        pass
+                QTimer.singleShot(0, _restore)
+                self.zoom_in_btn.setEnabled(new_steps < 10)
+                self.zoom_out_btn.setEnabled(new_steps > -5)
+                self.zoom_in_btn.setToolTip("Larger text (Ctrl+=)  -  now %d%%" % round(factor * 100))
+                self.zoom_out_btn.setToolTip("Smaller text (Ctrl+-)  -  now %d%%" % round(factor * 100))
+
+            # ---------------------------------------------------------- contents
+            def _build_toc(self):
+                self.toc.clear(); self._sections = []
+                doc = self.browser.document()
+                block = doc.begin(); parent = None
+                while block.isValid():
+                    lvl = block.blockFormat().headingLevel()
+                    text = block.text().replace(" ", " ").strip()
+                    if lvl in (1, 2) and text:
+                        if lvl == 1 or parent is None:
+                            item = self._QTreeWidgetItem(self.toc, [text]); parent = item
+                            f = item.font(0); f.setBold(True); item.setFont(0, f)
+                        else:
+                            item = self._QTreeWidgetItem(parent, [text])
+                        item.setData(0, Qt.UserRole, block.position())
+                        item.setToolTip(0, text)
+                        self._sections.append((lvl, text, block.position(), item))
+                    block = block.next()
+                self.toc.collapseAll()
+
+            def _scroll_to_position(self, pos, select_len=0):
+                cur = QTextCursor(self.browser.document())
+                cur.setPosition(pos)
+                if select_len:
+                    cur.setPosition(pos + select_len, QTextCursor.KeepAnchor)
+                self.browser.setTextCursor(cur)
+                # put the target near the top rather than at the bottom edge
+                rect = self.browser.cursorRect(cur)
+                vbar = self.browser.verticalScrollBar()
+                vbar.setValue(vbar.value() + rect.top() - 40)
+
+            def _on_toc_clicked(self, item, _col=0):
+                pos = item.data(0, Qt.UserRole)
+                if pos is None:
+                    return
+                if self._matches:
+                    # with a search active, go to the first hit inside that section
+                    end = self._section_end(int(pos))
+                    for i, c in enumerate(self._matches):
+                        if int(pos) <= c.selectionStart() < end:
+                            self._current = i; self._show_current(); return
+                self._scroll_to_position(int(pos))
+
+            def _section_end(self, start):
+                ends = [p for _l, _t, p, _i in self._sections if p > start]
+                return min(ends) if ends else self.browser.document().characterCount() + 1
+
+            def _on_anchor(self, url):
+                s = url.toString()
+                if s.startswith("#") or (not url.scheme() and url.fragment()):
+                    self.browser.scrollToAnchor(url.fragment() or s[1:])
+                elif url.scheme() in ("http", "https", "mailto"):
+                    QDesktopServices.openUrl(url)
+
+            # ---------------------------------------------------------- search
+            def _focus_search(self):
+                self.search_edit.setFocus(); self.search_edit.selectAll()
+
+            def _gesture_zoom(self, amount):
+                """Accumulate pinch / wheel zoom; one 10 % step per ~0.12 of pinch, at most
+                one step every 120 ms (each step re-lays out the whole guide)."""
+                self._pinch_acc += amount
+                now = time.monotonic()
+                if abs(self._pinch_acc) >= 0.12 and now - self._last_zoom_t >= 0.12:
+                    self._zoom(+1 if self._pinch_acc > 0 else -1)
+                    self._pinch_acc = 0.0
+                    self._last_zoom_t = now
+
+            def _zoom_event(self, event):
+                """Pinch / Ctrl+wheel -> zoom. Returns True when the event was used."""
+                try:
+                    et = event.type()
+                    if et == QEvent.NativeGesture:
+                        if event.gestureType() == Qt.ZoomNativeGesture:
+                            self._gesture_zoom(float(event.value()))
+                            return True
+                        if event.gestureType() == Qt.EndNativeGesture:
+                            self._pinch_acc = 0.0
+                        return False
+                    if et == QEvent.Gesture:
+                        g = event.gesture(Qt.PinchGesture)
+                        if g is not None:
+                            self._gesture_zoom(float(g.scaleFactor()) - 1.0)
+                            return True
+                        return False
+                    if et == QEvent.Wheel and (event.modifiers() & (Qt.ControlModifier | Qt.MetaModifier)):
+                        dy = event.angleDelta().y()
+                        if dy:
+                            self._gesture_zoom(0.12 if dy > 0 else -0.12)
+                        return True
+                except (AttributeError, RuntimeError):
+                    pass
+                return False
+
+            def eventFilter(self, obj, event):
+                try:
+                    if obj is self.search_edit and event.type() == QEvent.KeyPress:
+                        if event.key() == Qt.Key_Escape and self.search_edit.text():
+                            self.search_edit.clear(); return True
+                        if event.key() in (Qt.Key_Return, Qt.Key_Enter) and \
+                                event.modifiers() & Qt.ShiftModifier:
+                            self._step(-1); return True
+                        if event.key() == Qt.Key_Down:
+                            self._step(+1); return True
+                        if event.key() == Qt.Key_Up:
+                            self._step(-1); return True
+                except Exception:
+                    pass
+                return False
+
+            def _on_return(self):
+                if self._search_timer.isActive():
+                    self._search_timer.stop(); self._run_search()
+                    return
+                self._step(+1)
+
+            def _run_search(self):
+                term = self.search_edit.text().strip()
+                doc = self.browser.document()
+                self._matches = []; self._current = -1
+                if len(term) >= 2 or (term and not term.isalnum()):
+                    cur = QTextCursor(doc)
+                    while len(self._matches) < 5000:
+                        cur = doc.find(term, cur)
+                        if cur.isNull():
+                            break
+                        self._matches.append(QTextCursor(cur))
+                    if not self._matches and " " in term:
+                        # no exact phrase: fall back to the first word, so the reader
+                        # still lands somewhere useful
+                        pass
+                self._update_toc_filter(term)
+                if self._matches:
+                    # first hit at or after the current view
+                    top = self.browser.cursorForPosition(QPoint(0, 0)).position()
+                    self._current = next((i for i, c in enumerate(self._matches)
+                                          if c.selectionStart() >= top), 0)
+                    self._show_current()
+                else:
+                    self._paint_matches()
+                    self.count_label.setText("No matches" if term else "")
+                    if term:
+                        self.search_edit.setStyleSheet("QLineEdit { background-color: #FFE0E0; color: #000; }")
+                    else:
+                        self.search_edit.setStyleSheet("")
+
+            def _update_toc_filter(self, term):
+                if not self._sections:
+                    return
+                if not term or not self._matches:
+                    for _l, t, _p, item in self._sections:
+                        item.setText(0, t); item.setHidden(False)
+                    if not term:
+                        self.toc.collapseAll()
+                    return
+                starts = [p for _l, _t, p, _i in self._sections]
+                counts = [0] * len(self._sections)
+                import bisect
+                for c in self._matches:
+                    i = bisect.bisect_right(starts, c.selectionStart()) - 1
+                    if i >= 0:
+                        counts[i] += 1
+                # a chapter stays visible when any of its sections has a hit
+                totals = list(counts)
+                for i, (lvl, _t, _p, item) in enumerate(self._sections):
+                    if lvl == 2:
+                        j = i
+                        while j >= 0 and self._sections[j][0] != 1:
+                            j -= 1
+                        if j >= 0:
+                            totals[j] += counts[i]
+                for i, (lvl, t, _p, item) in enumerate(self._sections):
+                    n = counts[i] if lvl == 2 else totals[i]
+                    item.setHidden(n == 0)
+                    item.setText(0, "%s  (%d)" % (t, n) if n else t)
+                self.toc.expandAll()
+
+            def _paint_matches(self):
+                sels = []
+                hl = QTextCharFormat(); hl.setBackground(QColor("#FFF176")); hl.setForeground(QColor("#000000"))
+                cur_f = QTextCharFormat(); cur_f.setBackground(QColor("#FF9800")); cur_f.setForeground(QColor("#000000"))
+                for i, c in enumerate(self._matches):
+                    s = QTextEdit.ExtraSelection()
+                    s.cursor = c
+                    s.format = cur_f if i == self._current else hl
+                    sels.append(s)
+                self.browser.setExtraSelections(sels)
+
+            def _show_current(self):
+                if not self._matches:
+                    return
+                self._current %= len(self._matches)
+                c = self._matches[self._current]
+                self._paint_matches()
+                self.search_edit.setStyleSheet("")
+                self.count_label.setText("%d of %d%s" % (self._current + 1, len(self._matches),
+                                                         "+" if len(self._matches) >= 5000 else ""))
+                self.browser.setTextCursor(QTextCursor(c.document()))   # drop selection
+                rect = self.browser.cursorRect(c)
+                vbar = self.browser.verticalScrollBar()
+                h = self.browser.viewport().height()
+                if rect.top() < 40 or rect.bottom() > h - 40:
+                    vbar.setValue(vbar.value() + rect.top() - h // 3)
+                # mark the section in the contents
+                starts = [p for _l, _t, p, _i in self._sections]
+                if starts:
+                    import bisect
+                    i = bisect.bisect_right(starts, c.selectionStart()) - 1
+                    if i >= 0:
+                        self.toc.setCurrentItem(self._sections[i][3])
+
+            def _step(self, d):
+                if not self._matches:
+                    if self.search_edit.text().strip():
+                        self._run_search()
+                    return
+                self._current = (self._current + d) % len(self._matches)
+                self._show_current()
+
+            def search(self, text):
+                """Open-with-search entry point (also used by tests)."""
+                self.search_edit.setText(text)
+                self._search_timer.stop()
+                self._run_search()
 
 
         class PredictionResultDialog(ManagedDialog):
@@ -2624,6 +3248,78 @@ if __name__ == "__main__":
                 return self.final_predicted_mw
 
         class GlycosylationMapperDialog(ManagedDialog):
+            def _update_column_direction(self):
+                """Side by side when both columns fit at their natural width, else stacked."""
+                try:
+                    lay = getattr(self, '_cols_layout', None)
+                    if lay is None:
+                        return
+                    need = sum(max(g.minimumSizeHint().width(), g.sizeHint().width() * 0.75)
+                               for g in (self._left_group_boxes[0], self._right_groups[0])) + lay.spacing() + 40
+                    avail = self._cols_scroll.viewport().width()
+                    want = QBoxLayout.LeftToRight if avail >= need else QBoxLayout.TopToBottom
+                    if lay.direction() != want:
+                        lay.setDirection(want)
+                        if want == QBoxLayout.TopToBottom:
+                            # stacked: the text boxes get a sensible height instead of sharing a
+                            # squeezed column
+                            for w in self._text_boxes.values():
+                                if int(w.property("_gba_fixed_h") or 0) <= 0:
+                                    w.setMinimumHeight(max(int(w.property("_gba_default_min") or 0), 120))
+                        else:
+                            for w in self._text_boxes.values():
+                                if int(w.property("_gba_fixed_h") or 0) <= 0:
+                                    w.setMinimumHeight(int(w.property("_gba_default_min") or 0))
+                except (AttributeError, RuntimeError):
+                    pass
+
+            def resizeEvent(self, event):
+                super().resizeEvent(event)
+                QTimer.singleShot(0, self._update_column_direction)
+
+            def _fit_text_frames(self):
+                """Each frame hugs its text box: a box with a chosen height gets a frame that fits
+                it (no empty band around it); boxes on automatic height share the free space,
+                and when every box has a chosen height the rest goes below them."""
+                try:
+                    lay = self._left_col
+                    any_auto = False
+                    for k, w in self._text_boxes.items():
+                        g = self._text_groups[k]
+                        fixed = int(w.property("_gba_fixed_h") or 0) > 0
+                        g.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum if fixed else QSizePolicy.Preferred)
+                        lay.setStretchFactor(g, 0 if fixed else (0 if k == "sequence" else 1))
+                        any_auto = any_auto or (not fixed and k != "sequence")
+                    self._left_tail.changeSize(0, 0, QSizePolicy.Minimum,
+                                               QSizePolicy.Minimum if any_auto else QSizePolicy.Expanding)
+                    lay.invalidate()
+                except Exception:
+                    log_traceback()
+
+            def _on_text_box_resized(self, key, h):
+                """Corner grip of a text box: remember its height (None = back to automatic)."""
+                w = self._text_boxes.get(key)
+                if h is None and w is not None:
+                    w.setProperty("_gba_fixed_h", 0)
+                    w.setMinimumHeight(int(w.property("_gba_default_min") or 0))
+                    w.setMaximumHeight(16777215)
+                elif w is not None:
+                    w.setProperty("_gba_fixed_h", int(h))
+                self._fit_text_frames()
+                try:
+                    data = _gba_load_settings_dict()
+                    hs = data.get("protein_analysis_box_heights")
+                    hs = dict(hs) if isinstance(hs, dict) else {}
+                    if h is None:
+                        hs.pop(key, None)
+                    else:
+                        hs[key] = int(h)
+                    data["protein_analysis_box_heights"] = hs
+                    os.makedirs(os.path.dirname(_gba_settings_filepath()), exist_ok=True)
+                    _atomic_write_json(_gba_settings_filepath(), data)
+                except Exception:
+                    log_traceback("save protein box height")
+
             """
             A dialog for analyzing a protein sequence for N-glycosylation sites
             and calculating potential molecular weights of glycosylated and oligomeric fragments.
@@ -2650,7 +3346,11 @@ if __name__ == "__main__":
 
                 # --- UI Setup --- 
                 main_dialog_layout = QVBoxLayout(self)
-                main_columns_layout = QHBoxLayout()
+                # The two columns sit side by side on a wide window and stack on a narrow one;
+                # everything is inside a scroll area, so on a small screen the content scrolls
+                # instead of being squeezed until labels and boxes overlap.
+                main_columns_layout = QBoxLayout(QBoxLayout.LeftToRight)
+                self._cols_layout = main_columns_layout
                 left_column_layout = QVBoxLayout()
                 right_column_layout = QVBoxLayout()
                 readable_font = QFont("Courier New", 10)
@@ -2680,6 +3380,31 @@ if __name__ == "__main__":
                 self.potential_fragments_text.setFont(readable_font)
                 output_layout.addWidget(self.potential_fragments_text)
                 left_column_layout.addWidget(output_group, 1)
+                # Each text box has a corner grip (like the Top Labels box): drag it to make the
+                # box taller or shorter; double-click it to go back to the automatic height.
+                # Heights are remembered.
+                self._text_boxes = {"sequence": self.sequence_entry,
+                                    "analysis": self.sequence_analysis_text,
+                                    "fragments": self.potential_fragments_text}
+                self._text_groups = {"sequence": input_group, "analysis": analysis_group,
+                                     "fragments": output_group}
+                self._left_col = left_column_layout
+                self._left_tail = QSpacerItem(0, 0, QSizePolicy.Minimum, QSizePolicy.Expanding)
+                left_column_layout.addItem(self._left_tail)
+                try:
+                    _hs = _gba_load_settings_dict().get("protein_analysis_box_heights")
+                    _hs = _hs if isinstance(_hs, dict) else {}
+                except Exception:
+                    _hs = {}
+                for _k, _w in self._text_boxes.items():
+                    # all three boxes span the full width of the column (same width)
+                    _w.setSizePolicy(QSizePolicy.Expanding, _w.sizePolicy().verticalPolicy())
+                    _w.setProperty("_gba_default_min", _w.minimumHeight())
+                    _CornerResizeGrip(_w, on_done=lambda h, k=_k: self._on_text_box_resized(k, h), min_h=50)
+                    if int(_hs.get(_k, 0) or 0) > 0:
+                        _w.setProperty("_gba_fixed_h", int(_hs[_k]))
+                        _w.setFixedHeight(int(_hs[_k]))
+                self._fit_text_frames()
                 physicochem_group = QGroupBox("Physicochemical Properties")
                 props_layout = QGridLayout(physicochem_group)
                 props_layout.addWidget(QLabel("<b>Isoelectric Point (pI):</b>"), 0, 0)
@@ -2762,7 +3487,17 @@ if __name__ == "__main__":
                 right_column_layout.addStretch(1)
                 main_columns_layout.addLayout(left_column_layout, 1)
                 main_columns_layout.addLayout(right_column_layout, 1)
-                main_dialog_layout.addLayout(main_columns_layout)
+                _cols_w = QWidget()
+                _cols_w.setLayout(main_columns_layout)
+                main_columns_layout.setContentsMargins(0, 0, 0, 0)
+                self._cols_scroll = QScrollArea()
+                self._cols_scroll.setWidgetResizable(True)
+                self._cols_scroll.setFrameShape(QFrame.NoFrame)
+                self._cols_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+                self._cols_scroll.setWidget(_cols_w)
+                main_dialog_layout.addWidget(self._cols_scroll, 1)
+                self._left_group_boxes = (input_group, analysis_group, output_group)
+                self._right_groups = (physicochem_group, params_group)
                 io_layout = QHBoxLayout()
                 self.export_button = QPushButton("Export Analysis"); self.export_button.clicked.connect(self._export_data)
                 self.load_button = QPushButton("Load Analysis"); self.load_button.clicked.connect(self._load_data)
@@ -2962,6 +3697,63 @@ if __name__ == "__main__":
                 if self.base_protein_mw_input_da.signalsBlocked(): return
                 self.update_potential_fragments()
 
+            _SEQ_FONT = "Menlo, Consolas, 'Courier New', monospace"
+
+            def _seq_blocks_per_row(self, n_res):
+                """How many 10-residue blocks fit across the results box (at least one)."""
+                try:
+                    w = self.sequence_analysis_text.viewport().width() - 2 * self.sequence_analysis_text.document().documentMargin() - 8
+                    f = QFont(); f.setFamilies(["Menlo", "Consolas", "Courier New"]); f.setStyleHint(QFont.Monospace)
+                    f.setPointSizeF(self.sequence_analysis_text.font().pointSizeF())
+                    cw = max(1.0, QFontMetrics(f).horizontalAdvance("M"))
+                    nd = len(str(max(1, n_res)))
+                    chars = int(w / cw)
+                    return max(1, (chars - 6 - 2 - 2 - nd + 1) // 11)
+                except Exception:
+                    return 1
+
+            def _format_sequence_blocks(self, sequence, k=None):
+                """Residue numbers + blocks of 10, as many blocks per row as the box is wide."""
+                k = k or self._seq_blocks_per_row(len(sequence))
+                per = 10 * k; nd = len(str(max(1, len(sequence)))); out = []
+                for i in range(0, len(sequence), per):
+                    row = sequence[i:i + per]
+                    blocks = " ".join(row[j:j + 10] for j in range(0, len(row), 10))
+                    out.append(f"{str(i + 1):>6}  {blocks:<{per + k - 1}}  {str(i + len(row)):>{nd}}")
+                return "\n".join(out)
+
+            def _render_sequence_analysis(self):
+                parts = getattr(self, '_seq_html_tail', None)
+                seq = getattr(self, '_seq_display', '')
+                if parts is None or not seq:
+                    return
+                te = self.sequence_analysis_text
+                k = self._seq_blocks_per_row(len(seq)) + 1     # start one above the estimate
+                vb = te.verticalScrollBar(); v = vb.value()
+                avail = te.viewport().width() - 4
+                while True:
+                    te.setHtml(f'<pre style="font-family:{self._SEQ_FONT}">'
+                               + html.escape(self._format_sequence_blocks(seq, k)) + "</pre>" + parts)
+                    doc = te.document()
+                    doc.setTextWidth(-1)
+                    fits = doc.idealWidth() <= avail
+                    doc.setTextWidth(te.viewport().width())
+                    if fits or k <= 1:
+                        break
+                    k -= 1                                       # measured: one block fewer
+                self._seq_last_k = self._seq_blocks_per_row(len(seq))
+                vb.setValue(v)
+
+            def eventFilter(self, obj, event):
+                try:
+                    if obj is self.sequence_analysis_text.viewport() and event.type() == QEvent.Resize:
+                        seq = getattr(self, '_seq_display', '')
+                        if seq and self._seq_blocks_per_row(len(seq)) != getattr(self, '_seq_last_k', None):
+                            QTimer.singleShot(0, self._render_sequence_analysis)
+                except (AttributeError, RuntimeError):
+                    pass
+                return super().eventFilter(obj, event)
+
             def _format_sequence_with_numbers(self, sequence, line_length=10):
                 output = []
                 # Iterate through the sequence in steps of line_length (e.g., 10)
@@ -3038,14 +3830,19 @@ if __name__ == "__main__":
                     locations = [(match.start(), match.group()) for match in matches]
                     self.num_glycosylation_sites = len(locations)
                     self.num_glycans_spinbox.blockSignals(True); self.num_glycans_spinbox.setValue(self.num_glycosylation_sites); self.num_glycans_spinbox.blockSignals(False)
-                    display_html_parts = ["<pre>", self._format_sequence_with_numbers(self.sequence), "</pre>", "<b>Potential N-Glycosylation Sites:</b>"]
+                    display_html_parts = ["<b>Potential N-Glycosylation Sites:</b>"]
                     if self.num_glycosylation_sites > 0:
                         site_lines = [f" - Site at position {loc + 1} (Sequence: {seq})" for loc, seq in locations]
                         display_html_parts.append("<ul><li>" + "</li><li>".join(site_lines) + "</li></ul>")
                         display_html_parts.append(f"<b>Total Potential Sites Found: {self.num_glycosylation_sites}</b>")
                     else: 
                         display_html_parts.append("<p> - None found.</p>")
-                    self.sequence_analysis_text.setHtml("".join(display_html_parts))
+                    self._seq_html_tail = "".join(display_html_parts)
+                    self._seq_display = self.sequence
+                    if not getattr(self, '_seq_filter_on', False):
+                        self.sequence_analysis_text.viewport().installEventFilter(self)
+                        self._seq_filter_on = True
+                    self._render_sequence_analysis()
                 except Exception as e: self.sequence_analysis_text.setPlainText(f"An error occurred: {e}")
                 self.update_potential_fragments()
                 self._update_charge_display()
@@ -11803,6 +12600,7 @@ if __name__ == "__main__":
                 # --- Selection rectangle (marquee) and smart alignment guides ---
                 if self.app_instance and (self.app_instance.current_selection_mode in (
                         "select_custom_item", "dragging_custom_item")
+                        or getattr(self.app_instance, 'overlay_interaction_mode', None)
                         or self.preview_marker_enabled
                         or getattr(self.app_instance, 'drawing_mode', None) in ('line', 'rectangle', 'arrow')):
                     try:
@@ -12787,7 +13585,7 @@ if __name__ == "__main__":
             }
 
             def __init__(self, gel_pil_image, gel_region_def, is_quad_warp,
-                        parent_app, initial_band_settings, gel_color_np=None):
+                        parent_app, initial_band_settings, gel_color_np=None, gel_display_np=None):
                 super().__init__(parent_app)
                 self.setWindowTitle("Auto Gel Analysis  —  One-Step Wizard")
                 # Restore the user's last size/position (clamped to the screen), else
@@ -12861,6 +13659,23 @@ if __name__ == "__main__":
                     color_raw = None
                 self._gel_color_raw = color_raw
                 self._gel_color = color_raw.copy() if color_raw is not None else None
+                # Transparent pixels (the corners a rotation leaves) are not gel. The gel itself
+                # is analysed exactly as it is; only the DISPLAY window and the lane finder
+                # ignore these pixels (see _opaque_window / _comb_lane_detection).
+                self._gel_transp_raw = None
+                # DISPLAY copy: the region exactly as the main preview shows it (inversion,
+                # levels, gamma, CLAHE ...), composited over white like the viewer. Used only
+                # to DRAW the gel in the wizard; every measurement uses the analysis arrays.
+                self._disp_raw = self._display_gray(gel_display_np, self._gel_arr_raw.shape[:2])
+                self._gel_disp_arr = None
+                try:
+                    if color_raw is not None and color_raw.ndim == 3 and color_raw.shape[2] == 4 \
+                            and color_raw.shape[:2] == self._gel_arr_raw.shape[:2]:
+                        _tr = color_raw[..., 3] == 0
+                        if _tr.any() and (~_tr).any():
+                            self._gel_transp_raw = _tr
+                except Exception:
+                    log_traceback()
 
                 # ── Step 0: Task-selection flags ─────────────────────────
                 self._do_crop         = True
@@ -13253,8 +14068,14 @@ if __name__ == "__main__":
                 self._prep_grid_size_spin.setValue(self._prep_grid_size)
                 self._prep_grid_size_spin.setPrefix("Spacing (px): ")
                 self._prep_grid_size_spin.valueChanged.connect(self._on_prep_grid_size)
+                self._prep_auto_rot_btn = QPushButton("Auto Straighten")
+                self._prep_auto_rot_btn.setToolTip(
+                    "Measure the tilt of the gel from its bands and set the Rotation slider so the "
+                    "bands are horizontal and the lanes vertical.")
+                self._prep_auto_rot_btn.clicked.connect(self._prep_auto_straighten)
                 grid_row.addWidget(self._prep_grid_x_chk)
                 grid_row.addWidget(self._prep_grid_y_chk)
+                grid_row.addWidget(self._prep_auto_rot_btn)
                 grid_row.addSpacing(8)
                 grid_row.addWidget(self._prep_grid_size_spin)
                 grid_row.addStretch()
@@ -13466,7 +14287,7 @@ if __name__ == "__main__":
                 cached = getattr(self, '_prep_preview_src', None)
                 if cached is not None and getattr(self, '_prep_preview_src_dim', None) == dim:
                     return cached
-                full = self._gel_arr_raw
+                full = self._disp_raw if getattr(self, '_disp_raw', None) is not None else self._gel_arr_raw
                 h, w = full.shape[:2]
                 scale = min(1.0, dim / float(max(h, w) or 1))
                 if scale < 1.0:
@@ -13478,6 +14299,45 @@ if __name__ == "__main__":
                 self._prep_preview_src = small
                 self._prep_preview_src_dim = dim
                 return small
+
+            @staticmethod
+            def _display_gray(disp, shape):
+                """float32 0..1 grey picture of a display image (H x W [x C]) composited over
+                white, resized to `shape` if needed; None when no display image was given."""
+                if disp is None:
+                    return None
+                try:
+                    a = np.asarray(disp)
+                    mx = 65535.0 if a.dtype == np.uint16 else 255.0
+                    if a.ndim == 3 and a.shape[2] >= 3:
+                        g = a[..., :3].astype(np.float32).mean(axis=2) / mx
+                        if a.shape[2] == 4:
+                            al = a[..., 3].astype(np.float32) / mx
+                            g = g * al + (1.0 - al)
+                    else:
+                        g = a.astype(np.float32) / mx
+                    if g.shape != tuple(shape):
+                        g = cv2.resize(g, (int(shape[1]), int(shape[0])), interpolation=cv2.INTER_AREA)
+                    return np.clip(g, 0.0, 1.0)
+                except Exception:
+                    log_traceback()
+                    return None
+
+            @staticmethod
+            def _opaque_window(src, mask):
+                """2nd/98th percentile display window of `src`, from the opaque pixels only
+                (`mask` = transparent pixels at full resolution, or None)."""
+                if mask is not None:
+                    try:
+                        m = mask if mask.shape == src.shape else cv2.resize(
+                            mask.astype(np.uint8), (src.shape[1], src.shape[0]),
+                            interpolation=cv2.INTER_NEAREST).astype(bool)
+                        vals = src[~m]
+                        if vals.size > 100:
+                            return display_percentiles(vals, 2.0, 98.0)
+                    except Exception:
+                        pass
+                return display_percentiles(src, 2.0, 98.0)
 
             def _prep_display_range(self):
                 """Cached 2nd/98th percentile display window for the prep preview.
@@ -13493,6 +14353,8 @@ if __name__ == "__main__":
                 window taken from the untransformed gel keeps the preview photometrically
                 stable while you align it.
                 """
+                if getattr(self, '_disp_raw', None) is not None:
+                    return (0.0, 1.0)          # the main preview's own rendering, as is
                 cached = getattr(self, '_prep_disp_range', None)
                 if cached is not None:
                     return cached
@@ -13500,7 +14362,7 @@ if __name__ == "__main__":
                 # The downscaled copy is already a faithful sample of the intensity
                 # distribution, so the percentiles match the full-resolution ones closely
                 # while costing a fraction as much to compute.
-                self._prep_disp_range = display_percentiles(src, 2.0, 98.0)
+                self._prep_disp_range = self._opaque_window(src, getattr(self, '_gel_transp_raw', None))
                 return self._prep_disp_range
 
             def _on_prep_geometry_changed(self):
@@ -13528,7 +14390,7 @@ if __name__ == "__main__":
                         new_h = int(h * cos_a + w * sin_a)
                         M[0, 2] += (new_w / 2.0) - w / 2.0
                         M[1, 2] += (new_h / 2.0) - h / 2.0
-                        fill_val = float(np.mean(arr))
+                        fill_val = 1.0 if getattr(self, '_disp_raw', None) is not None else float(np.mean(arr))
                         arr = cv2.warpAffine(arr, M, (new_w, new_h),
                                             flags=cv2.INTER_LINEAR,
                                             borderMode=cv2.BORDER_CONSTANT, borderValue=fill_val)
@@ -13551,7 +14413,7 @@ if __name__ == "__main__":
                             dst_pts[3][0] = w * (-skew_amt) / 2.0
                             dst_pts[2][0] = w * (1.0 + skew_amt / 2.0)
                         M_sk = cv2.getPerspectiveTransform(src_pts, dst_pts)
-                        fill_val = float(np.mean(arr))
+                        fill_val = 1.0 if getattr(self, '_disp_raw', None) is not None else float(np.mean(arr))
                         arr = cv2.warpPerspective(arr, M_sk, (w, h),
                                                 borderMode=cv2.BORDER_CONSTANT,
                                                 borderValue=fill_val)
@@ -13695,12 +14557,56 @@ if __name__ == "__main__":
                 except Exception:
                     pass
 
+            def _warp_display(self, angle, skew_amt, l, r, t, b):
+                """The display copy put through the SAME rotation / skew / crop as the gel."""
+                d = getattr(self, '_disp_raw', None)
+                if d is None:
+                    return None
+                try:
+                    d = d.copy(); h, w = d.shape[:2]
+                    if abs(angle) > 0.05:
+                        M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), -angle, 1.0)
+                        cos_a = abs(np.cos(np.radians(angle))); sin_a = abs(np.sin(np.radians(angle)))
+                        nw = int(h * sin_a + w * cos_a); nh = int(h * cos_a + w * sin_a)
+                        M[0, 2] += nw / 2.0 - w / 2.0; M[1, 2] += nh / 2.0 - h / 2.0
+                        d = cv2.warpAffine(d, M, (nw, nh), flags=cv2.INTER_CUBIC,
+                                           borderMode=cv2.BORDER_CONSTANT, borderValue=1.0)
+                        h, w = d.shape[:2]
+                    if abs(skew_amt) > 0.005:
+                        src_pts = np.float32([[0, 0], [w, 0], [w, h], [0, h]]); dst_pts = src_pts.copy()
+                        if skew_amt > 0:
+                            dst_pts[0][0] = w * skew_amt / 2.0; dst_pts[1][0] = w * (1.0 - skew_amt / 2.0)
+                        else:
+                            dst_pts[3][0] = w * (-skew_amt) / 2.0; dst_pts[2][0] = w * (1.0 + skew_amt / 2.0)
+                        d = cv2.warpPerspective(d, cv2.getPerspectiveTransform(src_pts, dst_pts), (w, h),
+                                                flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT,
+                                                borderValue=1.0)
+                    if l or r or t or b:
+                        d = d[t:h - b, l:w - r]
+                    return np.clip(d, 0.0, 1.0).astype(np.float32)
+                except Exception:
+                    log_traceback()
+                    return None
+
+            def _prep_auto_straighten(self):
+                """Step 2 ▸ Auto Straighten: Rotation slider from the measured tilt."""
+                try:
+                    ang, _c = self.parent_app._estimate_tilt_deg(self._gel_arr_raw)
+                except Exception:
+                    ang = None
+                if ang is None:
+                    return
+                self._prep_sl_rot.setValue(int(round(ang * 10.0)))
+
             def _lock_geometry_and_go_to_lanes(self):
                 """
                 Calculates and bakes cumulative transformations into the core active array 
                 to yield a straightened, pre-cropped baseline image.
                 """
                 angle = self._prep_sl_rot.value() / 10.0
+                fa = getattr(self, '_forced_angle', None)   # exact angle set by the AI (0.05° steps)
+                if fa is not None and abs(fa - angle) <= 0.06:
+                    angle = float(fa)
                 skew_amt = self._prep_sl_skew.value() / 100.0
                 l = self._prep_crop_l.value()
                 r = self._prep_crop_r.value()
@@ -13738,11 +14644,11 @@ if __name__ == "__main__":
                         fill_val = float(np.mean(arr))
                         if carr is not None:
                             carr = cv2.warpAffine(carr, M, (new_w, new_h),
-                                                flags=cv2.INTER_LINEAR,
+                                                flags=cv2.INTER_CUBIC,
                                                 borderMode=cv2.BORDER_CONSTANT,
                                                 borderValue=_color_fill(carr))
                         arr = cv2.warpAffine(arr.astype(np.float64), M, (new_w, new_h),
-                                            flags=cv2.INTER_LINEAR,
+                                            flags=cv2.INTER_CUBIC,
                                             borderMode=cv2.BORDER_CONSTANT, borderValue=fill_val)
                         h, w = arr.shape[:2]
                     except Exception:
@@ -13763,16 +14669,19 @@ if __name__ == "__main__":
                         fill_val = float(np.mean(arr))
                         if carr is not None:
                             carr = cv2.warpPerspective(carr, M_sk, (w, h),
-                                                    flags=cv2.INTER_LINEAR,
+                                                    flags=cv2.INTER_CUBIC,
                                                     borderMode=cv2.BORDER_CONSTANT,
                                                     borderValue=_color_fill(carr))
                         arr = cv2.warpPerspective(arr.astype(np.float32), M_sk, (w, h),
+                                                flags=cv2.INTER_CUBIC,
                                                 borderMode=cv2.BORDER_CONSTANT,
                                                 borderValue=fill_val).astype(np.float64)
                         h, w = arr.shape[:2]
                     except Exception:
                         pass
 
+                # cubic interpolation can overshoot slightly at sharp edges: keep the data range
+                arr = np.clip(arr, 0.0, float(self._max_val))
                 # Apply crop
                 if l or r or t or b:
                     arr = arr[t:h - b, l:w - r]
@@ -13781,6 +14690,7 @@ if __name__ == "__main__":
 
                 self._gel_arr = arr.copy()
                 self._gel_disp_cache = None   # see _gel_display_array()
+                self._gel_disp_arr = self._warp_display(angle, skew_amt, l, r, t, b)
                 self._gel_color = carr.copy() if carr is not None else None
                 if getattr(self, '_gel_inverted', False):
                     self._inv_arr = self._gel_arr.copy()
@@ -13891,6 +14801,13 @@ if __name__ == "__main__":
                 self._p1_del_btn = QPushButton("Delete Selected Lane")
                 self._p1_del_btn.setEnabled(False)
                 self._p1_del_btn.clicked.connect(self._delete_selected_lane)
+                self._p1_del_btn.setToolTip("Delete the selected lane (Delete / Backspace key).")
+                # Delete / Backspace remove the selected lane wherever the focus is on this page
+                # (the plot canvas and the sliders swallow key presses otherwise).
+                for _seq in (QKeySequence(Qt.Key_Delete), QKeySequence(Qt.Key_Backspace)):
+                    _sc = QShortcut(_seq, self)
+                    _sc.setContext(Qt.WindowShortcut)
+                    _sc.activated.connect(self._delete_key_pressed)
                 
                 self._p1_reset_shape_btn = QPushButton("Reset Lane Shape")
                 self._p1_reset_shape_btn.setToolTip(
@@ -13905,6 +14822,29 @@ if __name__ == "__main__":
                 btn_row.addWidget(self._p1_del_btn)
                 btn_row.addWidget(self._p1_reset_shape_btn)
                 g.addWidget(_btn_box, 5, 0, 1, 2)
+
+                # Whole-gel images: lanes from the comb wells (v9.9.1)
+                self._p1_comb_cb = QCheckBox("Whole gel: find lanes from the wells / gel body")
+                self._p1_comb_cb.setChecked(False)   # off by default; tick it for a whole-gel image
+                self._p1_comb_cb.setToolTip(
+                    "When the image shows the whole gel (wells at the top, gel walls, dye front), the "
+                    "evenly spaced comb wells mark every lane. The lanes then sit under the wells, run "
+                    "from just above the highest ladder band to above the dye front, and lean with the "
+                    "gel. Ignored when no comb is visible (a gel already cropped to its lanes).")
+                self._p1_comb_cb.toggled.connect(lambda *_a: (setattr(self, '_slider_mode', False),
+                                                              self._run_lane_detection()))
+                # Resize ALL lanes at once (each about its own centre)
+                _rs_box, rs_row = _make_flow_box()
+                rs_row.addWidget(self._p1_comb_cb)
+                rs_row.addWidget(QLabel("   All lanes:"))
+                for txt, dw, dh, tip in (("Narrower", 0.95, 1.0, "Make every lane 5 % narrower"),
+                                         ("Wider", 1.05, 1.0, "Make every lane 5 % wider"),
+                                         ("Shorter", 1.0, 0.95, "Make every lane 5 % shorter (top and bottom move in)"),
+                                         ("Taller", 1.0, 1.05, "Make every lane 5 % taller (top and bottom move out)")):
+                    b_ = QPushButton(txt); b_.setToolTip(tip)
+                    b_.clicked.connect(lambda _c=False, a_=dw, b2=dh: self._scale_all_lanes(a_, b2))
+                    rs_row.addWidget(b_)
+                g.addWidget(_rs_box, 6, 0, 1, 2)
 
                 g.setColumnStretch(1, 1)
                 layout.addWidget(ctrl)
@@ -13938,22 +14878,44 @@ if __name__ == "__main__":
                     self._lane_detect_timer = t
                 t.start()
 
+            def _delete_key_pressed(self):
+                if getattr(self, '_phase', None) != 2:
+                    return
+                fw = QApplication.focusWidget()
+                if isinstance(fw, (QLineEdit, QAbstractSpinBox, QTextEdit)):
+                    return
+                if getattr(self, '_selected_lane_idx', -1) is not None and getattr(self, '_selected_lane_idx', -1) >= 0:
+                    self._delete_selected_lane()
+
+            def _sliders_take_over(self):
+                """A lane-detection slider was moved: the user wants the slider-based detection,
+                so leave the whole-gel (wells / gel body) lanes -- they ignore the sliders."""
+                self._slider_mode = True
+                cb = getattr(self, '_p1_comb_cb', None)
+                if cb is not None and cb.isChecked() and getattr(self, '_comb_result', None):
+                    cb.blockSignals(True); cb.setChecked(False); cb.blockSignals(False)
+                    self._comb_result = None
+
             def _on_p1_smooth_changed(self, v):
+                self._sliders_take_over()
                 self._lane_smooth = v / 10.0
                 self._p1_lbl_sm.setText(f"Smoothing σ  {self._lane_smooth:.1f}")
                 self._schedule_lane_detection()
 
             def _on_p1_prom_changed(self, v):
+                self._sliders_take_over()
                 self._lane_prom = v / 100.0
                 self._p1_lbl_pr.setText(f"Min Prominence  {self._lane_prom:.2f}")
                 self._schedule_lane_detection()
 
             def _on_p1_ht_changed(self, v):
+                self._sliders_take_over()
                 self._lane_height = v / 100.0
                 self._p1_lbl_ht.setText(f"Min Height  {self._lane_height:.2f}")
                 self._schedule_lane_detection()
 
             def _on_p1_dist_changed(self, v):
+                self._sliders_take_over()
                 self._lane_dist = v
                 self._p1_lbl_d.setText(f"Min Spacing  {v} px")
                 self._schedule_lane_detection()
@@ -14529,9 +15491,96 @@ if __name__ == "__main__":
                         best_score, best_pk = score, pk
                 return best_pk.astype(int)
 
+            def _scale_all_lanes(self, fw, fh):
+                """Width / height of every lane x fw / fh, about each lane's own centre (the
+                lanes become outlines, so their lean and shape are kept)."""
+                if not getattr(self, '_lane_bounds', None):
+                    return
+                self._sync_lane_skew_length()
+                H, W = self._gel_arr.shape[:2]
+                for i in range(len(self._lane_bounds)):
+                    cs = self._lane_corners(i)
+                    (tlx, tly), (trx, try_), (brx, bry), (blx, bly) = cs
+                    ty = 0.5 * (tly + try_); by = 0.5 * (bly + bry); cy = 0.5 * (ty + by)
+                    nty = cy + (ty - cy) * fh; nby = cy + (by - cy) * fh
+                    nty = max(0.0, nty); nby = min(float(H - 1), nby)
+
+                    def edge_x(xt, xb, y):        # x of a lane side at height y (straight side)
+                        return xt + (xb - xt) * ((y - ty) / (by - ty) if by != ty else 0.0)
+                    lt, lb = edge_x(tlx, blx, nty), edge_x(tlx, blx, nby)
+                    rt, rb = edge_x(trx, brx, nty), edge_x(trx, brx, nby)
+                    ct, cb = 0.5 * (lt + rt), 0.5 * (lb + rb)
+                    lt, rt = ct + (lt - ct) * fw, ct + (rt - ct) * fw
+                    lb, rb = cb + (lb - cb) * fw, cb + (rb - cb) * fw
+                    if rt - lt < 3 or rb - lb < 3:
+                        continue
+                    self._set_lane_corners(i, [(lt, nty), (rt, nty), (rb, nby), (lb, nby)])
+                try:
+                    self._redraw_lanes_keep()
+                except Exception:
+                    log_traceback()
+
+            def _comb_lane_detection(self):
+                """Lanes of a WHOLE-gel image from its comb wells (gba_ai_gel.detect_comb_lanes).
+                Returns True when it set the lanes."""
+                self._comb_result = None
+                cb = getattr(self, '_p1_comb_cb', None)
+                whole = cb is None or cb.isChecked()
+                if not whole and getattr(self, '_slider_mode', False):
+                    return False          # the user is tuning the profile detection with the sliders
+                try:
+                    import gba_ai_gel as _G
+                    det = np.asarray(self._inv_arr, dtype=np.float32)
+                    gc = getattr(self, '_gel_color', None)
+                    if gc is not None and gc.ndim == 3 and gc.shape[2] == 4 and gc.shape[:2] == det.shape:
+                        tm = gc[..., 3] == 0
+                        if tm.any() and (~tm).any():
+                            # a COPY for lane finding only: rotation corners look like surround
+                            det = det.copy(); det[tm] = float(np.median(det[~tm]))
+                    if not whole:
+                        # Target Lanes = Auto: lanes from the bands (each band a horizontal stroke,
+                        # strokes stacked in a column = a lane); the column-profile peaks below
+                        # are used when this finds no plausible layout or the sliders are moved.
+                        res = _G.detect_band_lanes_in_gel(det, _G.find_gel_body)
+                        if not _G.band_lanes_plausible(res):
+                            return False
+                    elif getattr(self, '_lanes_prefer', None) == 'wells':
+                        res = _G._detect_gel_lanes_wells(det)     # AI: wells it already found
+                    else:
+                        res = _G.detect_gel_lanes(det)            # bands vs wells, best fit
+                    if os.environ.get("GBA_COMB_DEBUG"):
+                        np.save(os.path.join(os.environ["GBA_COMB_DEBUG"], "wizard_inv.npy"), np.asarray(self._inv_arr, dtype=np.float32))
+                        print("WIZARD COMB", None if not res else (len(res['quads']), round(res['score'], 1), round(res['well_y']), round(res['pitch'])))
+                except Exception:
+                    log_traceback()
+                    return False
+                if not res or len(res.get('quads') or []) < 3:
+                    return False
+                self._comb_result = res
+                quads = [[(float(x), float(y)) for x, y in q] for q in res['quads']]
+                self._lane_bounds = [[int(round(0.5 * (q[0][0] + q[3][0]))), int(round(0.5 * (q[1][0] + q[2][0])))]
+                                     for q in quads]
+                self._lane_peaks = np.array([int(round(0.5 * (a + b))) for a, b in self._lane_bounds], dtype=int)
+                self._lane_skew = [[0.0, 0.0] for _ in quads]
+                self._lane_quads = quads
+                n_lad = len(res.get('ladder_lanes') or [])
+                self._p1_count_lbl.setText(
+                    f"Lanes: {len(quads)} (" + ("from the bands" if not whole else
+                        {"comb wells": "from the comb wells", "bands": "whole gel, from the bands"}.get(
+                        res.get('source'), "whole gel, found inside the gel body"))
+                    + (f"; ladder lanes {', '.join(str(i + 1) for i in res['ladder_lanes'])}" if n_lad else "")
+                    + ")")
+                self._selected_lane_idx = -1
+                if hasattr(self, '_p1_del_btn'):
+                    self._p1_del_btn.setEnabled(False)
+                return True
+
             def _run_lane_detection(self):
                 H, W = self._gel_arr.shape[:2]
                 col_norm = self._compute_lane_profile()
+                if not (int(getattr(self, '_lane_target', 0) or 0) >= 1) and self._comb_lane_detection():
+                    self._draw_phase1_figure(col_norm)
+                    return
 
                 if np.ptp(col_norm) < 1e-9:
                     self._lane_peaks  = np.array([], dtype=int)
@@ -14933,13 +15982,25 @@ if __name__ == "__main__":
                 cached = getattr(self, '_gel_disp_cache', None)
                 if cached is not None and cached[1] == fh and cached[2] == fw:
                     return cached
+                gd = getattr(self, '_gel_disp_arr', None)
+                if gd is not None and gd.shape[:2] == (fh, fw):
+                    # the main preview's rendering, as is (no contrast stretch)
+                    scale = min(1.0, self.PREP_PREVIEW_MAX_DIM / float(max(fh, fw) or 1))
+                    dsp = gd if scale >= 1.0 else cv2.resize(
+                        gd, (max(1, int(round(fw * scale))), max(1, int(round(fh * scale)))),
+                        interpolation=cv2.INTER_AREA)
+                    self._gel_disp_cache = (dsp, fh, fw)
+                    return self._gel_disp_cache
                 scale = min(1.0, self.PREP_PREVIEW_MAX_DIM / float(max(fh, fw) or 1))
                 src = full.astype(np.float32)
                 if scale < 1.0:
                     src = cv2.resize(src, (max(1, int(round(fw * scale))),
                                            max(1, int(round(fh * scale)))),
                                      interpolation=cv2.INTER_AREA)
-                lo, hi = display_percentiles(src, 2.0, 98.0)
+                gc = getattr(self, '_gel_color', None)
+                tmask = (gc[..., 3] == 0) if (gc is not None and gc.ndim == 3 and gc.shape[2] == 4
+                                              and gc.shape[:2] == (fh, fw)) else None
+                lo, hi = self._opaque_window(src, tmask)
                 dsp = np.clip((src - lo) / max(hi - lo, 1e-9), 0.0, 1.0)
                 self._gel_disp_cache = (dsp, fh, fw)
                 return self._gel_disp_cache
@@ -16937,6 +17998,93 @@ if __name__ == "__main__":
 
                 self._table.resizeColumnsToContents()
 
+        def _table_mime(cells, fmt=None, spans=None):
+            """QMimeData for a table: text/plain (TSV) and text/html with colspan / rowspan
+            and <b>/<i>/<u> -- what Excel, Google Sheets and Word paste as a real table."""
+            nr = len(cells); nc = max((len(r) for r in cells), default=0)
+            fmt = fmt or [[""] * nc for _ in range(nr)]
+            covered = set(); span_at = {}
+            for r, c, rs_, cs_ in (spans or []):
+                span_at[(r, c)] = (rs_, cs_)
+                for a in range(r, r + rs_):
+                    for b in range(c, c + cs_):
+                        if (a, b) != (r, c):
+                            covered.add((a, b))
+            tsv = "\r\n".join("\t".join(str(v).replace("\t", " ").replace("\n", " ") for v in row)
+                              for row in cells)
+            esc = lambda t: (str(t).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+            rows_html = []
+            for r in range(nr):
+                tds = []
+                for c in range(nc):
+                    if (r, c) in covered:
+                        continue
+                    v = cells[r][c] if c < len(cells[r]) else ""
+                    f = (fmt[r][c] if r < len(fmt) and c < len(fmt[r]) else "") or ""
+                    t = esc(v)
+                    if "u" in f: t = "<u>%s</u>" % t
+                    if "i" in f: t = "<i>%s</i>" % t
+                    if "b" in f: t = "<b>%s</b>" % t
+                    rs_, cs_ = span_at.get((r, c), (1, 1))
+                    attrs = (' rowspan="%d"' % rs_ if rs_ > 1 else "") + (' colspan="%d"' % cs_ if cs_ > 1 else "")
+                    tds.append("<td%s>%s</td>" % (attrs, t))
+                rows_html.append("<tr>%s</tr>" % "".join(tds))
+            html_doc = ("<html><body><table border=\"1\" cellspacing=\"0\">%s</table></body></html>"
+                        % "".join(rows_html))
+            md = QMimeData(); md.setText(tsv); md.setHtml(html_doc)
+            return md
+
+        def _table_from_html(html_text):
+            """Parse the first <table> of clipboard HTML (Excel, Sheets, Word, a web page) into
+            (cells, fmt, spans). Merged cells come from colspan/rowspan; bold / italic /
+            underline from tags or inline font-weight / font-style / text-decoration (and the
+            CSS classes Excel defines in its <style> block). None if there is no table."""
+            import html as _h
+            m = re.search(r"<table\b.*?</table>", html_text or "", re.S | re.I)
+            if not m:
+                return None
+            css_cls = {}
+            for cname, body in re.findall(r"\.([\w-]+)\s*\{([^}]*)\}", html_text or "", re.S):
+                css_cls[cname.lower()] = body.lower()
+            grid = {}; fmts = {}; spans = []
+            r = 0
+            for tr in re.findall(r"<tr\b.*?</tr>", m.group(0), re.S | re.I):
+                c = 0
+                for attrs, inner in re.findall(r"<t[dh]\b([^>]*)>(.*?)</t[dh]>", tr, re.S | re.I):
+                    while (r, c) in grid:
+                        c += 1
+                    rs_ = int((re.search(r'rowspan\s*=\s*"?(\d+)', attrs, re.I) or [0, 1])[1])
+                    cs_ = int((re.search(r'colspan\s*=\s*"?(\d+)', attrs, re.I) or [0, 1])[1])
+                    style = " ".join([(re.search(r'style\s*=\s*"([^"]*)"', attrs, re.I) or [0, ""])[1]]
+                                     + [css_cls.get(k.lower(), "") for k in
+                                        (re.search(r'class\s*=\s*"?([\w-]+)', attrs, re.I) or [0, ""])[1].split()]).lower()
+                    low = inner.lower()
+                    f = ""
+                    if re.search(r"<(b|strong)\b", low) or re.search(r"font-weight\s*:\s*(bold|[6-9]00)", style + low):
+                        f += "b"
+                    if re.search(r"<(i|em)\b", low) or "font-style:italic" in (style + low).replace(" ", ""):
+                        f += "i"
+                    if re.search(r"<u\b", low) or "text-decoration:underline" in (style + low).replace(" ", ""):
+                        f += "u"
+                    text = re.sub(r"<br\s*/?>", " ", inner, flags=re.I)
+                    text = _h.unescape(re.sub(r"<[^>]+>", "", text)).replace("\xa0", " ").strip()
+                    text = re.sub(r"\s+", " ", text)
+                    for a in range(r, r + rs_):
+                        for b in range(c, c + cs_):
+                            grid[(a, b)] = text if (a, b) == (r, c) else ""
+                            fmts[(a, b)] = f if (a, b) == (r, c) else ""
+                    if rs_ > 1 or cs_ > 1:
+                        spans.append([r, c, rs_, cs_])
+                    c += cs_
+                r += 1
+            if not grid:
+                return None
+            nr = min(60, max(a for a, _ in grid) + 1); nc = min(60, max(b for _, b in grid) + 1)
+            cells = [[grid.get((a, b), "") for b in range(nc)] for a in range(nr)]
+            fmt = [[fmts.get((a, b), "") for b in range(nc)] for a in range(nr)]
+            spans = [sp for sp in spans if sp[0] < nr and sp[1] < nc]
+            return cells, fmt, spans
+
         class TableEditorDialog(ManagedDialog):
             """Editor for an on-image table: a grid of cells you type or paste into, with
             font, alignment, line and column-width options. It only collects settings
@@ -16968,17 +18116,23 @@ if __name__ == "__main__":
                 self.cols_spin = QSpinBox(); self.cols_spin.setRange(1, 60)
                 self.cols_spin.setToolTip("Number of columns. For a lane table: one column per lane, "
                                           "plus one for the row labels.")
-                self.paste_btn = QPushButton("Paste from Clipboard")
+                self.paste_btn = QPushButton("Paste Table from Excel")
                 self.paste_btn.setToolTip(
-                    "Replace the whole grid with the cells on the clipboard — copy a block of "
-                    "cells in Excel (or tab- / comma-separated text) and press this.\n"
+                    "Replace the WHOLE table with the cells on the clipboard — copy a block of "
+                    "cells in Excel / Google Sheets / Word (or tab- / comma-separated text) and "
+                    "press this. Merged cells and bold / italic / underline come along when the "
+                    "program you copied from provides them.\n"
                     "Ctrl+V inside the grid pastes at the selected cell instead.")
+                self.copy_btn = QPushButton("Copy Table for Excel")
+                self.copy_btn.setToolTip(
+                    "Copy the whole table to the clipboard, ready to paste into Excel, Google "
+                    "Sheets or Word: every cell, merged cells and bold / italic / underline.")
                 self.clear_btn = QPushButton("Clear Cells")
                 self.clear_btn.setToolTip("Empty every cell (the table keeps its size).")
                 self.rows_spin.setPrefix("Rows: "); self.cols_spin.setPrefix("Columns: ")
                 # (a wrapping row: on a narrow dialog the buttons drop to a second line
                 # instead of being squeezed)
-                for w_ in (self.rows_spin, self.cols_spin, self.paste_btn, self.clear_btn):
+                for w_ in (self.rows_spin, self.cols_spin, self.copy_btn, self.paste_btn, self.clear_btn):
                     top.addWidget(w_)
                 root.addLayout(top)
 
@@ -17196,6 +18350,7 @@ if __name__ == "__main__":
                 self.cols_spin.valueChanged.connect(self._resize_grid)
                 self.grid.itemChanged.connect(live)
                 self.paste_btn.clicked.connect(lambda *_a: self.paste_clipboard(at_current=False))
+                self.copy_btn.clicked.connect(lambda *_a: self.copy_table())
                 self.clear_btn.clicked.connect(self._clear_cells)
                 for sig in (self.font_box.currentFontChanged, self.size_spin.valueChanged,
                             self.align_box.currentIndexChanged,
@@ -17483,7 +18638,28 @@ if __name__ == "__main__":
                     rows = [row for row in _csv.reader(lines)]
                 return [[str(c).strip() for c in row] for row in rows]
 
+            def copy_table(self):
+                """Whole table -> clipboard as tab-separated text + an HTML table (Excel and
+                Word read the HTML: merged cells and bold / italic / underline survive)."""
+                cells = self.cells(); fmt = self.fmt(); spans = self.spans()
+                QApplication.clipboard().setMimeData(_table_mime(cells, fmt, spans))
+                try:
+                    self.app.statusBar().showMessage(
+                        f"Table copied ({len(cells)} rows × {max((len(r) for r in cells), default=0)} "
+                        "columns) — paste it into Excel, Google Sheets or Word.", 5000)
+                except Exception:
+                    pass
+                return True
+
             def paste_clipboard(self, at_current=False):
+                md = QApplication.clipboard().mimeData()
+                if not at_current and md is not None and md.hasHtml():
+                    parsed = _table_from_html(md.html())
+                    if parsed and parsed[0]:
+                        rows, fmt_, spans_ = parsed
+                        self._set_cells(rows, fmt_, spans_)
+                        self._changed()
+                        return True
                 rows = self.parse_table_text(QApplication.clipboard().text())
                 if not rows:
                     return False
@@ -18965,6 +20141,38 @@ if __name__ == "__main__":
                 except Exception:
                     self._ui_scale_tree_applied = True
 
+            def _make_slider_value_edit(self, slider, fmt, parse, widest, what):
+                """v9.9.1: the number next to an Overlap Images slider is a small text box
+                instead of a label, so a value can be TYPED (Enter or leaving the box applies
+                it). `fmt` turns a slider value into the shown text, `parse` turns the typed
+                number (units like % and ° are optional) back into a slider value; values
+                outside the slider's range are clamped, and anything unreadable is reverted.
+                It keeps the QLabel API the rest of the code uses (setText / text)."""
+                e = QLineEdit(fmt(slider.value()))
+                e.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                e.setToolTip(f"{what}.\nType a value and press Enter (or Tab) to apply it.")
+                e._gba_widest = widest
+                try:
+                    e.setFixedWidth(QFontMetrics(e.font()).horizontalAdvance(widest) + 18)
+                except Exception:
+                    pass
+
+                def _commit():
+                    t = e.text().strip().replace("%", "").replace("°", "").replace(",", ".").strip()
+                    try:
+                        v = int(parse(float(t)))
+                    except (TypeError, ValueError):
+                        e.setText(fmt(slider.value()))
+                        return
+                    v = max(slider.minimum(), min(slider.maximum(), v))
+                    if v != slider.value():
+                        slider.setValue(v)
+                    e.setText(fmt(slider.value()))
+
+                e.editingFinished.connect(_commit)
+                e._gba_commit = _commit
+                return e
+
             def _fit_value_label_widths(self):
                 """Pin the small numeric readouts to the width of their WIDEST value, measured
                 against the effective (themed) font.
@@ -18976,6 +20184,21 @@ if __name__ == "__main__":
                 against the effective style, so set the widest string, take the hint, then
                 put the live text back. Fixed width keeps the layout from reflowing as the
                 digits change."""
+                # Typed-value boxes of the Overlap Images sliders (QLineEdit): a line edit's
+                # sizeHint ignores its text, so measure the widest value with the themed font.
+                for _n in ('image1_pos_x_label', 'image1_pos_y_label', 'image1_resize_label',
+                           'image1_rotation_label', 'image1_blend_label', 'image2_pos_x_label',
+                           'image2_pos_y_label', 'image2_resize_label', 'image2_rotation_label',
+                           'image2_blend_label', 'blend_value_label'):
+                    _e = getattr(self, _n, None)
+                    if isinstance(_e, QLineEdit):
+                        try:
+                            _e.ensurePolished()
+                            _e.setMinimumWidth(0); _e.setMaximumWidth(16777215)
+                            _e.setFixedWidth(_e.fontMetrics().horizontalAdvance(
+                                getattr(_e, '_gba_widest', "100%")) + 18)
+                        except Exception:
+                            pass
                 for lbl, widest in ((getattr(self, 'image1_resize_label', None), "300.00%"),
                                     (getattr(self, 'image2_resize_label', None), "300.00%"),
                                     (getattr(self, 'blend_value_label', None), "100%"),
@@ -18984,7 +20207,7 @@ if __name__ == "__main__":
                                     (getattr(self, 'black_point_value_label', None), "65535"),
                                     (getattr(self, 'white_point_value_label', None), "65535"),
                                     (getattr(self, 'gamma_value_label', None), "10.00")):
-                    if lbl is None:
+                    if lbl is None or isinstance(lbl, QLineEdit):
                         continue
                     try:
                         cur = lbl.text()
@@ -19534,6 +20757,17 @@ if __name__ == "__main__":
 
                 # --- Other Tool Actions ---
                 self.info_action = QAction("&Info/GitHub", self)
+                # Built-in User Guide (v9.9.1): opens inside the app, with quick search.
+                self.help_action = QAction("&User Guide (Help)", self)
+                # On a Mac keyboard the top row are media keys, so F1 is pressed as Fn+F1
+                # (plain F1 only when "Use F1, F2, etc. keys as standard function keys" is on).
+                self.help_action.setToolTip("User Guide — searchable help (Fn+F1)" if sys.platform == "darwin"
+                                            else "User Guide — searchable help (F1)")
+                _help_keys = [QKeySequence("F1")]
+                if QKeySequence(QKeySequence.HelpContents) != _help_keys[0]:
+                    _help_keys.append(QKeySequence(QKeySequence.HelpContents))   # Cmd+? on macOS
+                self.help_action.setShortcuts(_help_keys)
+                self.help_action.setShortcutContext(Qt.ApplicationShortcut)
                 self.draw_bounding_box_action = QAction("Draw &Bounding Box", self)
                 self.draw_line_action = QAction("Draw &a line", self)
                 # Toolbar twin of the Markers-tab "Move/Resize" button. Checkable, and kept in
@@ -19647,6 +20881,7 @@ if __name__ == "__main__":
                 self.draw_line_action.triggered.connect(self.enable_line_drawing_mode)
                 self.draw_bounding_box_action.triggered.connect(self.enable_rectangle_drawing_mode)
                 self.info_action.triggered.connect(self.open_github)
+                self.help_action.triggered.connect(self.open_user_guide)
                 self.theme_action.triggered.connect(self._toggle_theme)
 
                 # Shortcut for Settings Tab (Cmd+, or Ctrl+,)
@@ -22566,6 +23801,28 @@ if __name__ == "__main__":
                     return None
             
                 
+            def open_user_guide(self, search_text=None):
+                """Show the built-in User Guide (one window, non-modal, raised if open)."""
+                w = getattr(self, '_user_guide_window', None)
+                try:
+                    if w is not None and w.isVisible():
+                        w.showNormal(); w.raise_(); w.activateWindow()
+                        if search_text:
+                            w.search(search_text)
+                        return w
+                except RuntimeError:
+                    pass                       # disposed after the last close
+                QApplication.setOverrideCursor(Qt.WaitCursor)
+                try:
+                    w = UserGuideWindow(self._modal_dialog_parent())
+                finally:
+                    QApplication.restoreOverrideCursor()
+                self._user_guide_window = w
+                w.show(); w.raise_(); w.activateWindow()
+                if search_text:
+                    w.search(search_text)
+                return w
+
             def open_github(self):
                 # Open the GitHub link in the default web browser
                 QDesktopServices.openUrl(QUrl("https://github.com/Anindya-Karmaker/Gel-Blot-Analyzer"))
@@ -22626,6 +23883,8 @@ if __name__ == "__main__":
                     self.window_snap_action.setIcon(create_vector_icon("window_snap", icon_size, text_color))
                 self.theme_action.setIcon(create_vector_icon("theme", icon_size, text_color))
                 self.info_action.setIcon(create_vector_icon("github", icon_size, text_color))
+                if hasattr(self, 'help_action'):
+                    self.help_action.setIcon(create_vector_icon("help", icon_size, text_color))
                 self.draw_bounding_box_action.setIcon(create_vector_icon("bounding_box", icon_size, text_color))
                 self.draw_line_action.setIcon(create_vector_icon("line", icon_size, text_color))
                 self.move_resize_action.setIcon(create_vector_icon("move_resize", icon_size, text_color))
@@ -22677,6 +23936,7 @@ if __name__ == "__main__":
                 # --- ADD THIS ACTION TO THE TOOLBAR ---
                 self.tool_bar.addAction(self.theme_action)
                 # --- END ADD ---
+                self.tool_bar.addAction(self.help_action)
                 self.tool_bar.addAction(self.info_action)
                 # Save to PPTX — placed right after the GitHub icon.
                 self.tool_bar.addSeparator()
@@ -22906,8 +24166,12 @@ if __name__ == "__main__":
                         # Keep the full-color region (color/resolution/depth) so the
                         # committed output is never forced to grayscale.
                         color_np = self.qimage_to_numpy(region_qimg)
+                        try:   # the same region as the main preview shows it (display only)
+                            display_np = self.qimage_to_numpy(self.image.copy(*img_coords))
+                        except Exception:
+                            display_np = None
                         self._aag_open_wizard(pil, img_coords, is_quad=False,
-                                              color_np=color_np)
+                                              color_np=color_np, display_np=display_np)
                     except Exception as e:
                         QMessageBox.critical(self, "Error", f"Failed to extract gel region: {e}")
                     finally:
@@ -22933,12 +24197,16 @@ if __name__ == "__main__":
                     # Keep the full-color warped region so color/resolution/depth
                     # survive into the committed output (no grayscale conversion).
                     color_np = self.qimage_to_numpy(warped)
+                    try:   # the same quadrilateral of the main preview (display only)
+                        display_np = self.qimage_to_numpy(self.quadrilateral_to_rect(self.image, quad_pts_label))
+                    except Exception:
+                        display_np = None
                     # Map label-space quad points to image-space
                     img_pts = self._map_label_points_to_image_points(quad_pts_label)
                     if img_pts is None:
                         img_pts = quad_pts_label
                     self._aag_open_wizard(pil, img_pts, is_quad=True,
-                                          color_np=color_np)
+                                          color_np=color_np, display_np=display_np)
                 except Exception as e:
                     QMessageBox.critical(self, "Error", f"Failed to extract gel region: {e}")
                 finally:
@@ -22949,14 +24217,15 @@ if __name__ == "__main__":
                     self.clear_mode_status()
                     self.update_live_view()
 
-            def _aag_open_wizard(self, gel_pil, region_def, is_quad, color_np=None):
+            def _aag_open_wizard(self, gel_pil, region_def, is_quad, color_np=None, display_np=None):
                 wizard = AutoGelAnalysisDialog(
                     gel_pil_image     = gel_pil,
                     gel_region_def    = region_def,
                     is_quad_warp      = is_quad,
                     parent_app        = self,
                     initial_band_settings = self.peak_dialog_settings,
-                    gel_color_np      = color_np
+                    gel_color_np      = color_np,
+                    gel_display_np    = display_np
                 )
                 _layers_were_live = self._overlay_layers_live()
                 # Where each placed image sits, and the analysed region, in image px.
@@ -26414,14 +27683,14 @@ if __name__ == "__main__":
                 image1_layout.addWidget(QLabel("X:"), 2, 0)
                 self.image1_left_slider = QSlider(Qt.Horizontal); self.image1_left_slider.valueChanged.connect(lambda: self._update_overlay_position_from_sliders()); self.image1_left_slider.valueChanged.connect(lambda: self.image1_left_slider.setFocus())
                 image1_layout.addWidget(self.image1_left_slider, 2, 1)
-                self.image1_pos_x_label = QLabel("0"); self.image1_pos_x_label.setFixedWidth(40)
+                self.image1_pos_x_label = self._make_slider_value_edit(self.image1_left_slider, str, lambda v: int(round(v)), "-99999", "X position of Image 1 in pixels")
                 self.image1_left_slider.valueChanged.connect(lambda val, lbl=self.image1_pos_x_label: lbl.setText(str(val)))
                 image1_layout.addWidget(self.image1_pos_x_label, 2, 2)
                 
                 image1_layout.addWidget(QLabel("Y:"), 3, 0)
                 self.image1_top_slider = QSlider(Qt.Horizontal); self.image1_top_slider.valueChanged.connect(lambda: self._update_overlay_position_from_sliders()); self.image1_top_slider.valueChanged.connect(lambda: self.image1_top_slider.setFocus())
                 image1_layout.addWidget(self.image1_top_slider, 3, 1)
-                self.image1_pos_y_label = QLabel("0"); self.image1_pos_y_label.setFixedWidth(40)
+                self.image1_pos_y_label = self._make_slider_value_edit(self.image1_top_slider, str, lambda v: int(round(v)), "-99999", "Y position of Image 1 in pixels")
                 self.image1_top_slider.valueChanged.connect(lambda val, lbl=self.image1_pos_y_label: lbl.setText(str(val)))
                 image1_layout.addWidget(self.image1_pos_y_label, 3, 2)
 
@@ -26430,7 +27699,7 @@ if __name__ == "__main__":
                 self._init_overlay_resize_slider(self.image1_resize_slider)
                 self.image1_resize_slider.valueChanged.connect(lambda: self.update_live_view()); self.image1_resize_slider.valueChanged.connect(lambda:  self.image1_resize_slider.setFocus())
                 image1_layout.addWidget(self.image1_resize_slider, 4, 1)
-                self.image1_resize_label = QLabel("100%"); self.image1_resize_label.setFixedWidth(52)
+                self.image1_resize_label = self._make_slider_value_edit(self.image1_resize_slider, self._fmt_resize_percent, lambda v: int(round(v * self.OVERLAY_RESIZE_STEPS_PER_PERCENT)), "300.00%", "Size of Image 1 in percent (0.01% steps)")
                 self.image1_resize_slider.valueChanged.connect(
                     lambda val, lbl=self.image1_resize_label: lbl.setText(self._fmt_resize_percent(val)))
                 self.image1_resize_slider.valueChanged.connect(lambda: self._update_overlay_size_labels())
@@ -26439,7 +27708,7 @@ if __name__ == "__main__":
                 image1_layout.addWidget(QLabel("Rotate:"), 5, 0)
                 self.image1_rotation_slider = QSlider(Qt.Horizontal); self.image1_rotation_slider.setRange(-1800, 1800); self.image1_rotation_slider.setValue(0); self.image1_rotation_slider.valueChanged.connect(lambda: self.update_live_view()); self.image1_rotation_slider.valueChanged.connect(lambda:  self.image1_rotation_slider.setFocus())
                 image1_layout.addWidget(self.image1_rotation_slider, 5, 1)
-                self.image1_rotation_label = QLabel("0.0°"); self.image1_rotation_label.setFixedWidth(40)
+                self.image1_rotation_label = self._make_slider_value_edit(self.image1_rotation_slider, lambda v: f"{v/10.0:.1f}°", lambda v: int(round(v * 10)), "-180.0°", "Rotation of Image 1 in degrees (-180 to 180)")
                 self.image1_rotation_slider.valueChanged.connect(lambda val, lbl=self.image1_rotation_label: lbl.setText(f"{val/10.0:.1f}°"))
                 image1_layout.addWidget(self.image1_rotation_label, 5, 2)
 
@@ -26452,7 +27721,7 @@ if __name__ == "__main__":
                     "does not apply to it.\nLower this to fade the base itself.")
                 self.image1_blend_slider.valueChanged.connect(lambda: self.update_live_view()); self.image1_blend_slider.valueChanged.connect(lambda: self.image1_blend_slider.setFocus())
                 image1_layout.addWidget(self.image1_blend_slider, 6, 1)
-                self.image1_blend_label = QLabel("100%"); self.image1_blend_label.setFixedWidth(40)
+                self.image1_blend_label = self._make_slider_value_edit(self.image1_blend_slider, lambda v: f"{v}%", lambda v: int(round(v)), "100%", "Mixing (opacity) of Image 1 in percent")
                 self.image1_blend_slider.valueChanged.connect(lambda val, lbl=self.image1_blend_label: lbl.setText(f"{val}%"))
                 image1_layout.addWidget(self.image1_blend_label, 6, 2)
 
@@ -26512,14 +27781,14 @@ if __name__ == "__main__":
                 image2_layout.addWidget(QLabel("X:"), 2, 0)
                 self.image2_left_slider = QSlider(Qt.Horizontal); self.image2_left_slider.valueChanged.connect(lambda: self._update_overlay_position_from_sliders()); self.image2_left_slider.valueChanged.connect(lambda: self.image2_left_slider.setFocus())
                 image2_layout.addWidget(self.image2_left_slider, 2, 1)
-                self.image2_pos_x_label = QLabel("0"); self.image2_pos_x_label.setFixedWidth(40)
+                self.image2_pos_x_label = self._make_slider_value_edit(self.image2_left_slider, str, lambda v: int(round(v)), "-99999", "X position of Image 2 in pixels")
                 self.image2_left_slider.valueChanged.connect(lambda val, lbl=self.image2_pos_x_label: lbl.setText(str(val)))
                 image2_layout.addWidget(self.image2_pos_x_label, 2, 2)
 
                 image2_layout.addWidget(QLabel("Y:"), 3, 0)
                 self.image2_top_slider = QSlider(Qt.Horizontal); self.image2_top_slider.valueChanged.connect(lambda: self._update_overlay_position_from_sliders()); self.image2_top_slider.valueChanged.connect(lambda: self.image2_top_slider.setFocus())
                 image2_layout.addWidget(self.image2_top_slider, 3, 1)
-                self.image2_pos_y_label = QLabel("0"); self.image2_pos_y_label.setFixedWidth(40)
+                self.image2_pos_y_label = self._make_slider_value_edit(self.image2_top_slider, str, lambda v: int(round(v)), "-99999", "Y position of Image 2 in pixels")
                 self.image2_top_slider.valueChanged.connect(lambda val, lbl=self.image2_pos_y_label: lbl.setText(str(val)))
                 image2_layout.addWidget(self.image2_pos_y_label, 3, 2)
                 
@@ -26528,7 +27797,7 @@ if __name__ == "__main__":
                 self._init_overlay_resize_slider(self.image2_resize_slider)
                 self.image2_resize_slider.valueChanged.connect(lambda: self.update_live_view()); self.image2_resize_slider.valueChanged.connect(lambda: self.image2_resize_slider.setFocus())
                 image2_layout.addWidget(self.image2_resize_slider, 4, 1)
-                self.image2_resize_label = QLabel("100%"); self.image2_resize_label.setFixedWidth(52)
+                self.image2_resize_label = self._make_slider_value_edit(self.image2_resize_slider, self._fmt_resize_percent, lambda v: int(round(v * self.OVERLAY_RESIZE_STEPS_PER_PERCENT)), "300.00%", "Size of Image 2 in percent (0.01% steps)")
                 self.image2_resize_slider.valueChanged.connect(
                     lambda val, lbl=self.image2_resize_label: lbl.setText(self._fmt_resize_percent(val)))
                 self.image2_resize_slider.valueChanged.connect(lambda: self._update_overlay_size_labels())
@@ -26537,7 +27806,7 @@ if __name__ == "__main__":
                 image2_layout.addWidget(QLabel("Rotate:"), 5, 0)
                 self.image2_rotation_slider = QSlider(Qt.Horizontal); self.image2_rotation_slider.setRange(-1800, 1800); self.image2_rotation_slider.setValue(0); self.image2_rotation_slider.valueChanged.connect(lambda: self.update_live_view());self.image2_rotation_slider.valueChanged.connect(lambda: self.image2_rotation_slider.setFocus())
                 image2_layout.addWidget(self.image2_rotation_slider, 5, 1)
-                self.image2_rotation_label = QLabel("0.0°"); self.image2_rotation_label.setFixedWidth(40)
+                self.image2_rotation_label = self._make_slider_value_edit(self.image2_rotation_slider, lambda v: f"{v/10.0:.1f}°", lambda v: int(round(v * 10)), "-180.0°", "Rotation of Image 2 in degrees (-180 to 180)")
                 self.image2_rotation_slider.valueChanged.connect(lambda val, lbl=self.image2_rotation_label: lbl.setText(f"{val/10.0:.1f}°"))
                 image2_layout.addWidget(self.image2_rotation_label, 5, 2)
 
@@ -26546,7 +27815,7 @@ if __name__ == "__main__":
                 self.image2_blend_slider.setToolTip("Individual mixing for Image 2 (Overlay).\nThe Global Mixing % below is applied on top of this value.")
                 self.image2_blend_slider.valueChanged.connect(lambda: self.update_live_view()); self.image2_blend_slider.valueChanged.connect(lambda: self.image2_blend_slider.setFocus())
                 image2_layout.addWidget(self.image2_blend_slider, 6, 1)
-                self.image2_blend_label = QLabel("100%"); self.image2_blend_label.setFixedWidth(40)
+                self.image2_blend_label = self._make_slider_value_edit(self.image2_blend_slider, lambda v: f"{v}%", lambda v: int(round(v)), "100%", "Mixing (opacity) of Image 2 in percent")
                 self.image2_blend_slider.valueChanged.connect(lambda val, lbl=self.image2_blend_label: lbl.setText(f"{val}%"))
                 image2_layout.addWidget(self.image2_blend_label, 6, 2)
 
@@ -26610,13 +27879,11 @@ if __name__ == "__main__":
                     "the overlay is mixed onto — use its own Mixing % to fade it."
                 )
 
-                self.blend_value_label = QLabel("50%")
-                # Fixed width so the layout never reflows as the number changes, but sized
-                # from the FONT for the widest value ("100%") — the old hard-coded 38 px
-                # clipped the text once the UI font/scale grew ("50%" rendered as "0%").
-                self.blend_value_label.setFixedWidth(
-                    QFontMetrics(self.blend_value_label.font()).horizontalAdvance("100%") + 10)
-                self.blend_value_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                # Editable (v9.9.1): type a value and press Enter. Width is pinned from the
+                # themed font for the widest value by _fit_value_label_widths.
+                self.blend_value_label = self._make_slider_value_edit(
+                    self.blend_slider, lambda v: f"{v}%", lambda v: int(round(v)), "100%",
+                    "Global Mixing % for the overlay (Image 2)")
 
                 self.blend_slider.valueChanged.connect(lambda v: self.blend_value_label.setText(f"{v}%"))
                 self.blend_slider.valueChanged.connect(lambda: self.update_live_view())
@@ -27160,7 +28427,34 @@ if __name__ == "__main__":
                     return False
                 # A master that is gone cannot be double-composited either way.
                 master = getattr(self, 'image_master', None)
-                return bool(master is not None and not master.isNull())
+                if master is None or master.isNull():
+                    return False
+                # v9.9.1: ...and only while the copy still COVERS the master. Copy Current +
+                # Place with the copy moved beside / above the original (to build a figure
+                # from two copies of the same gel), resized smaller, rotated or cropped used
+                # to make the ORIGINAL vanish from the preview, Rasterize, Save and Copy --
+                # it was skipped in favour of a copy that no longer sat on top of it.
+                return self._image1_covers_master(master)
+
+            def _image1_covers_master(self, master=None):
+                """True when placed Image 1, drawn at its position / Resize % / rotation, hides
+                the whole master rectangle (so painting the master underneath would only
+                composite the same picture twice)."""
+                try:
+                    master = master if master is not None else self.image_master
+                    img1 = self.image1_original
+                    pos = self.image1_position
+                    rs = getattr(self, 'image1_rotation_slider', None)
+                    if rs is not None and abs(rs.value()) > 0:
+                        return False
+                    sc = self._overlay_scale_factor(1)
+                    x0, y0 = float(pos[0]), float(pos[1])
+                    x1, y1 = x0 + img1.width() * sc, y0 + img1.height() * sc
+                    tol = 0.5
+                    return (x0 <= tol and y0 <= tol
+                            and x1 >= master.width() - tol and y1 >= master.height() - tol)
+                except Exception:
+                    return False
 
             # ---------------------------------------------------------------------------
             # LIVE LAYERS (v9.9.0)
@@ -27805,6 +29099,7 @@ if __name__ == "__main__":
                         self.overlay_interaction_mode = None
                         self.resizing_overlay_corner_index = -1
                         self.drag_start_overlay_state = {}
+                        self._clear_layer_guides()
                         lbl._custom_mouseMoveEvent_from_app = prev_move
                         lbl._custom_mouseReleaseEvent_from_app = prev_release
                         lbl.setCursor(Qt.ArrowCursor)
@@ -27995,10 +29290,48 @@ if __name__ == "__main__":
                     self._update_overlay_slider_ranges()
                 except Exception:
                     pass
+                # Adjustment Target lists 'Overlay 1 (Base)' / 'Overlay 2 (Overlay)' for every
+                # restored layer (and only for those), with the main image selected.
+                self._sync_adjustment_targets()
+                self._update_overlay_size_labels()
                 if missing:
                     self.show_mode_status("Placed image file(s) not found next to the project, so "
                                           "they were not restored: " + ", ".join(missing))
                 return restored
+
+            def _adjustment_context_to_main(self):
+                """Before a new image replaces the current one: hand the Image and Contrast
+                sliders back to the MAIN image through the normal context switch, so the
+                layer's own slider values are stored with that layer first.
+
+                v9.9.1: with Adjustment Target on 'Overlay 1 (Base)' / 'Overlay 2 (Overlay)'
+                an open left the combo on the overlay while reset_image() zeroed the sliders:
+                the overlay's levels were overwritten with the defaults, and the reopened
+                project showed 'Overlay 1' selected with the main image's values in it."""
+                cb = getattr(self, 'adjustment_context_combo', None)
+                try:
+                    if cb is not None and cb.currentText() != "Main Image":
+                        cb.setCurrentText("Main Image")       # emits -> _on_adjustment_context_changed
+                    self.adjustment_context = "Main Image"
+                    self.is_in_dedicated_edit_mode = False
+                except Exception:
+                    log_traceback()
+
+            def _unplace_layers_for_new_image(self):
+                """Opening / pasting a NEW image: take Image 1 / Image 2 off the canvas (their
+                buffers stay, so Copy Current -> open another gel -> Place still works).
+
+                v9.9.1: placed layers used to survive the open, so the panels of the previous
+                project were drawn -- and saved -- on top of the next image, and a project
+                reopened over another one showed the old layers as well as its own. The
+                project's own layers are put back by _restore_overlay_layers right after."""
+                for _i in (1, 2):
+                    try:
+                        if hasattr(self, f'image{_i}_position'):
+                            getattr(self, f'remove_image{_i}')()
+                    except Exception:
+                        log_traceback()
+                self._image1_shadows_master = False
 
             def remove_image1(self):
                 """UNPLACE Image 1: take it off the canvas but KEEP it loaded in the buffer.
@@ -28667,21 +30000,42 @@ if __name__ == "__main__":
                     # Same as Image 1: the master as it is, with no rotation applied.
                     self.image2_original = self._overlay_snapshot()
                     self.image2_annotations = self._snapshot_annotations_for_overlay()
+                    # v9.9.1: a COPY must be placed exactly as it looks. Image 2 is drawn at
+                    # its Mixing % x the Global Mixing % (50% by default, meant for blending a
+                    # loaded fluorescence / blot overlay), so a copied panel came out half
+                    # transparent -- and placed over the original it was invisible. Start the
+                    # copy at 100%; lower Global Mixing % to blend it on purpose.
+                    _mix_note = ""
+                    if hasattr(self, 'blend_slider') and self.blend_slider.value() != 100:
+                        self.blend_slider.setValue(100)
+                        if hasattr(self, 'blend_value_label'):
+                            self.blend_value_label.setText("100%")
+                        _mix_note = ("\n\nGlobal Mixing % was set to 100% so the copy is shown "
+                                     "exactly; lower it to blend Image 2 with the image below.")
                     self._update_overlay_size_labels()
                     self._update_overlay_preview(2)
                     self.reset_overlay2_transform()
                     self.update_live_view()
-                    QMessageBox.information(self, "Success", "Image 2 copied to buffer.")
+                    QMessageBox.information(self, "Success", "Image 2 copied to buffer." + _mix_note)
                 else:
                     QMessageBox.warning(self, "Error", "No valid master image to copy.")
             
             def _ask_overlay_annotation_choice(self, idx):
                 """Before placing a panel copied (Copy Current) from ANOTHER image, ask which of
                 its markers / labels to bring along. Every box starts UN-ticked. Returns False
-                if the user cancelled (nothing is placed)."""
+                if the user cancelled (nothing is placed).
+
+                v9.9.1: also asked for a copy of the image that is OPEN (Copy Current, then
+                Place a second copy beside / on top of it). Its labels are already on the
+                original, so they were never offered -- the duplicated panel came without its
+                markers. Ticking any box now duplicates them for the copy (shown live, added
+                as editable items on Rasterize); the snapshot is then treated like one from
+                another image (serial -1) so the preview, Save and Rasterize all include it."""
                 ann = getattr(self, f'image{idx}_annotations', None)
-                if not ann or ann.get('serial') == getattr(self, '_image_load_serial', 0):
+                if not ann:
                     return True
+                same_image = (ann.get('serial') == getattr(self, '_image_load_serial', 0)
+                              or ann.get('copy_of_open'))
                 shapes = ann.get('custom_shapes', []) or []
                 cats = [
                     ('custom', "Custom markers / text", len(ann.get('custom_markers', []) or []),
@@ -28702,10 +30056,17 @@ if __name__ == "__main__":
                 dlg = ManagedDialog(self._modal_dialog_parent())
                 dlg.setWindowTitle(f"Place Image {idx}")
                 lay = QVBoxLayout(dlg)
-                intro = QLabel("This panel was copied from another image that has markers and "
-                               "labels.\nDo you want to paste any of them with it?\n"
-                               "Ticked items are added as EDITABLE markers when you Rasterize "
-                               "(never burned into the image).")
+                if same_image:
+                    intro = QLabel("This panel is a copy of the image that is open, which has "
+                                   "markers and labels.\nDo you want to copy any of them with "
+                                   "it? (The original keeps its own.)\n"
+                                   "Ticked items move with the copy and are added as EDITABLE "
+                                   "markers when you Rasterize (never burned into the image).")
+                else:
+                    intro = QLabel("This panel was copied from another image that has markers and "
+                                   "labels.\nDo you want to paste any of them with it?\n"
+                                   "Ticked items are added as EDITABLE markers when you Rasterize "
+                                   "(never burned into the image).")
                 intro.setWordWrap(True)
                 lay.addWidget(intro)
                 boxes = {}
@@ -28723,7 +30084,32 @@ if __name__ == "__main__":
                 if dlg.exec() != QDialog.Accepted:
                     return False
                 ann['include'] = {k for k, cb in boxes.items() if cb.isChecked()}
+                if same_image:
+                    ann['copy_of_open'] = True
+                    # duplicates of the open image's labels are now pending like a foreign
+                    # panel's (serial -1 never matches an open image); nothing ticked = none.
+                    ann['serial'] = -1 if ann['include'] else getattr(self, '_image_load_serial', 0)
                 return True
+
+            def _start_alignment_after_place(self, idx):
+                """v9.9.1: Place switches Activate Interactive Alignment ON with the placed
+                image already selected, so it can be dragged / resized / nudged right away
+                (Esc or the button turns it off again)."""
+                try:
+                    btn = getattr(self, 'interactive_overlay_button', None)
+                    if btn is None or not self._overlay_layer_placed(idx):
+                        return
+                    if not getattr(self, 'overlay_mode_active', False):
+                        btn.setChecked(True)            # setChecked does not emit clicked
+                        self.toggle_interactive_overlay_mode(True)
+                    self.selected_overlay_index = idx
+                    self.show_mode_status(
+                        f"INTERACTIVE ALIGNMENT — Image {idx} placed and selected: drag to move, drag a "
+                        "corner or use the wheel to resize, arrow keys nudge. Press Esc to exit.",
+                        active_button=btn)
+                    self.update_live_view()
+                except Exception:
+                    log_traceback()
 
             def place_image1(self):
                 if hasattr(self, 'image1_original') and self.image1_original and not self.image1_original.isNull():
@@ -28732,6 +30118,7 @@ if __name__ == "__main__":
                     self.image1_position = (self.image1_left_slider.value(), self.image1_top_slider.value())
                     self._update_overlay_size_labels()
                     self.update_live_view()
+                    self._start_alignment_after_place(1)
                 else:
                     QMessageBox.warning(self, "Info", "No image copied to Image 1 buffer yet.")
 
@@ -28742,6 +30129,7 @@ if __name__ == "__main__":
                     self.image2_position = (self.image2_left_slider.value(), self.image2_top_slider.value())
                     self._update_overlay_size_labels()
                     self.update_live_view()
+                    self._start_alignment_after_place(2)
                 else:
                     QMessageBox.warning(self, "Info", "No image copied or loaded to Image 2 buffer yet.")
 
@@ -29098,6 +30486,210 @@ if __name__ == "__main__":
                     t.timeout.connect(self.save_state)
                 t.start(400)
 
+            # ---- alignment guides while dragging a placed layer ---------------------------
+            # Interactive Alignment and the Move/Resize tool both drag layers through
+            # _handle_overlay_mouse_move. The layer's VISIBLE box (the one its handles sit on)
+            # snaps within 5 screen px to: the canvas edges / centre, the gel itself (without
+            # the label padding), the other placed layer, and custom markers and shapes --
+            # edge to edge, centre to centre -- with the same orange guides as markers.
+            # Alt drags freely.
+            def _layer_box_native(self, idx, position=None):
+                """(l, t, r, b) in image px of layer `idx`'s visible content, optionally at
+                another top-left `position`. None if the layer is not placed."""
+                img = getattr(self, f'image{idx}_original', None)
+                if img is None or img.isNull() or not hasattr(self, f'image{idx}_position'):
+                    return None
+                px, py = position if position is not None else getattr(self, f'image{idx}_position', (0, 0))
+                sf = float(self._overlay_scale_factor(idx))
+                cb = self._overlay_content_box(idx) or (0, 0, img.width(), img.height())
+                l = px + cb[0] * sf; t = py + cb[1] * sf
+                return (l, t, l + cb[2] * sf, t + cb[3] * sf)
+
+            def _layer_guide_targets(self, idx):
+                """Snap targets for dragging layer `idx`, as (xs, ys) lists of
+                (kind, value, box). Only image-sized things are targets -- the canvas, the gel
+                (without label padding), the other placed layer, and rectangles / tables --
+                never text labels or line end points: a whole gel snapping to the centre of a
+                label made it jump around. Boxes that nearly coincide (a border rectangle drawn
+                around the gel) are merged so the guide cannot flicker between them."""
+                boxes = []
+                img = self.image
+                if img is not None and not img.isNull():
+                    W, H = float(img.width()), float(img.height())
+                    boxes.append((0.0, 0.0, W, H))
+                    try:
+                        g = self._gel_content_rect()
+                        if g:
+                            boxes.append((float(g[0]), float(g[1]), float(g[0] + g[2]), float(g[1] + g[3])))
+                    except Exception:
+                        pass
+                other = 2 if idx == 1 else 1
+                if self._overlay_layer_placed(other) and not (
+                        other == 1 and getattr(self, '_image1_shadows_master', False)):
+                    ob = self._layer_box_native(other)
+                    if ob:
+                        boxes.append(tuple(float(v) for v in ob))
+                for sh in getattr(self, 'custom_shapes', []) or []:
+                    try:
+                        if sh.get('type') == 'rectangle' and sh.get('rect'):
+                            x, y, w, h = [float(v) for v in sh['rect']]
+                            if abs(w) >= 20 and abs(h) >= 20:
+                                boxes.append((min(x, x + w), min(y, y + h), max(x, x + w), max(y, y + h)))
+                    except Exception:
+                        continue
+                merged = []
+                for b in boxes:
+                    if b[2] - b[0] < 2 or b[3] - b[1] < 2:
+                        continue
+                    if any(all(abs(b[k] - m[k]) <= 4.0 for k in range(4)) for m in merged):
+                        continue
+                    merged.append(b)
+                xs, ys = [], []
+                for b in merged:
+                    l, t, r, bt = b
+                    xs += [('L', l, b), ('C', (l + r) / 2.0, b), ('R', r, b)]
+                    ys += [('T', t, b), ('M', (t + bt) / 2.0, b), ('B', bt, b)]
+                return xs, ys
+
+            def _layer_label_points(self, idx):
+                """[(text, x, y)] in image px: the labels a placed panel shows with it (its
+                left/right MW labels and custom text, when ticked at Place), where they are
+                drawn now. Used to line a panel's ladder up with the image's ladder."""
+                ann = getattr(self, f'image{idx}_annotations', None)
+                if not ann:
+                    return []
+                inc = ann.get('include') or set()
+                src = getattr(self, f'image{idx}_original', None)
+                pos = getattr(self, f'image{idx}_position', None)
+                if src is None or src.isNull() or pos is None:
+                    return []
+                sc = float(self._overlay_scale_factor(idx))
+                rot = float(self._layer_rotation_deg(idx))
+                ox, oy = ann.get('offset', (0, 0))
+                rect = QRectF(QPointF(float(pos[0]), float(pos[1])), QSizeF(src.width() * sc, src.height() * sc))
+                tf = QTransform()
+                if abs(rot) > 0.01:
+                    c = rect.center(); tf.translate(c.x(), c.y()); tf.rotate(rot); tf.translate(-c.x(), -c.y())
+                g = self._layer_geom(idx)
+                lsrc = getattr(self, f'_layer{idx}_source', None)
+                sw = float(lsrc.width()) if lsrc is not None else float(src.width())
+                sh = float(lsrc.height()) if lsrc is not None else float(src.height())
+                cx0, cy0 = (float(g['crop'][0]), float(g['crop'][1])) if g.get('crop') else (0.0, 0.0)
+
+                def mp(x, y):
+                    u = float(x) - ox; v = float(y) - oy
+                    if g.get('flip_h'):
+                        u = sw - u
+                    if g.get('flip_v'):
+                        v = sh - v
+                    u -= cx0; v -= cy0
+                    q = tf.map(QPointF(rect.x() + u * sc, rect.y() + v * sc))
+                    return q.x(), q.y()
+                out = []                      # (axis, text, x, y)
+                if 'lr' in inc:
+                    # left / right MW markers: the band height their tick sits on
+                    for side in ('left', 'right'):
+                        sh = float(ann.get(f'{side}_shift', 0.0) or 0.0)
+                        for y, t in ann.get(f'{side}_raw', []) or []:
+                            x_, y_ = mp(sh, y); out.append(('y' + side[0].upper(), t, x_, y_))
+                if 'top' in inc:
+                    # top (lane) labels: the lane x they sit over
+                    tsh = float(ann.get('top_shift', 0.0) or 0.0)
+                    for x, t in ann.get('top_markers', []) or []:
+                        x_, y_ = mp(x, tsh); out.append(('x', t, x_, y_))
+                if 'custom' in inc:
+                    for m in ann.get('custom_markers', []) or []:
+                        if str(m[2]).strip():
+                            x_, y_ = mp(m[0], m[1]); out.append(('yC', m[2], x_, y_))
+                return [(a, self._label_key(t), x, y) for a, t, x, y in out if self._label_key(t)]
+
+            @staticmethod
+            def _label_key(text):
+                """Compare labels by their text only: '250 ⎯', '⎯ 250' and '250' match."""
+                return re.sub(r'[^\w.]+', '', str(text or '')).strip('.').lower()
+
+            def _base_label_points(self):
+                """[(axis, text, x, y)] of the image's own markers: left / right MW markers
+                (their band height), top labels (their lane x) and custom text."""
+                out = []
+                for side in ('left', 'right'):
+                    sh = float(getattr(self, f'{side}_marker_shift_added', 0) or 0)
+                    for y, t in getattr(self, f'{side}_markers', []) or []:
+                        try:
+                            out.append(('y' + side[0].upper(), t, sh, float(y)))
+                        except Exception:
+                            continue
+                tsh = float(getattr(self, 'top_marker_shift_added', 0) or 0)
+                for x, t in getattr(self, 'top_markers', []) or []:
+                    try:
+                        out.append(('x', t, float(x), tsh))
+                    except Exception:
+                        continue
+                for m in getattr(self, 'custom_markers', []) or []:
+                    try:
+                        if str(m[2]).strip():
+                            out.append(('yC', m[2], float(m[0]), float(m[1])))
+                    except Exception:
+                        continue
+                return [(a, self._label_key(t), x, y) for a, t, x, y in out if self._label_key(t)]
+
+            # Which target edge a layer edge may line up with: the same edge, or the opposite
+            # edge (butting two panels together). Never an edge against a centre.
+            _LAYER_SNAP_PAIRS = {'L': ('L', 'R'), 'R': ('R', 'L'), 'C': ('C',),
+                                 'T': ('T', 'B'), 'B': ('B', 'T'), 'M': ('M',)}
+
+            def _layer_snap_axis(self, srcs, targets, tol, sticky):
+                """Best correction on one axis. srcs [(kind, value)] are the moving layer's
+                edges, targets [(kind, value, box)]. A snap that is already active is kept
+                until the layer is pulled more than 2x the tolerance away (hysteresis), so the
+                guide does not flicker while the mouse hovers around a target.
+                Returns (delta, choice) with choice = (src_kind, value, box) or None."""
+                vals = dict(srcs)
+                keep = None
+                if sticky is not None and sticky[0] in vals:
+                    d = sticky[1] - vals[sticky[0]]
+                    if abs(d) <= 2.0 * tol:
+                        keep = (d, sticky)
+                best = None
+                for sk, sv in srcs:
+                    for tk, tv, box in targets:
+                        if sk.startswith('lbl:'):
+                            # a panel label lines up with a label of the SAME text (250 <-> 250)
+                            if tk != sk.split('#', 1)[0]:
+                                continue
+                        elif tk not in self._LAYER_SNAP_PAIRS.get(sk, ()):
+                            continue
+                        d = tv - sv
+                        if abs(d) > tol:
+                            continue
+                        score = abs(d) * (0.6 if sk.startswith('lbl:') else (1.0 if tk == sk else 1.2))
+                        if best is None or score < best[0]:
+                            best = (score, d, (sk, tv, box))
+                if keep is not None:
+                    # Stay on the active snap -- unless a matching LABEL (250 <-> 250) is now
+                    # in range and the active snap is only an edge: the label wins.
+                    if best is not None and best[2][0].startswith('lbl:') \
+                            and not keep[1][0].startswith('lbl:'):
+                        return best[1], best[2]
+                    return keep
+                return (best[1], best[2]) if best else (0.0, None)
+
+            def _layer_drag_tolerance(self, scale_to_label):
+                z = getattr(self.live_view_label, 'zoom_level', 1.0) or 1.0
+                return 5.0 / max(1e-9, scale_to_label * z)
+
+            def _layer_guides_off(self, event=None):
+                try:
+                    mods = event.modifiers() if event is not None else QApplication.keyboardModifiers()
+                except Exception:
+                    mods = QApplication.keyboardModifiers()
+                return bool(mods & Qt.AltModifier)
+
+            def _clear_layer_guides(self):
+                if getattr(self, '_smart_guides', None):
+                    self._smart_guides = []
+                    self.live_view_label.update()
+
             def _handle_overlay_mouse_press(self, event):
                 if not self.overlay_mode_active or event.button() != Qt.LeftButton: return
                 
@@ -29165,9 +30757,94 @@ if __name__ == "__main__":
                     start_native = self.drag_start_overlay_state['position_native']
                     new_native_x = start_native[0] + delta_native_x
                     new_native_y = start_native[1] + delta_native_y
-                    
-                    getattr(self, f'image{self.selected_overlay_index}_left_slider').setValue(int(new_native_x))
-                    getattr(self, f'image{self.selected_overlay_index}_top_slider').setValue(int(new_native_y))
+
+                    idx = self.selected_overlay_index
+                    self._smart_guides = []
+                    st = self.drag_start_overlay_state
+                    if self._layer_guides_off(event):
+                        st['snap_x'] = st['snap_y'] = None
+                    else:
+                        try:
+                            if st.get('guide_targets') is None:
+                                st['guide_targets'] = self._layer_guide_targets(idx)
+                            txs, tys = st['guide_targets']
+                            sb = self._layer_box_native(idx, position=(new_native_x, new_native_y))
+                            if sb:
+                                l, t, r, b = sb
+                                tol = self._layer_drag_tolerance(scale_to_label)
+                                dx, cx_ = None, None
+                                if st.get('label_tgt_y') is None:
+                                    # Line the panel's ladders / lane labels up with the image's.
+                                    # Each set the two share (panel left/right/top labels vs the
+                                    # image's left/right/top labels, matched by TEXT: 250<->250,
+                                    # S1<->S1) gives ONE layer position -- the median offset of
+                                    # all shared labels -- so a slightly tilted ladder does not
+                                    # produce a separate snap (and a jump) for every band.
+                                    # Custom text with the same words pairs up one by one.
+                                    p0 = getattr(self, f'image{idx}_position', (0, 0))
+                                    rel = [(ax, tx, x - p0[0], y - p0[1]) for ax, tx, x, y in self._layer_label_points(idx)]
+                                    base = self._base_label_points()
+                                    info = {}
+                                    tgt_y, tgt_x = [], []
+
+                                    def _add(axis, key, pairs):
+                                        if not pairs:
+                                            return
+                                        offs = sorted(pp[0] for pp in pairs)
+                                        o = offs[len(offs) // 2] if len(offs) % 2 else 0.5 * (offs[len(offs) // 2 - 1] + offs[len(offs) // 2])
+                                        info[key] = [pp[1:] for pp in pairs]
+                                        (tgt_y if axis == 'y' else tgt_x).append((key, o, (0, 0, 0, 0)))
+
+                                    for pa in ('yL', 'yR'):
+                                        for ba in ('yL', 'yR'):
+                                            bmap = {tx: (x, y) for a_, tx, x, y in base if a_ == ba}
+                                            pairs = [(bmap[tx][1] - ry, bmap[tx][0], bmap[tx][1], rx, ry)
+                                                     for a_, tx, rx, ry in rel if a_ == pa and tx in bmap]
+                                            _add('y', 'lbl:lad%s%s' % (pa, ba), pairs)
+                                    bmap = {tx: (x, y) for a_, tx, x, y in base if a_ == 'x'}
+                                    _add('x', 'lbl:top', [(bmap[tx][0] - rx, bmap[tx][0], bmap[tx][1], rx, ry)
+                                                          for a_, tx, rx, ry in rel if a_ == 'x' and tx in bmap])
+                                    for k_, (a_, tx, rx, ry) in enumerate(rel):
+                                        if a_ != 'yC':
+                                            continue
+                                        for a2, tx2, x2, y2 in base:
+                                            if a2 == 'yC' and tx2 == tx:
+                                                _add('y', 'lbl:c%d_%s' % (k_, tx), [(y2 - ry, x2, y2, rx, ry)])
+                                                break
+                                    st['label_tgt_y'], st['label_tgt_x'], st['label_info'] = tgt_y, tgt_x, info
+                                # label "sources" are the layer position itself
+                                ysrc = [('T', t), ('M', (t + b) / 2.0), ('B', b)] + \
+                                       [(k_[0] + '#', new_native_y) for k_ in st['label_tgt_y']]
+                                dy, cy_ = self._layer_snap_axis(ysrc, tys + st['label_tgt_y'], tol, st.get('snap_y'))
+                                xsrc = [('L', l), ('C', (l + r) / 2.0), ('R', r)] + \
+                                       [(k_[0] + '#', new_native_x) for k_ in st['label_tgt_x']]
+                                dx, cx_ = self._layer_snap_axis(xsrc, txs + st['label_tgt_x'], tol, st.get('snap_x'))
+                                st['snap_x'], st['snap_y'] = cx_, cy_
+                                new_native_x += dx; new_native_y += dy
+                                guides = []
+                                info = st.get('label_info', {})
+                                px0 = new_native_x + dx; py0 = new_native_y + dy
+                                if cx_ is not None and cx_[0].startswith('lbl:'):
+                                    for bx, by, rx, ry in info.get(cx_[0].split('#', 1)[0], []):
+                                        guides.append(('v', bx, min(by, py0 + ry) - 20, max(by, py0 + ry) + 20))
+                                elif cx_ is not None:
+                                    tb = cx_[2]
+                                    guides.append(('v', cx_[1], min(t + dy, tb[1]), max(b + dy, tb[3])))
+                                if cy_ is not None and cy_[0].startswith('lbl:'):
+                                    # one guide through every matched pair (250, 150, ...)
+                                    for bx, by, rx, ry in info.get(cy_[0].split('#', 1)[0], []):
+                                        guides.append(('h', by, min(bx, px0 + rx) - 20, max(bx, px0 + rx) + 20))
+                                elif cy_ is not None:
+                                    tb = cy_[2]
+                                    guides.append(('h', cy_[1], min(l + dx, tb[0]), max(r + dx, tb[2])))
+                                self._smart_guides = guides
+                        except Exception:
+                            self._smart_guides = []
+                            log_traceback()
+
+                    getattr(self, f'image{idx}_left_slider').setValue(int(round(new_native_x)))
+                    getattr(self, f'image{idx}_top_slider').setValue(int(round(new_native_y)))
+                    self.live_view_label.update()
 
                 elif self.overlay_interaction_mode == 'resizing':
                     fixed_corner_ls = self.drag_start_overlay_state['opposite_corner_ls']
@@ -29187,6 +30864,67 @@ if __name__ == "__main__":
                     # Determine new top-left in native coords
                     offset_x_ls = (label_w - native_w * scale_to_label) / 2.0
                     offset_y_ls = (label_h - native_h * scale_to_label) / 2.0
+
+                    # The rectangle above is anchored at the fixed corner but its far corner
+                    # follows the mouse; put the rectangle on the side of the fixed corner the
+                    # mouse is on, then snap the moving edge (keeping the aspect ratio).
+                    fx, fy = fixed_corner_ls.x(), fixed_corner_ls.y()
+                    w_ls, h_ls = new_rect_ls.width(), new_rect_ls.height()
+                    sx = 1.0 if current_pos_ls.x() >= fx else -1.0
+                    sy = 1.0 if current_pos_ls.y() >= fy else -1.0
+                    self._smart_guides = []
+                    st = self.drag_start_overlay_state
+                    if self._layer_guides_off(event) or not (w_ls > 0 and h_ls > 0):
+                        st['snap_x'] = st['snap_y'] = None
+                    else:
+                        try:
+                            if st.get('guide_targets') is None:
+                                st['guide_targets'] = self._layer_guide_targets(self.selected_overlay_index)
+                            txs, tys = st['guide_targets']
+                            to_n = lambda v, o: (v - o) / scale_to_label
+                            fxn, fyn = to_n(fx, offset_x_ls), to_n(fy, offset_y_ls)
+                            exn = fxn + sx * w_ls / scale_to_label       # moving vertical edge
+                            eyn = fyn + sy * h_ls / scale_to_label       # moving horizontal edge
+                            tol = self._layer_drag_tolerance(scale_to_label)
+                            kx = 'R' if sx > 0 else 'L'; ky = 'B' if sy > 0 else 'T'
+                            dx, cx_ = self._layer_snap_axis([(kx, exn)], txs, tol, st.get('snap_x'))
+                            dy, cy_ = self._layer_snap_axis([(ky, eyn)], tys, tol, st.get('snap_y'))
+                            # The aspect ratio is fixed, so only ONE edge can be snapped: keep
+                            # the axis that is already snapped, else take the closer one.
+                            use = None
+                            if cx_ is not None and cy_ is not None:
+                                if st.get('snap_axis') == 'y':
+                                    use = 'y'
+                                elif st.get('snap_axis') == 'x':
+                                    use = 'x'
+                                else:
+                                    use = 'x' if abs(dx) <= abs(dy) else 'y'
+                            elif cx_ is not None:
+                                use = 'x'
+                            elif cy_ is not None:
+                                use = 'y'
+                            st['snap_axis'] = use
+                            st['snap_x'] = cx_ if use == 'x' else None
+                            st['snap_y'] = cy_ if use == 'y' else None
+                            if use is not None:
+                                if use == 'x':
+                                    wn = abs(cx_[1] - fxn); hn = wn / aspect_ratio
+                                else:
+                                    hn = abs(cy_[1] - fyn); wn = hn * aspect_ratio
+                                if wn > 1 and hn > 1:
+                                    w_ls, h_ls = wn * scale_to_label, hn * scale_to_label
+                                    l = min(fxn, fxn + sx * wn); r = max(fxn, fxn + sx * wn)
+                                    t = min(fyn, fyn + sy * hn); b = max(fyn, fyn + sy * hn)
+                                    if use == 'x':
+                                        tb = cx_[2]
+                                        self._smart_guides = [('v', cx_[1], min(t, tb[1]), max(b, tb[3]))]
+                                    else:
+                                        tb = cy_[2]
+                                        self._smart_guides = [('h', cy_[1], min(l, tb[0]), max(r, tb[2]))]
+                        except Exception:
+                            self._smart_guides = []
+                            log_traceback()
+                    new_rect_ls = QRectF(QPointF(fx, fy), QPointF(fx + sx * w_ls, fy + sy * h_ls)).normalized()
                     new_topleft_native_x = (new_rect_ls.left() - offset_x_ls) / scale_to_label
                     new_topleft_native_y = (new_rect_ls.top() - offset_y_ls) / scale_to_label
 
@@ -29210,6 +30948,7 @@ if __name__ == "__main__":
                     self.overlay_interaction_mode = None
                     self.resizing_overlay_corner_index = -1
                     self.drag_start_overlay_state = {}
+                    self._clear_layer_guides()
                     self.live_view_label.setCursor(Qt.PointingHandCursor if self.overlay_mode_active else Qt.ArrowCursor)  
             
 
@@ -30876,9 +32615,16 @@ if __name__ == "__main__":
                 self.align_button = QPushButton("Apply"); self.align_button.clicked.connect(self.align_image)
                 self.reset_align_button = QPushButton("Reset"); self.reset_align_button.clicked.connect(self.reset_align_image)
                 rotation_layout.addWidget(self.orientation_label, 0, 0)
+                self.orientation_slider.setMinimumWidth(120)   # never squeezed to a dot by the buttons
                 rotation_layout.addWidget(self.orientation_slider, 0, 1)
-                rotation_layout.addWidget(self.align_button, 0, 2)
-                rotation_layout.addWidget(self.reset_align_button, 0, 3)
+                self.auto_rotate_button = QPushButton("Auto")
+                self.auto_rotate_button.setToolTip(
+                    "Measure the tilt of the gel from its bands and set the Rotation Angle so the "
+                    "bands are horizontal and the lanes vertical (preview). Press Apply to rotate.")
+                self.auto_rotate_button.clicked.connect(self.auto_straighten_preview)
+                rotation_layout.addWidget(self.auto_rotate_button, 0, 2)
+                rotation_layout.addWidget(self.align_button, 0, 3)
+                rotation_layout.addWidget(self.reset_align_button, 0, 4)
                 guides_flip_layout_box, guides_flip_layout = self._make_flow_row()
                 guides_flip_layout.addWidget(QLabel("Show Guide Lines: "))
                 self.show_guides_checkbox = QCheckBox(""); self.show_guides_checkbox.setChecked(False)
@@ -30901,7 +32647,7 @@ if __name__ == "__main__":
                 self.flip_horizontal_button = QPushButton("Flip Horizontal"); self.flip_horizontal_button.clicked.connect(self.flip_horizontal)
                 guides_flip_layout.addWidget(self.flip_vertical_button)
                 guides_flip_layout.addWidget(self.flip_horizontal_button)
-                rotation_layout.addWidget(guides_flip_layout_box, 1, 0, 1, 4)
+                rotation_layout.addWidget(guides_flip_layout_box, 1, 0, 1, 5)
                 rotation_layout.setColumnStretch(1, 1)
                 left_column_layout.addWidget(rotation_group)
 
@@ -32976,13 +34722,15 @@ if __name__ == "__main__":
                     transform = QTransform()
                     # Scale by -1 in Y, then translate back because scaling is around (0,0)
                     transform.scale(1, -1)
-                    transform.translate(0, -self.image.height())
-                    self.image = self.image.transformed(transform)
-                    self.image_master = self.image.copy()
-                    
-
+                    transform.translate(0, -self.image_master.height())
+                    # Flip the MASTER (raw pixels), not `self.image`: `self.image` is the DISPLAY
+                    # buffer with inversion and levels already applied. Copying it into the master
+                    # baked the inversion in while main_image_is_inverted stayed True, so the next
+                    # Reset / re-render inverted it a second time (a raw 16-bit gel turned negative).
+                    self.image_master = self.image_master.transformed(transform)
                     self.image_before_contrast = self.image_master.copy()
                     self.image_contrasted = self.image_master.copy()
+                    self.apply_all_adjustments()
                     
                     # Sync to overlays
                     for i in [1, 2]:
@@ -33013,12 +34761,12 @@ if __name__ == "__main__":
                     transform = QTransform()
                     # Scale by -1 in X, then translate back
                     transform.scale(-1, 1)
-                    transform.translate(-self.image.width(), 0)
-                    self.image = self.image.transformed(transform) # Get a new transformed image
-                    self.image_master = self.image.copy()
-
+                    transform.translate(-self.image_master.width(), 0)
+                    # Flip the MASTER (raw pixels) and re-render -- see flip_vertical.
+                    self.image_master = self.image_master.transformed(transform)
                     self.image_before_contrast = self.image_master.copy()
                     self.image_contrasted = self.image_master.copy()
+                    self.apply_all_adjustments()
                     
                     # Sync to overlays
                     for i in [1, 2]:
@@ -33050,7 +34798,7 @@ if __name__ == "__main__":
                     return
                 self.save_state()
 
-                original_format = self.image.format()
+                original_format = self.image_master.format() if self.image_master else self.image.format()
                 
                 # Check if already strictly grayscale (single channel)
                 if original_format in [QImage.Format_Grayscale8, QImage.Format_Grayscale16, QImage.Format_Mono]:
@@ -33059,7 +34807,9 @@ if __name__ == "__main__":
 
                 converted_image = None
                 try:
-                    np_img = self.qimage_to_numpy(self.image)
+                    # convert the MASTER (raw pixels), not the display buffer, which already carries the
+                    # inversion / levels -- baking those in made the next re-render invert it again
+                    np_img = self.qimage_to_numpy(self.image_master if self.image_master else self.image)
                     if np_img is None: raise ValueError("NumPy conversion failed.")
 
                     if np_img.ndim == 3:
@@ -33087,7 +34837,7 @@ if __name__ == "__main__":
 
                     # --- Case 3: Already 2D (Grayscale) ---
                     elif np_img.ndim == 2:
-                         converted_image = self.image.copy()
+                         converted_image = (self.image_master if self.image_master else self.image).copy()
 
                 except Exception as e:
                      QMessageBox.critical(self, "Conversion Error", f"Could not convert image to grayscale: {e}")
@@ -33108,6 +34858,7 @@ if __name__ == "__main__":
                          self.image_before_padding = self.image.copy()
 
                      self.reset_gamma_contrast()
+                     self.apply_all_adjustments()        # display = master + inversion, rebuilt
                      self._update_status_bar()
                      self.update_live_view()
                      self._update_levels_histogram()
@@ -33168,12 +34919,24 @@ if __name__ == "__main__":
                     pass
                 return False
 
+            _APP_FILTER_EVENT_TYPES = frozenset((
+                QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.MouseButtonDblClick,
+                QEvent.KeyPress, QEvent.ShortcutOverride, QEvent.Wheel, QEvent.Leave))
+
             def eventFilter(self, obj, event):
                 """App-level safety net: when this window is active and a tool is armed, make
                 Esc reliably run the cancel logic (which reverts the green tool button),
                 regardless of which child widget currently has keyboard focus. Also marks the
                 app as "started" on the first real user input so programmatic startup resizes
                 don't overwrite the saved viewer size."""
+                # Fast exit (v9.9.1): this filter sees EVERY event of every object (54,000
+                # during startup alone -- paints, layouts, polish...). Only the input events
+                # below are of interest, so everything else returns at once.
+                try:
+                    if event.type() not in self._APP_FILTER_EVENT_TYPES:
+                        return False
+                except Exception:
+                    return False
                 try:
                     if not getattr(self, '_app_started', False) and event.type() in (
                             QEvent.MouseButtonPress, QEvent.KeyPress, QEvent.Wheel):
@@ -33882,6 +35645,22 @@ if __name__ == "__main__":
 
                 text_edit = QLineEdit(self._text_item_value(info))
                 text_edit.selectAll()
+                # The Text box fits its text: it grows and shrinks while you type (never a fixed
+                # or remembered size), from ~20 characters up to most of the screen width.
+                def _fit_text_box(*_a):
+                    fm_ = text_edit.fontMetrics()
+                    try:
+                        scr = (text_edit.screen() or QGuiApplication.primaryScreen()).availableGeometry().width()
+                    except Exception:
+                        scr = 1600
+                    want = fm_.horizontalAdvance(text_edit.text() or "") + fm_.horizontalAdvance("MMM") + 16
+                    w_ = int(max(fm_.horizontalAdvance("M" * 20), min(want, 0.7 * scr)))
+                    if text_edit.minimumWidth() != w_:
+                        text_edit.setMinimumWidth(w_)
+                        dlg.adjustSize()
+                text_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+                text_edit.textChanged.connect(_fit_text_box)
+                _fit_text_box()
                 if is_custom:
                     text_edit.setToolTip("The marker's text. Unicode symbols (arrows, Greek letters, "
                                          "etc.) can be pasted in.")
@@ -34646,13 +36425,13 @@ if __name__ == "__main__":
                 self._place_snap_cache = (key, out)
                 return out
 
-            def _placement_guide_adjust(self, src_xs, src_ys, src_box, tol_img):
+            def _placement_guide_adjust(self, src_xs, src_ys, src_box, tol_img, targets=None):
                 """Best (dx, dy) in image px that lines one of `src_xs` / `src_ys` up with a
                 target within `tol_img`; sets self._smart_guides. src_* are [(kind, value)],
                 a matching kind (left-left, centre-centre, ...) wins a near-tie."""
                 self._smart_guides = []
                 best_x = best_y = None
-                for xs, ys, box in self._placement_guide_targets():
+                for xs, ys, box in (targets if targets is not None else self._placement_guide_targets()):
                     for sk, sv in src_xs:
                         for tk, tv in xs:
                             d = tv - sv
@@ -36561,7 +38340,9 @@ if __name__ == "__main__":
             def paste_image(self):
                 """Handle pasting image from clipboard."""
                 self.is_modified = True
+                self._adjustment_context_to_main()
                 self.reset_image() # Clear previous state first
+                self._unplace_layers_for_new_image()
                 self.load_image_from_clipboard()
                 self._update_overlay_slider_ranges()
                 # UI updates (label size, sliders) should happen within load_image_from_clipboard
@@ -36743,6 +38524,7 @@ if __name__ == "__main__":
                     except Exception as e:
                         QMessageBox.warning(self, "UI Update Error", f"Could not update UI elements after pasting: {e}")
                     
+                    self._original_image_is_inverted = bool(self.main_image_is_inverted)
                     # --- ADDED: Apply adjustments ---
                     self.apply_all_adjustments()
                     # ------------------------------
@@ -37096,7 +38878,9 @@ if __name__ == "__main__":
 
             def open_image_from_path(self, file_path):
                 """Loads the image from a specific path (Used by Load Action and Drag & Drop)."""
+                self._adjustment_context_to_main()
                 self.reset_image() # Clear previous state
+                self._unplace_layers_for_new_image()
 
                 self._clear_font_reference()   # content changed: fonts follow the new canvas
                 self.image_path = file_path
@@ -37196,6 +38980,9 @@ if __name__ == "__main__":
                     # (is_modified is cleared at the END of this method: a freshly opened
                     # file matches what is on disk, so switching away must not ask to save.)
                     
+                    # Polarity that belongs to the pristine original_image (auto 16-bit
+                    # inversion, or the value from its config). Reset restores it.
+                    self._original_image_is_inverted = bool(self.main_image_is_inverted)
                     # --- ADDED: Apply adjustments ---
                     # Ensure the display reflects the inversion (or config settings) immediately
                     self.apply_all_adjustments()
@@ -39298,6 +41085,47 @@ if __name__ == "__main__":
                 self.update_live_view()
                 
                 
+            def _estimate_tilt_deg(self, arr):
+                """Tilt (deg, Rotation-slider convention) of a gel array from its bands -- the
+                estimator the AI's straighten uses (gba_ai_gel.estimate_rotation). None if the
+                image gives no clear answer."""
+                try:
+                    import gba_ai_gel as _G
+                    a = np.asarray(arr)
+                    if a.ndim == 3:
+                        a = a[..., :3].astype(np.float64).mean(axis=2)
+                    est = _G.estimate_rotation(a.astype(np.float64))
+                    ang = float(est.get("angle_deg", 0.0))
+                    return ang, float(est.get("confidence", 0.0))
+                except Exception:
+                    log_traceback()
+                    return None, 0.0
+
+            def auto_straighten_preview(self):
+                """Transform ▸ Rotation and Orientation ▸ Auto: preview the straightening angle."""
+                if not self._require_image("Auto rotation"):
+                    return
+                arr = self.qimage_to_numpy(self.image_master)
+                if arr is None:
+                    return
+                if arr.ndim == 3 and arr.shape[2] == 4:
+                    # ignore transparent corners (left by an earlier rotation)
+                    a = arr[..., :3].astype(np.float64).mean(axis=2)
+                    a[arr[..., 3] == 0] = float(np.median(a[arr[..., 3] > 0])) if np.any(arr[..., 3] > 0) else 0.0
+                    arr = a
+                ang, conf = self._estimate_tilt_deg(arr)
+                if ang is None:
+                    return
+                self.orientation_slider.setValue(int(round(ang * 20.0)))
+                if abs(ang) < 0.05:
+                    self.statusBar().showMessage("Auto rotation: the gel is already level.", 6000)
+                    return
+                msg = "Auto rotation: %+.2f° (preview) — press Apply to rotate, Reset to undo." % ang
+                try:
+                    self.statusBar().showMessage(msg, 6000)
+                except Exception:
+                    pass
+
             def align_image(self):
                 # ... (omitted checks)
                 angle = float(self.orientation_slider.value() / 20.0)
@@ -43327,6 +45155,13 @@ if __name__ == "__main__":
                     if hasattr(self, 'original_image') and self.original_image and not self.original_image.isNull():
                         self._clear_font_reference()   # content changed: fonts follow the new canvas
                         self.image_master = self.original_image.copy()
+                        # The raw original needs the polarity it was OPENED with. Crop, rotate,
+                        # Auto Gel / MCP commits, rasterize and 8-bit conversion bake the
+                        # inversion into image_master and clear main_image_is_inverted; keeping
+                        # that False here showed a raw 16-bit TIFF as a negative after Reset.
+                        # (A manual Invert is an edit too, so Reset undoes it as well.)
+                        self.main_image_is_inverted = bool(
+                            getattr(self, '_original_image_is_inverted', False))
                         self._master_has_rotation_wedges = False
                         self.image = self.image_master.copy() 
                         self.image_before_padding = None
@@ -43413,6 +45248,11 @@ if __name__ == "__main__":
                     
                     # Reset adjustments (will not save state due to lock)
                     self.reset_all_adjustments() 
+                    # Rebuild the display buffer from the restored master. `self.image` was
+                    # set to the RAW master above, and nothing re-rendered it, so a raw 16-bit
+                    # TIFF (shown inverted on open) appeared as a negative right after Reset.
+                    if self.image_master is not None and not self.image_master.isNull():
+                        self.apply_all_adjustments(save_history=False)
                     
                     self._update_overlay_slider_ranges()
                     self._update_marker_slider_ranges()
@@ -44723,6 +46563,14 @@ if __name__ == "__main__":
         if not _restored_pos:
             main_window.move(screen_geo.x(), screen_geo.y())
         main_window.show()
+        if os.environ.get("GBA_STARTUP_PROBE"):
+            # Measurement aid: report the time from process start to the shown window, then quit.
+            try:
+                sys.stderr.write("GBA_STARTUP %.2f s\n" % (time.time() - _GBA_T0)); sys.stderr.flush()
+            except Exception:
+                pass
+            from PySide6.QtCore import QTimer as _QT
+            _QT.singleShot(0, app.quit)
 
         # Now that the window is shown, the frame (title bar) geometry is accurate, so
         # clamp it to the desktop once more. This guarantees the bottom controls stay

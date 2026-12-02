@@ -6,7 +6,7 @@
 # This file is optimized for space efficiency by:
 # 1. Specifically listing required submodules instead of collecting all of them.
 # 2. Excluding unnecessary large modules (e.g., QtPrintSupport).
-# 3. Using UPX compression on binaries.
+# 3. (UPX is OFF: it slowed every launch and triggers antivirus false positives.)
 # =============================================================================
 
 import os
@@ -23,6 +23,27 @@ datas = []
 # Bundle the splash-screen / app icon at the bundle root so it can be loaded at
 # runtime via sys._MEIPASS (see _resource_candidates in the script).
 datas.append((os.path.join(SPECPATH, "Icon.png"), "."))
+# Built-in User Guide (Help / F1): guide.html + pictures, generated from the Word guide by
+# build_user_guide.py. Read at runtime via _resource_candidates("user_guide.zip").
+def _ensure_user_guide(specpath):
+    """Built-in User Guide (Help / F1): user_guide.zip (guide.html + pictures) is generated
+    from the Word guide by build_user_guide.py. It is (re)built here automatically when it is
+    missing or older than the Word file / the converter, so an edited guide can never ship
+    stale; the build stops if it still cannot be produced."""
+    import glob, subprocess, sys
+    z = os.path.join(specpath, "user_guide.zip")
+    script = os.path.join(specpath, "build_user_guide.py")
+    docs = [p for p in glob.glob(os.path.join(specpath, "USER_GUIDE_Gel Blot Analyzer v*.docx"))
+            if "BACKUP" not in os.path.basename(p).upper()]
+    newest = max([os.path.getmtime(p) for p in docs + [script] if os.path.isfile(p)] or [0])
+    if os.path.isfile(script) and (not os.path.isfile(z) or os.path.getmtime(z) < newest):
+        print("[spec] building user_guide.zip from the Word guide ...")
+        subprocess.run([sys.executable, script], cwd=specpath, check=False)
+    if not os.path.isfile(z):
+        raise SystemExit("[spec] FATAL: user_guide.zip missing -- run build_user_guide.py first")
+    return z
+_GUIDE = _ensure_user_guide(SPECPATH)
+datas.append((_GUIDE, "."))
 # NOTE: do NOT add collect_data_files('PySide6') here. It was in this spec and it is
 # what made the .app 888 MB instead of ~400 MB.
 #
@@ -180,7 +201,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,         # Use UPX for maximum binary compression.
+    upx=False,        # No UPX: compressed binaries must be unpacked at every launch (slow start, AV flags).
     console=False,    # This creates a windowed GUI application, not a terminal one.
     icon=ICON_FILE,
 )
@@ -191,7 +212,7 @@ coll = COLLECT(
     a.zipfiles,
     a.datas,
     strip=False,
-    upx=True,
+    upx=False,        # No UPX: slower start-up and antivirus false positives.
     upx_exclude=[],
     name=APP_NAME
 )
@@ -206,8 +227,8 @@ app = BUNDLE(
     info_plist={
         'NSHighResolutionCapable': 'True',                     # Enables support for Retina displays.
         'LSMinimumSystemVersion': '10.15',                     # Sets minimum supported OS to macOS Catalina.
-        'CFBundleShortVersionString': '9.9.0',                   # Must track APP_VERSION in the script.
-        'CFBundleVersion': '9.9.0',                              # Build number.
+        'CFBundleShortVersionString': '9.9.1',                   # Must track APP_VERSION in the script.
+        'CFBundleVersion': '9.9.1',                              # Build number.
         'NSHumanReadableCopyright': 'Copyright © 2025 Anindya Karmaker. All rights reserved.',
     }
 )
