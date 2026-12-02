@@ -16584,25 +16584,31 @@ if __name__ == "__main__":
                 # Default labels: seed from the main window's current top labels
                 # (CombinedSDSApp.top_label) when available, so the wizard reflects what
                 # the user already configured. Fall back to "MWM" + "L1"… otherwise.
-                app_labels = [str(x) for x in (getattr(self.parent_app, 'top_label', []) or [])]
+                # Lanes are numbered L1, L2, ... by default (ladder lanes "MWM"). Only names the
+                # user actually typed (e.g. "AAT 250") are carried over from the main window;
+                # generic names (S1/L1/Lane 1/1 or the built-in default list, whose trailing
+                # "MWM" sits at lane 11 whatever the lane count) are renumbered for THIS gel.
+                app_labels = [str(x).strip() for x in (getattr(self.parent_app, 'top_label', []) or [])]
                 _mwm_like = ("MWM", "M", "MARKER", "LADDER", "STD")
+                _generic = re.compile(r'^(?:[SL]|LANE\s*)?\d+$', re.IGNORECASE)
+                _custom = [i < n and bool(t) and not _generic.match(t) and t.upper() not in _mwm_like
+                           for i, t in enumerate(app_labels)]
+                _custom = _custom[:n] + [False] * max(0, n - len(_custom))
                 default_mwm = [False] * n
-                default_labels = []
-                for i in range(n):
-                    if i < len(app_labels) and app_labels[i].strip():
-                        lbl = app_labels[i].strip()
-                    elif i == 0:
-                        lbl = "MWM"
-                    else:
-                        lbl = f"L{i}"
-                    default_labels.append(lbl)
-                    if lbl.upper() in _mwm_like:
-                        default_mwm[i] = True
-                # If nothing looked like a marker lane, mark the first lane (prior behaviour).
+                if len(app_labels) == n:                           # labels made for this gel: keep its ladders
+                    default_mwm = [t.upper() in _mwm_like for t in app_labels]
                 if n > 0 and not any(default_mwm):
-                    default_mwm[0] = True
-                    if not default_labels[0].strip():
-                        default_labels[0] = "MWM"
+                    default_mwm[0] = True                          # ladder in the first lane by default
+                default_labels = []
+                k = 0
+                for i in range(n):
+                    if default_mwm[i]:
+                        default_labels.append("MWM")
+                    elif _custom[i]:
+                        default_labels.append(app_labels[i])
+                    else:
+                        k += 1
+                        default_labels.append(f"L{k}")
 
                 for i in range(n):
                     lbl = QLabel(f"Lane {i + 1}")
@@ -16631,12 +16637,18 @@ if __name__ == "__main__":
                 if checked:
                     edit_widget.setText("MWM")
                 else:
-                    # Renumber: count non-MWM lanes before this one
-                    non_mwm_before = sum(
-                        1 for j in range(lane_idx)
-                        if j < len(self._mwm_checkboxes) and
-                        not self._mwm_checkboxes[j].isChecked())
-                    edit_widget.setText(f"L{non_mwm_before + 1}")
+                    edit_widget.setText("")
+                # Keep the sample lanes numbered L1, L2, ... without gaps: every non-MWM lane
+                # whose name is generic (L#, S#, a number, MWM or empty) is renumbered; names
+                # the user typed are left alone.
+                _generic = re.compile(r'^(?:[SL]|LANE\s*)?\d+$|^(?:MWM|M|MARKER|LADDER|STD)?$', re.IGNORECASE)
+                k = 0
+                for j, edt in enumerate(self._lane_label_edits):
+                    if j < len(self._mwm_checkboxes) and self._mwm_checkboxes[j].isChecked():
+                        continue
+                    if _generic.match(edt.text().strip()):
+                        k += 1
+                        edt.setText(f"L{k}")
                 self._update_mwm_preset_note()
 
             def _mwm_preset_options(self):
@@ -19614,7 +19626,7 @@ if __name__ == "__main__":
                 self.protein_quantities = []
                 self.measure_quantity_mode = False
                 # Initialize self.marker_values to None initially
-                self.top_label=["MWM" , "S1", "S2", "S3" , "S4", "S5" , "S6", "S7", "S8", "S9", "MWM"] # Default internal top_label
+                self.top_label=["MWM"] + ["L%d" % k for k in range(1, 10)] + ["MWM"] # Default internal top_label (lanes L1, L2, ...)
                 self.marker_values = [] # Default internal marker_values (for L/R) - will be populated by preset
                 # Molecular-weight-marker label state (set from the densitometry dialog).
                 # mwm_label_values keeps the FULL ladder even when some labels are hidden, so
