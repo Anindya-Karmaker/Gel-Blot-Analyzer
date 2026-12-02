@@ -15544,6 +15544,25 @@ if __name__ == "__main__":
                         res = _G.detect_band_lanes_in_gel(det, _G.find_gel_body)
                         if not _G.band_lanes_plausible(res):
                             return False
+                        # Auto keeps the classic look: the bands only COUNT the lanes; the lanes
+                        # are then fitted upright and full height, exactly like Target Lanes = N
+                        # (the slanted / band-height outlines belong to the Whole gel option).
+                        n_auto = len(res['quads'])
+                        bounds, snapped = self._fit_target_lanes(n_auto)
+                        if len(bounds) != n_auto:
+                            return False
+                        self._lane_bounds = bounds
+                        self._lane_peaks = np.array([int(round((a_ + b_) / 2.0)) for a_, b_ in bounds], dtype=int)
+                        self._lane_skew = [[0.0, 0.0] for _ in bounds]
+                        self._lane_quads = [None for _ in bounds]
+                        n_fit = sum(1 for x in snapped if x)
+                        self._p1_count_lbl.setText(
+                            f"Lanes: {n_auto} (auto: counted from the bands; {n_fit} of {n_auto + 1} "
+                            "borders on a visible gap)")
+                        self._selected_lane_idx = -1
+                        if hasattr(self, '_p1_del_btn'):
+                            self._p1_del_btn.setEnabled(False)
+                        return True
                     elif getattr(self, '_lanes_prefer', None) == 'wells':
                         res = _G._detect_gel_lanes_wells(det)     # AI: wells it already found
                     else:
