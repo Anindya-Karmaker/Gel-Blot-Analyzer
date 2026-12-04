@@ -92,23 +92,23 @@ New to Gel Blot Analyzer? The video tutorials below cover everything from instal
 
 | # | Topic | Link |
 |---|-------|-------|
-| 3 | **Annotating a Gel** — Add labels, markers, and shapes to your gel image | [![YouTube](https://img.shields.io/badge/Watch-YouTube-red?logo=youtube)](https://youtu.be/W1V9drcDOu8) |
-| 4 | **Densitometry Analysis** — Quantify protein bands with lane and peak analysis tools | [![YouTube](https://img.shields.io/badge/Watch-YouTube-red?logo=youtube)](https://youtu.be/oMR0K-8osZc) |
-| 5 | **Auto Gel Analysis** — Automatically detect lanes and bands for rapid quantification | [![YouTube](https://img.shields.io/badge/Watch-YouTube-red?logo=youtube)](https://youtu.be/BrTXRfM6gfU) |
+| 4 | **Annotating a Gel** — Add labels, markers, and shapes to your gel image | [![YouTube](https://img.shields.io/badge/Watch-YouTube-red?logo=youtube)](https://youtu.be/W1V9drcDOu8) |
+| 5 | **Densitometry Analysis** — Quantify protein bands with lane and peak analysis tools | [![YouTube](https://img.shields.io/badge/Watch-YouTube-red?logo=youtube)](https://youtu.be/oMR0K-8osZc) |
+| 6 | **Auto Gel Analysis** — Automatically detect lanes and bands for rapid quantification | [![YouTube](https://img.shields.io/badge/Watch-YouTube-red?logo=youtube)](https://youtu.be/BrTXRfM6gfU) |
 
 ### Advanced Features
 
 | # | Topic | Link |
 |---|-------|-------|
-| 6 | **Advanced Image Settings & Custom Markers** — Fine-tune levels, gamma, and custom marker presets | [![YouTube](https://img.shields.io/badge/Watch-YouTube-red?logo=youtube)](https://youtu.be/BSH9DhLPttU) |
-| 7 | **Advanced Perspective Correction** — Fix skewed or distorted gel images with quadrilateral correction | [![YouTube](https://img.shields.io/badge/Watch-YouTube-red?logo=youtube)](https://youtu.be/zDlFqZa_uRg) |
+| 7 | **Advanced Image Settings & Custom Markers** — Fine-tune levels, gamma, and custom marker presets | [![YouTube](https://img.shields.io/badge/Watch-YouTube-red?logo=youtube)](https://youtu.be/BSH9DhLPttU) |
+| 8 | **Advanced Perspective Correction** — Fix skewed or distorted gel images with quadrilateral correction | [![YouTube](https://img.shields.io/badge/Watch-YouTube-red?logo=youtube)](https://youtu.be/zDlFqZa_uRg) |
 
 ### Developer / Advanced Installation
 
 | # | Topic | Link |
 |---|-------|-------|
-| 8 | **Advanced Installation using Anaconda (Windows)** — Set up a Conda environment and run from source on Windows | [![YouTube](https://img.shields.io/badge/Watch-YouTube-red?logo=youtube)](https://youtu.be/7ICkNIOJ7yw) |
-| 9 | **Compiling on Windows** — Build a standalone `.exe` using PyInstaller | [![YouTube](https://img.shields.io/badge/Watch-YouTube-red?logo=youtube)](https://youtu.be/jH_2iS8lTHE) |
+| 9 | **Advanced Installation using Anaconda (Windows)** — Set up a Conda environment and run from source on Windows | [![YouTube](https://img.shields.io/badge/Watch-YouTube-red?logo=youtube)](https://youtu.be/7ICkNIOJ7yw) |
+| 10 | **Compiling on Windows** — Build a standalone `.exe` using PyInstaller | [![YouTube](https://img.shields.io/badge/Watch-YouTube-red?logo=youtube)](https://youtu.be/jH_2iS8lTHE) |
 
 ---
 
