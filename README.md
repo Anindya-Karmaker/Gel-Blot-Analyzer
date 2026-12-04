@@ -86,7 +86,7 @@ New to Gel Blot Analyzer? The video tutorials below cover everything from instal
 |---|-------|-------|
 | 1 | **Run on macOS** — Install and launch the app on macOS | [![YouTube](https://img.shields.io/badge/Watch-YouTube-red?logo=youtube)](https://youtu.be/k2s7uDWGY8o) |
 | 2 | **Run on Windows 11** — Install and launch the app on Windows 11 | [![YouTube](https://img.shields.io/badge/Watch-YouTube-red?logo=youtube)](https://youtu.be/ooaNn7ndObU) |
-| 3 | **Fast Gel Annotation** — See how GBA does annotation, labeling and densitometry of a gel under 10 minutes | [![YouTube](https://img.shields.io/badge/Watch-YouTube-red?logo=youtube)](https://youtu.be/k2s7uDWGY8o) |
+| 3 | **Fast Gel Annotation** — See how GBA does annotation, labeling and densitometry of a gel under 10 minutes | [![YouTube](https://img.shields.io/badge/Watch-YouTube-red?logo=youtube)](https://youtu.be/TUMrwIfKwi8) |
 
 ### Core Features
 
