@@ -227,8 +227,8 @@ app = BUNDLE(
     info_plist={
         'NSHighResolutionCapable': 'True',                     # Enables support for Retina displays.
         'LSMinimumSystemVersion': '10.15',                     # Sets minimum supported OS to macOS Catalina.
-        'CFBundleShortVersionString': '9.9.2',                   # Must track APP_VERSION in the script.
-        'CFBundleVersion': '9.9.2',                              # Build number.
+        'CFBundleShortVersionString': '9.9.3',                   # Must track APP_VERSION in the script.
+        'CFBundleVersion': '9.9.3',                              # Build number.
         'NSHumanReadableCopyright': 'Copyright © 2025 Anindya Karmaker. All rights reserved.',
     }
 )

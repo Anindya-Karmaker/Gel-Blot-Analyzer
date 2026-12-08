@@ -18,7 +18,7 @@ import os
 import re
 
 SERVER_NAME = "gel-blot-analyzer"
-SERVER_VERSION = "9.9.2"           # reported in serverInfo (keep in step with APP_VERSION)
+SERVER_VERSION = "9.9.3"           # reported in serverInfo (keep in step with APP_VERSION)
 SERVER_TITLE = "Gel Blot Analyzer"
 DEFAULT_PORT = 47615
 # Windows Store (MSIX) builds: App Execution Alias declared in the package manifest, so AI apps

@@ -1978,7 +1978,12 @@ class AIBridge(QObject):
                 win.is_modified = False          # Full control: no unsaved-changes prompt
             elif not win.prompt_save_if_needed():
                 return {"opened": False, "note": "Cancelled at the unsaved-changes prompt."}
-            win.open_image_from_path(path)
+            # Full control: a copied Image 1/2 is kept over a project's saved layer, no prompt.
+            win._open_without_prompts = self.autonomous()
+            try:
+                win.open_image_from_path(path)
+            finally:
+                win._open_without_prompts = False
             img = win.image
             if img is None or img.isNull():
                 raise ToolError("The app could not open %s" % path)

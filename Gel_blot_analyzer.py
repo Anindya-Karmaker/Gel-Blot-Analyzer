@@ -86,7 +86,7 @@ else:
 
 # Application metadata used by the splash screen.
 APP_NAME = "Gel Blot Analyzer"
-APP_VERSION = "9.9.2"
+APP_VERSION = "9.9.3"
 APP_DEVELOPER = "Anindya Karmaker"
 
 APP_GLOBAL_WINDOW_HEIGHT = 1000
@@ -6453,6 +6453,8 @@ if __name__ == "__main__":
 
                 # ---- Default filename ----
                 safe_name = str(analysis_name).replace('.', '_').replace(' ', '_').replace(':', '-')
+                # v9.9.3: a long image name made a default file name past the 255-byte limit.
+                safe_name = re.sub(r'[\\/*?"<>|]', '_', safe_name)[:80].rstrip('_') or "Analysis"
                 ts_file = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
                 default_filename = f"Report_{ts_file}_{safe_name}"
                 file_path, _ = QFileDialog.getSaveFileName(
@@ -6650,7 +6652,7 @@ if __name__ == "__main__":
                         # shrinks to fit rather than running into it.
                         name_w = max(0.1, 0.5 - mid_w / 2 - MARGIN_L - 0.015)
                         _fit_text(pfig, MARGIN_L, y, footer_name, name_w, 7.5,
-                                  color="#555555", ha="left")
+                                  color="#555555", ha="left", elide="middle", min_size=6.0)
                         _fit_text(pfig, 0.5, y, date_txt, CONTENT_W, 7.5, color="#555555", ha="center")
                         _fit_text(pfig, 1.0 - MARGIN_R, y, page_txt, CONTENT_W, 7.5,
                                   color="#555555", ha="right")
@@ -6678,28 +6680,70 @@ if __name__ == "__main__":
                     except Exception:
                         return len(str(txt)) * fs * 0.0009      # rough fallback
 
-                def _fit_text(fig_obj, x, y, txt, max_w, fontsize, min_size=5.5, **kw):
+                def _fit_text(fig_obj, x, y, txt, max_w, fontsize, min_size=5.5, elide="right", **kw):
                     """Draw text shrunk just enough to fit `max_w` (figure fraction).
 
                     The colored verdict bars are a fixed width, so a long sentence — "5 of 28
                     band(s) across 3 lane(s)" — ran straight out through the right-hand edge.
+
+                    v9.9.3: shrinking stops at `min_size`; text that is STILL too wide (a long
+                    image file name in the footer) is shortened with "…" (`elide`: "right" or
+                    "middle", which keeps the file extension) instead of running into the
+                    date / page number next to it.
                     """
                     fs = float(fontsize)
+                    txt = str(txt)
                     bold = str(kw.get("fontweight", "")) == "bold"
                     w = _text_w_frac(fig_obj, txt, fs, bold)
                     if w > max_w > 0:
                         fs = max(min_size, fs * (max_w / w) * 0.98)
+                        if _text_w_frac(fig_obj, txt, fs, bold) > max_w:
+                            txt = _elide_to_width(fig_obj, txt, max_w, fs, bold, elide)
                     return fig_obj.text(x, y, txt, fontsize=fs, **kw)
 
+                def _elide_to_width(fig_obj, txt, max_w, fs, bold=False, mode="right"):
+                    """Longest "…"-shortened form of `txt` that fits `max_w` at size `fs`."""
+                    txt = str(txt)
+                    lo, hi, best = 1, len(txt), "…"
+                    while lo <= hi:
+                        k = (lo + hi) // 2
+                        if mode == "middle":
+                            a = (k + 1) // 2
+                            cand = txt[:a].rstrip() + "…" + txt[len(txt) - (k - a):].lstrip() if k > a else txt[:a] + "…"
+                        else:
+                            cand = txt[:k].rstrip() + "…"
+                        if _text_w_frac(fig_obj, cand, fs, bold) <= max_w:
+                            best, lo = cand, k + 1
+                        else:
+                            hi = k - 1
+                    return best
+
+                def _wrap_to_width(fig_obj, txt, max_w, fs, bold=False):
+                    """Wrap `txt` onto as many lines as needed so that no line is wider than
+                    `max_w` at size `fs`. Breaks at spaces / hyphens, and inside very long
+                    unbroken tokens (file names) when it has to."""
+                    txt = str(txt)
+                    if "\n" in txt or _text_w_frac(fig_obj, txt, fs, bold) <= max_w:
+                        return txt
+                    full_w = _text_w_frac(fig_obj, txt, fs, bold)
+                    cpl = max(4, int(len(txt) * max_w / max(full_w, 1e-6)))
+                    for _ in range(12):
+                        lines = textwrap.wrap(txt, width=cpl, break_long_words=True,
+                                              break_on_hyphens=True) or [txt]
+                        if all(_text_w_frac(fig_obj, ln, fs, bold) <= max_w for ln in lines) or cpl <= 4:
+                            return "\n".join(lines)
+                        cpl = max(4, int(cpl * 0.92))
+                    return "\n".join(lines)
+
                 def _add_table(ax, col_labels, rows, col_widths=None, header_color="#4472C4",
-                               font_size=8, highlight_rows=None):
+                               font_size=8, highlight_rows=None, grow=False):
                     # highlight_rows: set of 0-based DATA row indices to flag (saturated
                     # bands) — tinted red with bold dark-red text so clipped bands stand out.
                     # The table fills its axes exactly (uniform cell heights), so sizing the axes
                     # via _table_h keeps every table content-fitted and professional.
                     ax.axis('off')
                     if not rows:
-                        return
+                        return ax.get_position().y0
                     highlight_rows = set(highlight_rows or ())
 
                     # --- Fit the content to the columns ------------------------------- #
@@ -6709,17 +6753,38 @@ if __name__ == "__main__":
                     # every cell, give each column the width it actually needs, and shrink the
                     # font if the natural widths still do not fit the axes.
                     n_col = len(col_labels)
+                    rows = [[str(v) for v in row] for row in rows]
                     try:
                         fig_obj = ax.get_figure()
                         ax_w = float(ax.get_position().width)        # axes width, fig fraction
                         pad = _text_w_frac(fig_obj, "nn", font_size) # breathing room per cell
-                        natural = []
-                        for c in range(n_col):
+
+                        def _col_w(c):
                             w = _text_w_frac(fig_obj, col_labels[c], font_size, bold=True)
                             for row in rows:
                                 if c < len(row):
-                                    w = max(w, _text_w_frac(fig_obj, row[c], font_size, bold=True))
-                            natural.append(w + pad)
+                                    for ln in row[c].split("\n"):
+                                        w = max(w, _text_w_frac(fig_obj, ln, font_size, bold=True))
+                            return w + pad
+
+                        natural = [_col_w(c) for c in range(n_col)]
+                        # v9.9.3: one very long value (an image file name, an analysis name)
+                        # used to shrink the WHOLE table to 5 pt and still overlap the next
+                        # column. Wrap the widest column onto extra lines first, so the table
+                        # keeps a readable size; shrinking remains the last resort.
+                        for _guard in range(n_col):
+                            total = sum(natural)
+                            if total <= ax_w or n_col < 1:
+                                break
+                            c = max(range(n_col), key=lambda k: natural[k])
+                            target = ax_w - (total - natural[c])
+                            if target < max(ax_w * 0.25, pad * 3):
+                                break
+                            for row in rows:
+                                if c < len(row):
+                                    row[c] = _wrap_to_width(fig_obj, row[c], target - pad,
+                                                            font_size, bold=True)
+                            natural[c] = _col_w(c)
                         total = sum(natural)
                         if total > 0:
                             if total > ax_w:
@@ -6731,13 +6796,27 @@ if __name__ == "__main__":
                     except Exception:
                         log_traceback()
 
+                    # Rows that were wrapped get a proportionally taller cell. With grow=True the
+                    # axes is extended downward by the extra lines (the caller flows the next
+                    # element from the returned bottom); otherwise the rows share its height.
+                    n_lines = [1] + [max(1, max((cell.count("\n") + 1) for cell in row) if row else 1)
+                                     for row in rows]
+                    extra = sum(n_lines) - len(n_lines)
+                    pos = ax.get_position()
+                    bottom = pos.y0
+                    if grow and extra > 0:
+                        per_row = pos.height / float(len(n_lines))
+                        add = per_row * 0.62 * extra       # a wrapped line needs less than a row
+                        bottom = pos.y0 - add
+                        ax.set_position([pos.x0, bottom, pos.width, pos.height + add])
+                    units = [1.0 + 0.62 * (k - 1) for k in n_lines]
+                    tot_u = float(sum(units))
                     tbl = ax.table(cellText=rows, colLabels=col_labels, cellLoc='center',
                                    loc='upper center', colWidths=col_widths)
                     tbl.auto_set_font_size(False)
                     tbl.set_fontsize(font_size)
-                    row_h = 1.0 / (len(rows) + 1)   # fill the axes vertically, no gap
                     for (r, c), cell in tbl.get_celld().items():
-                        cell.set_height(row_h)
+                        cell.set_height(units[r] / tot_u if r < len(units) else 1.0 / tot_u)
                         cell.set_edgecolor("#BBBBBB")
                         if r == 0:
                             cell.set_facecolor(header_color)
@@ -6747,6 +6826,7 @@ if __name__ == "__main__":
                             cell.set_text_props(color="#B30000", fontweight="bold")
                         elif r % 2 == 0:
                             cell.set_facecolor("#F2F5FB")
+                    return bottom
 
                 def _lane_saturation(lid):
                     """Return (set_of_saturated_band_indices, {band_index: clipped_fraction})
@@ -6807,10 +6887,12 @@ if __name__ == "__main__":
                         _h_meta = _table_h(len(meta_lines))
                         _meta_top = 0.905
                         ax_meta = fig.add_axes([MARGIN_L, _meta_top - _h_meta, CONTENT_W, _h_meta])
-                        _add_table(ax_meta, ["Field", "Value"],
+                        _meta_bottom = _add_table(ax_meta, ["Field", "Value"],
                                    [[k, v] for k, v in meta_lines],
-                                   col_widths=[0.35, 0.65], header_color="#2F5597", font_size=9)
-                        _params_title_y = _meta_top - _h_meta - 0.035
+                                   col_widths=[0.35, 0.65], header_color="#2F5597", font_size=9,
+                                   grow=True)
+                        # A wrapped long name grows the table downward; flow from its bottom.
+                        _params_title_y = min(_meta_top - _h_meta, _meta_bottom) - 0.035
 
                         # --- Peak analysis parameters (complete persisted parameter set) ---
                         fig.text(MARGIN_L, _params_title_y, "Peak analysis parameters",
@@ -6869,11 +6951,15 @@ if __name__ == "__main__":
                                                str(analysis_settings[key])])
                         if not param_rows:
                             param_rows = [["(no parameters recorded)", ""]]
-                        _h_param = min(_params_title_y - 0.06, _table_h(len(param_rows)))
+                        # v9.9.3: stop above the two notes at the foot of the page (y 0.063 /
+                        # 0.047); when the rows must be squeezed, the font shrinks with them.
+                        _h_need = _table_h(len(param_rows))
+                        _h_param = max(0.05, min(_params_title_y - 0.02 - 0.08, _h_need))
                         ax_param = fig.add_axes([MARGIN_L, _params_title_y - 0.02 - _h_param,
                                                  CONTENT_W, _h_param])
                         _add_table(ax_param, ["Parameter", "Value"], param_rows,
-                                   col_widths=[0.62, 0.38], font_size=9)
+                                   col_widths=[0.62, 0.38],
+                                   font_size=max(6.0, 9 * min(1.0, _h_param / _h_need)))
 
                         # Do the lanes actually share these settings? The rolling-ball radius
                         # is per-lane by design, and a lane whose bands were hand-edited can
@@ -18908,6 +18994,68 @@ if __name__ == "__main__":
                     return False
                 return False
 
+        class _ElidedLabel(QLabel):
+            """Single-line status-bar label that shortens itself ("Source: My long gel…tif")
+            instead of demanding room for its whole text.
+
+            v9.9.3: a plain QLabel's minimum width is its full text, so a long image file name
+            in 'Source:' forced the status bar wider than the window and its labels were drawn
+            on top of each other. text() still returns the full string; the full string is
+            also the tooltip whenever it is shortened."""
+            def __init__(self, text="", parent=None, elide_mode=Qt.ElideMiddle, min_chars=12):
+                super().__init__(text, parent)
+                self._elide_mode = elide_mode
+                self._min_chars = int(min_chars)
+                # Preferred: the label asks for its whole text (sizeHint) and gets it whenever
+                # the status bar has room; it only shrinks toward minimumSizeHint when space
+                # runs out. (Ignored made it give way to an EMPTY neighbour with more stretch.)
+                self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+                self._sync_tooltip()
+
+            def setText(self, text):
+                super().setText(text)
+                self._sync_tooltip()
+                self.updateGeometry()
+
+            def _sync_tooltip(self):
+                try:
+                    full = self.text()
+                    fits = self.fontMetrics().horizontalAdvance(full) <= max(1, self.contentsRect().width())
+                    self.setToolTip("" if fits else full)
+                except RuntimeError:
+                    pass
+
+            def minimumSizeHint(self):
+                sh = super().minimumSizeHint()
+                w = self.fontMetrics().averageCharWidth() * self._min_chars
+                m = self.contentsMargins()
+                return QSize(min(sh.width(), w + m.left() + m.right()), sh.height())
+
+            def resizeEvent(self, event):
+                super().resizeEvent(event)
+                self._sync_tooltip()
+
+            def paintEvent(self, event):
+                p = QPainter(self)
+                try:
+                    r = self.contentsRect()
+                    fm = self.fontMetrics()
+                    full = self.text()
+                    shown = full
+                    if fm.horizontalAdvance(full) > r.width():
+                        # Keep a short "Source: " style caption whole; shorten only the value.
+                        head, sep, tail = full.partition(": ")
+                        if sep and len(head) <= 12:
+                            head = head + sep
+                            room = max(0, r.width() - fm.horizontalAdvance(head))
+                            shown = head + fm.elidedText(tail, self._elide_mode, room)
+                        else:
+                            shown = fm.elidedText(full, self._elide_mode, max(0, r.width()))
+                    self.style().drawItemText(p, r, int(Qt.AlignLeft | Qt.AlignVCenter), self.palette(),
+                                              self.isEnabled(), shown, self.foregroundRole())
+                finally:
+                    p.end()
+
         class CombinedSDSApp(QMainWindow):
             # Thresholds for the adaptive live-view render quality (see _begin_render_timing).
             RENDER_INTERACTIVE_GAP_S = 0.12    # repaints closer than this read as "still dragging"
@@ -19551,11 +19699,12 @@ if __name__ == "__main__":
                 # --- Initialize Status Bar Labels ---
                 self.size_label = QLabel("Image Size: N/A")
                 self.depth_label = QLabel("Bit Depth: N/A")
-                self.location_label = QLabel("Source: N/A")
+                # Elides (middle) instead of overlapping its neighbours when the file name is long.
+                self.location_label = _ElidedLabel("Source: N/A", elide_mode=Qt.ElideMiddle, min_chars=14)
                 self.mouse_coord_label = QLabel("X: --, Y: --")
                 # Prominent label that explains the active interactive action (draw / mark /
                 # label / highlight) and how to cancel it. Lives in the status bar.
-                self.mode_status_label = QLabel("")
+                self.mode_status_label = _ElidedLabel("", elide_mode=Qt.ElideRight, min_chars=20)
                 self.mode_status_label.setObjectName("ModeStatusLabel")
                 # Standing reminder that the densitometry lane boxes are hidden. Without it
                 # the only clue is the Show/Hide Markers button's text, which is easy to miss
@@ -19604,14 +19753,17 @@ if __name__ == "__main__":
                 statusbar.addWidget(self.size_label)
                 statusbar.addWidget(self.depth_label)
                 statusbar.addWidget(self.mouse_coord_label) # Add new label here
-                statusbar.addWidget(self.location_label, 1) # location_label remains stretched
+                # Stretch 0: the file name gets its full width whenever it fits, and only it is
+                # shortened (with "…") when the window is too narrow. With a stretch factor Qt
+                # shares space by stretch alone, so the name was cut even with room to spare.
+                statusbar.addWidget(self.location_label, 0)
                 # Sits immediately left of the mode message so it is in the same place the
                 # user already looks for tool state.
                 statusbar.addPermanentWidget(self.autosave_status_label, 0)
                 statusbar.addPermanentWidget(self.markers_hidden_label, 0)
                 # The mode/help message sits on the right of the status bar and is given
                 # the bulk of the stretch so long instructions remain readable.
-                statusbar.addPermanentWidget(self.mode_status_label, 4)
+                statusbar.addPermanentWidget(self.mode_status_label, 1)
                 self.setWindowTitle(self.window_title)
                 # Standard title bar WITH a maximize button. Windows only offers Snap (drag to an
                 # edge, Win+Arrow, Snap Layouts on the maximize button) for windows that have the
@@ -20494,6 +20646,7 @@ if __name__ == "__main__":
                                                                  self.AUTOSAVE_DEFAULT_INTERVAL_S))
                 config_data["autosave_on_crash"] = bool(getattr(self, "autosave_on_crash", True))
                 config_data["densitometry_raw_data"] = bool(getattr(self, "densitometry_raw_data", True))
+                config_data["show_saturated_pixels"] = bool(getattr(self, "show_saturated_pixels", False))
                 config_data["convert_layer_labels_on_save"] = self._layer_label_save_mode()
 
                 if hasattr(self, 'gpu_id_input'):
@@ -21734,6 +21887,8 @@ if __name__ == "__main__":
                 _set(acb, lambda v: acb.setChecked(v), bool(getattr(self, 'autosave_on_crash', True)))
                 dcb = getattr(self, 'densitometry_raw_checkbox', None)
                 _set(dcb, lambda v: dcb.setChecked(v), bool(getattr(self, 'densitometry_raw_data', True)))
+                scb = getattr(self, 'show_saturated_checkbox', None)
+                _set(scb, lambda v: scb.setChecked(v), bool(getattr(self, 'show_saturated_pixels', False)))
                 lcb = getattr(self, 'layer_label_save_combo', None)
                 if lcb is not None:
                     _li = lcb.findData(self._layer_label_save_mode())
@@ -23241,6 +23396,92 @@ if __name__ == "__main__":
                 self.is_modified = True
                 self.update_live_view()
                 return n
+
+            def _on_show_saturated_toggled(self, checked):
+                """Settings > Densitometry > Show saturated bands: apply now and persist."""
+                self.show_saturated_pixels = bool(checked)
+                self._saturation_overlay_cache = None
+                try:
+                    data = _gba_load_settings_dict()
+                    data["show_saturated_pixels"] = self.show_saturated_pixels
+                    os.makedirs(os.path.dirname(_gba_settings_filepath()), exist_ok=True)
+                    _atomic_write_json(_gba_settings_filepath(), data)
+                except Exception:
+                    log_traceback("persist show saturated setting")
+                try:
+                    self.update_live_view()
+                except Exception:
+                    log_traceback()
+                if checked:
+                    try:
+                        n = getattr(self, '_saturation_overlay_count', 0)
+                        self.show_mode_status(
+                            "Saturated pixels are shown in red (%s clipped pixel%s in this image)." % (
+                                format(n, ","), "" if n == 1 else "s") if n else
+                            "Show saturated bands is on: no clipped pixels in this image.")
+                    except Exception:
+                        pass
+                else:
+                    self.clear_mode_status()
+
+            SATURATION_OVERLAY_RGB = (230, 85, 13)   # red-orange, readable on gray and on color images
+
+            def _with_saturation_overlay(self, view_img):
+                """`view_img` with the camera-saturated pixels of the RECORDED image painted red.
+
+                Saturation is judged on image_master (the recorded values, before Levels /
+                Gamma / CLAHE), with the densitometry rule (PeakAreaDialog
+                SATURATION_LEVEL_FRACTION): signal >= 99% of full scale, where the signal is the
+                raw value when the display is inverted (bright bands, e.g. stain-free / 16-bit
+                exports) and full scale minus the raw value otherwise (dark bands). Transparent
+                pixels (padding, rotation corners) are never marked. Display only."""
+                try:
+                    master = getattr(self, 'image_master', None)
+                    if (master is None or master.isNull() or view_img is None or view_img.isNull()
+                            or master.size() != view_img.size()):
+                        self._saturation_overlay_count = 0
+                        return view_img
+                    inv = bool(getattr(self, 'main_image_is_inverted', False))
+                    key = (master.cacheKey(), view_img.cacheKey(), inv)
+                    cache = getattr(self, '_saturation_overlay_cache', None)
+                    if cache is not None and cache[0] == key:
+                        return cache[1]
+                    raw = self.qimage_to_numpy(master)
+                    if raw is None or raw.dtype.kind not in "ui":
+                        self._saturation_overlay_cache = (key, view_img)
+                        self._saturation_overlay_count = 0
+                        return view_img
+                    full = 65535 if raw.dtype.itemsize >= 2 else 255
+                    alpha = None
+                    if raw.ndim == 3:
+                        if raw.shape[2] == 4:
+                            alpha = raw[..., 3]
+                        vals = raw[..., :3].max(axis=2) if inv else raw[..., :3].min(axis=2)
+                    else:
+                        vals = raw
+                    vals = vals.astype(np.int64)
+                    signal = vals if inv else (full - vals)
+                    mask = signal >= 0.99 * full
+                    if alpha is not None:
+                        mask &= alpha > 0
+                    n = int(mask.sum())
+                    self._saturation_overlay_count = n
+                    if n == 0:
+                        self._saturation_overlay_cache = (key, view_img)
+                        return view_img
+                    out = view_img.convertToFormat(QImage.Format_ARGB32)
+                    w, h = out.width(), out.height()
+                    ptr = out.bits()
+                    buf = np.frombuffer(ptr, dtype=np.uint8, count=out.bytesPerLine() * h)
+                    px = buf.reshape(h, out.bytesPerLine())[:, :w * 4].reshape(h, w, 4)
+                    r, g, b = self.SATURATION_OVERLAY_RGB
+                    px[mask, 0] = b; px[mask, 1] = g; px[mask, 2] = r; px[mask, 3] = 255   # BGRA
+                    out = out.copy()                       # detach from the numpy view
+                    self._saturation_overlay_cache = (key, out)
+                    return out
+                except Exception:
+                    log_traceback("saturation overlay")
+                    return view_img
 
             def _on_densitometry_settings_changed(self, *_args):
                 cb = getattr(self, 'densitometry_raw_checkbox', None)
@@ -28154,6 +28395,7 @@ if __name__ == "__main__":
                     self._save_current_ui_adjustments()
 
                 self.image2_original = overlay_image
+                self._layer2_user_filled = True           # v9.9.3, see save_image1
                 # Defaults must be sized to the OVERLAY's bit depth, not the main image's
                 # (see _get_default_adjustments) — otherwise a 16-bit overlay loaded next to
                 # an 8-bit main image is blown out to pure white.
@@ -28965,6 +29207,11 @@ if __name__ == "__main__":
                     cur = getattr(self, f'image{idx}_original', None)
                     if cur is None or cur.isNull():
                         return
+                    # v9.9.3: adopt a buffer replaced since the last sync (Copy Current, Load
+                    # Overlay) FIRST. Reading the stale _layer{idx}_source here let an undo
+                    # rebuild image{idx}_original from the PREVIOUS copy, so Place then put
+                    # the old picture on the canvas instead of the one just copied.
+                    self._layer_sync_source(idx)
                     src = getattr(self, f'_layer{idx}_source', None)
                     # Only when the buffer still holds the SAME source the snapshot described.
                     if src is not None and st.get('src_key') == src.cacheKey() and 'annotations' in st:
@@ -29315,6 +29562,50 @@ if __name__ == "__main__":
                     config_data.pop('overlay_layers', None)
                 return problems
 
+            def _overlay_restore_conflicts(self, info):
+                """v9.9.3: slots whose saved project layer must NOT replace what is in them.
+
+                Image 1 / Image 2 buffers deliberately survive opening another image (Copy
+                Current -> open the next gel -> Place). But opening an image whose project was
+                saved with its own layers used to load those layers straight over the buffers,
+                so the picture the user had just copied was gone and Place put the project's
+                OLD layer on the canvas instead. When a slot holds an image the user copied or
+                loaded themselves, ask which one to keep (Full-control AI opens keep the copy)."""
+                slots = []
+                for rec in info.get('layers', []) or []:
+                    try:
+                        n = int(rec.get('slot'))
+                    except Exception:
+                        continue
+                    cur = getattr(self, f'image{n}_original', None)
+                    if (n in (1, 2) and cur is not None and not cur.isNull()
+                            and getattr(self, f'_layer{n}_user_filled', False)):
+                        slots.append(n)
+                slots = sorted(set(slots))
+                if not slots:
+                    return set()
+                names = " and ".join(f"Image {n}" for n in slots)
+                if getattr(self, '_open_without_prompts', False):
+                    keep = True
+                else:
+                    box = QMessageBox(self._modal_dialog_parent())
+                    box.setIcon(QMessageBox.Question)
+                    box.setWindowTitle("Overlap Images")
+                    box.setText(f"{names} already holds the image you copied or loaded.")
+                    box.setInformativeText(
+                        f"The project you are opening was saved with its own {names} layer. "
+                        "Which one should the slot hold?")
+                    keep_btn = box.addButton("Keep My Copied Image", QMessageBox.AcceptRole)
+                    box.addButton("Use the Project's Layer", QMessageBox.RejectRole)
+                    box.setDefaultButton(keep_btn)
+                    box.exec()
+                    keep = box.clickedButton() is keep_btn
+                if keep:
+                    self.show_mode_status(f"{names}: kept your copied image -- press Place to put it "
+                                          "on this image (the project's saved layer was not loaded).")
+                    return set(slots)
+                return set()
+
             def _restore_overlay_layers(self, config_data, folder):
                 """Reopen: bring back the layers saved by _save_overlay_layers. Missing layer
                 files are skipped (reported in the status bar); nothing else is touched."""
@@ -29322,11 +29613,14 @@ if __name__ == "__main__":
                 if not isinstance(info, dict) or not info.get('layers'):
                     return 0
                 restored, missing = 0, []
+                keep_slots = self._overlay_restore_conflicts(info)
                 for rec in info.get('layers', []):
                     try:
                         n = int(rec.get('slot'))
                         if n not in (1, 2):
                             continue
+                        if n in keep_slots:
+                            continue     # the user's own copied / loaded image stays in the slot
                         fpath = os.path.join(folder, str(rec.get('file', '')))
                         img = None
                         if os.path.exists(fpath):
@@ -29338,6 +29632,7 @@ if __name__ == "__main__":
                             continue
                         # Source + adjustments first, then derive the cropped / flipped layer.
                         setattr(self, f'image{n}_original', img)
+                        setattr(self, f'_layer{n}_user_filled', False)   # came from the project
                         adj = rec.get('adjustments') or self._get_default_adjustments(for_image=img)
                         setattr(self, f'image{n}_adjustments', dict(adj))
                         setattr(self, f'_layer{n}_source', QImage(img))
@@ -29483,6 +29778,7 @@ if __name__ == "__main__":
                 if hasattr(self, 'image1_original'):
                     del self.image1_original
                 self.image1_annotations = None
+                self._layer1_user_filled = False
 
                 self.image1_adjusted_preview = None
                 self.image1_adjustments = {}
@@ -29517,6 +29813,7 @@ if __name__ == "__main__":
                 if hasattr(self, 'image2_original'):
                     del self.image2_original
                 self.image2_annotations = None
+                self._layer2_user_filled = False
 
                 self.image2_adjusted_preview = None
                 self.image2_adjustments = {}
@@ -30089,6 +30386,11 @@ if __name__ == "__main__":
                     # Only the transparent wedges a previous rotation left behind are trimmed.
                     self.image1_original = self._overlay_snapshot()
                     self.image1_annotations = self._snapshot_annotations_for_overlay()
+                    # v9.9.3: adopt the copy as the layer's source NOW (crop/flip/undo all
+                    # derive from _layer1_source) and remember the user filled this slot, so
+                    # opening another image never swaps it for that project's saved layer.
+                    self._layer_sync_source(1)
+                    self._layer1_user_filled = True
                     # Image 1 is now a duplicate of the master, so the master must not be
                     # painted underneath it as well (see _overlay_base_layer_active).
                     self._image1_shadows_master = True
@@ -30121,6 +30423,8 @@ if __name__ == "__main__":
                     # Same as Image 1: the master as it is, with no rotation applied.
                     self.image2_original = self._overlay_snapshot()
                     self.image2_annotations = self._snapshot_annotations_for_overlay()
+                    self._layer_sync_source(2)            # v9.9.3, see save_image1
+                    self._layer2_user_filled = True
                     # v9.9.1: a COPY must be placed exactly as it looks. Image 2 is drawn at
                     # its Mixing % x the Global Mixing % (50% by default, meant for blending a
                     # loaded fluorescence / blot overlay), so a copied panel came out half
@@ -34418,6 +34722,18 @@ if __name__ == "__main__":
                 dens_note.setWordWrap(True)
                 dens_note.setStyleSheet("color: palette(mid);")
                 dens_layout.addWidget(dens_note)
+                # v9.9.3: mark camera-saturated pixels on the image (display only).
+                self.show_saturated_checkbox = QCheckBox("Show saturated bands (clipped pixels in red)")
+                self.show_saturated_checkbox.setChecked(bool(getattr(self, 'show_saturated_pixels', False)))
+                self.show_saturated_checkbox.setToolTip(
+                    "Colors every pixel whose recorded value is at the detector's maximum (clipped) "
+                    "red in the image window, so saturated bands are visible before you measure "
+                    "them. A clipped band's area is underestimated.\n"
+                    "Uses the same rule as the densitometry saturation check (recorded value at "
+                    "99% or more of full scale, in the direction of the band signal). "
+                    "Display only: saved and copied images are not changed.")
+                self.show_saturated_checkbox.toggled.connect(self._on_show_saturated_toggled)
+                dens_layout.addWidget(self.show_saturated_checkbox)
                 layout.addWidget(dens_group)
 
                 # --- Saving: labels that came with a placed (Copy Current) panel ---
@@ -38155,6 +38471,7 @@ if __name__ == "__main__":
                     "autosave_interval_s": int(getattr(self, "autosave_interval_s", self.AUTOSAVE_DEFAULT_INTERVAL_S)),
                     "autosave_on_crash": bool(getattr(self, "autosave_on_crash", True)),
                     "densitometry_raw_data": bool(getattr(self, "densitometry_raw_data", True)),
+                    "show_saturated_pixels": bool(getattr(self, "show_saturated_pixels", False)),
                     "convert_layer_labels_on_save": self._layer_label_save_mode(),
                     "ui_scale_preference": getattr(self, "ui_scale_preference", 1.0),
                     "ui_font_size": int(getattr(self, "ui_font_size", self.DEFAULT_UI_FONT_SIZE)),
@@ -38359,6 +38676,7 @@ if __name__ == "__main__":
                             "autosave_interval_s", self.AUTOSAVE_DEFAULT_INTERVAL_S)
                         self.autosave_on_crash = bool(loaded_json.get("autosave_on_crash", True))
                         self.densitometry_raw_data = bool(loaded_json.get("densitometry_raw_data", True))
+                        self.show_saturated_pixels = bool(loaded_json.get("show_saturated_pixels", False))
                         self.convert_layer_labels_on_save = str(loaded_json.get("convert_layer_labels_on_save", "ask"))
                         self.ui_scale_preference = loaded_json.get("ui_scale_preference", 1.0)
                         try:
@@ -38425,6 +38743,7 @@ if __name__ == "__main__":
                     self.autosave_interval_s = self.AUTOSAVE_DEFAULT_INTERVAL_S
                     self.autosave_on_crash = True
                     self.densitometry_raw_data = True
+                    self.show_saturated_pixels = False
                     self.convert_layer_labels_on_save = "ask"
                     self.viewer_fixed_width, self.viewer_fixed_height = self._default_viewer_size()
                     self.safe_content_width = 1000
@@ -40659,6 +40978,11 @@ if __name__ == "__main__":
                 # QImage), so the old defensive .copy() was a full-image memcpy -- ~5 ms on a
                 # 4158x2484 gel -- burnt on every single repaint, including the ones triggered
                 # by dragging a marker, which change nothing about the base image at all.
+                # Settings > Show saturated bands: clipped pixels in red (display only). The
+                # overlay image is cached, so the base-render cache key below stays stable.
+                if (getattr(self, 'show_saturated_pixels', False)
+                        and not self._isolated_layer_view_active()):
+                    image_for_view = self._with_saturation_overlay(image_for_view)
                 image_to_transform = image_for_view
 
                 orientation = 0.0
