@@ -1698,12 +1698,15 @@ def _finish_lanes(nsig, cells, y0s, pitch_f, bx0, bx1, anchor_y=None, reject=Non
         lad = [_run([v for v in lane_bands[i] if dye is None or v < dye - tol]) for i in ladders]
         lad = [l_ for l_ in lad if l_]
         if not lad:
-            lad = [lane_bands[i] for i in ladders]
-        first = min(l_[0] for l_ in lad)
-        top = max(float(y0s), first - 0.8 * sp)
-        last = max(l_[-1] for l_ in lad)
-        bottom = min(float(H - 1), (0.5 * (dye + last)) if dye is not None else last + 0.8 * sp)
-        if bottom - top < 0.2 * H:
+            lad = [lane_bands[i] for i in ladders if len(lane_bands[i])]
+        if lad:
+            first = min(l_[0] for l_ in lad)
+            top = max(float(y0s), first - 0.8 * sp)
+            last = max(l_[-1] for l_ in lad)
+            bottom = min(float(H - 1), (0.5 * (dye + last)) if dye is not None else last + 0.8 * sp)
+            if bottom - top < 0.2 * H:
+                top, bottom = float(y0s), float(H - 1)
+        else:                       # ladder lanes without any band: keep the whole gel height
             top, bottom = float(y0s), float(H - 1)
 
     # Refinement from the ladders (band level): lanes often fan out below the wells, so

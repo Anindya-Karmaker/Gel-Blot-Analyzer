@@ -86,7 +86,7 @@ else:
 
 # Application metadata used by the splash screen.
 APP_NAME = "Gel Blot Analyzer"
-APP_VERSION = "9.9.3"
+APP_VERSION = "9.9.4"
 APP_DEVELOPER = "Anindya Karmaker"
 
 APP_GLOBAL_WINDOW_HEIGHT = 1000
@@ -419,6 +419,92 @@ def _gba_settings_filepath():
     CombinedSDSApp.save_app_settings, which writes the same file)."""
     return os.path.join(os.path.expanduser("~"), ".gel_blot_analyzer",
                         "Gel_Blot_Analyzer_preset_config.txt")
+
+
+_GBA_LAST_DIR = {"dir": None}
+
+
+def _gba_is_internal_dir(d):
+    """True for the app's own folders (autosave sessions, settings) and the temp folder:
+    opening a recovered autosave must not make those the user's default folder."""
+    try:
+        import tempfile
+        d = os.path.realpath(d)
+        for root in (os.path.join(os.path.expanduser("~"), ".gel_blot_analyzer"),
+                     tempfile.gettempdir()):
+            r = os.path.realpath(root)
+            if d == r or d.startswith(r + os.sep):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def gba_last_dir():
+    """Folder every Open / Save / Export dialog starts in: the folder of the last image or
+    file the user opened or saved (remembered across launches), else Documents, else home.
+    Without it Qt starts in the working directory, which on Windows is the system drive."""
+    try:
+        d = _GBA_LAST_DIR.get("dir")
+        if not d:
+            d = _gba_load_settings_dict().get("last_folder")
+        if d and isinstance(d, str):
+            # The folder may be gone (deleted, renamed, an unplugged USB stick or a
+            # disconnected network / cloud drive): use the nearest folder above it that
+            # still exists, but never just the bare drive root.
+            cur = d
+            for _ in range(64):
+                if os.path.isdir(cur) and not _gba_is_internal_dir(cur):
+                    parent = os.path.dirname(cur.rstrip("\\/")) or cur
+                    if cur == d or parent != cur:   # not a drive root reached by walking up
+                        return cur
+                    break
+                parent = os.path.dirname(cur.rstrip("\\/"))
+                if not parent or parent == cur:
+                    break
+                cur = parent
+    except Exception:
+        pass
+    try:
+        home = os.path.expanduser("~")
+        docs = os.path.join(home, "Documents")
+        if os.path.isdir(docs):
+            return docs
+        if os.path.isdir(home):
+            return home
+    except Exception:
+        pass
+    return ""          # Qt's own default; never a dead path
+
+
+def gba_dialog_path(filename=""):
+    """`filename` placed in gba_last_dir(), for a Save dialog's suggested path."""
+    base = os.path.basename(filename) if filename else ""
+    d = gba_last_dir()
+    if not d:
+        return base
+    return os.path.join(d, base) if base else d
+
+
+def gba_remember_dir(path):
+    """Make the folder of `path` (a file or a folder) the default for the next dialog, and
+    keep it for the next launch."""
+    try:
+        if not path:
+            return
+        d = path if os.path.isdir(path) else os.path.dirname(os.path.abspath(path))
+        if not d or not os.path.isdir(d) or _gba_is_internal_dir(d):
+            return
+        if _GBA_LAST_DIR.get("dir") == d:
+            return
+        _GBA_LAST_DIR["dir"] = d
+        data = _gba_load_settings_dict()
+        if data.get("last_folder") != d:
+            data["last_folder"] = d
+            os.makedirs(os.path.dirname(_gba_settings_filepath()), exist_ok=True)
+            _atomic_write_json(_gba_settings_filepath(), _json_safe(data))
+    except Exception:
+        pass
 
 
 def _gba_load_settings_dict():
@@ -1097,7 +1183,7 @@ if __name__ == "__main__":
             QSlider, QComboBox, QColorDialog, QMessageBox, QLineEdit, QFontComboBox, QSpinBox, QDoubleSpinBox,
             QDialog, QHeaderView, QAbstractItemView, QMenu, QMenuBar, QFontDialog, QListWidget, QListWidgetItem,
             QStackedWidget, QProgressDialog, QSplitter, QSplitterHandle, QToolTip, QFormLayout, QLayout,
-            QAbstractSpinBox, QToolButton, QWidgetItem,
+            QAbstractSpinBox, QToolButton, QWidgetItem, QStyledItemDelegate,
         )
         from PySide6.QtGui import (
             QPixmap, QIcon, QPalette,QKeySequence, QImage, QPolygonF,QPainter, QBrush, QColor, QFont, QClipboard, QFontMetricsF, QPainterPath,
@@ -1787,7 +1873,26 @@ if __name__ == "__main__":
                 p.setBrush(QBrush(color)); p.setPen(Qt.NoPen)
                 p.drawEllipse(QRectF(0.35 * w, 0.35 * h, 0.30 * w, 0.30 * h))
             p.end()
-            return QIcon(pixmap)
+            icon = QIcon(pixmap)
+            # Disabled look: the same drawing in light grey, so an icon button that cannot
+            # be used right now is visibly greyed out on every platform (the automatic
+            # disabled pixmap is barely different on macOS).
+            try:
+                if not getattr(create_vector_icon, '_painting_disabled', False):
+                    create_vector_icon._painting_disabled = True
+                    try:
+                        # light icon (dark theme) -> dim grey; dark icon -> light grey
+                        _g = '#66666B' if color.lightness() > 160 else '#B4B8BD'
+                        grey = create_vector_icon(name, icon_size, QColor(_g))
+                    finally:
+                        create_vector_icon._painting_disabled = False
+                    gp = grey.pixmap(icon_size)
+                    if not gp.isNull():
+                        icon.addPixmap(gp, QIcon.Disabled, QIcon.Off)
+                        icon.addPixmap(gp, QIcon.Disabled, QIcon.On)
+            except Exception:
+                pass
+            return icon
 
         # Set Style (can be done after app exists)
 
@@ -2223,6 +2328,22 @@ if __name__ == "__main__":
         # Labelled checkboxes and the square icon buttons re-measure themselves whenever
         # their font, style or screen changes, so they fit at ANY UI scale, theme, font size
         # or display scaling — not just at the moments someone remembered to refit them.
+        def _app_is_dark():
+            try:
+                app = QApplication.instance()
+                return any(getattr(w, 'current_theme', None) == 'dark' for w in app.topLevelWidgets())
+            except Exception:
+                return False
+
+        def _hint_color(kind):
+            """Readable hint colours for the current theme: 'warn' (orange), 'info' (blue),
+            'muted' (grey). The light-theme shades are too dark to read on the dark theme."""
+            dark = _app_is_dark()
+            return {'warn': ("#FFB454" if dark else "#B35900"),
+                    'info': ("#82B8FF" if dark else "#1a5fb4"),
+                    'muted': ("#A8A8A8" if dark else "#666666"),
+                    'error': ("#FF6B6B" if dark else "#b30000")}.get(kind, "#888888")
+
         def _icon_color_for(widget):
             """Icon color matching the app theme (same values as the toolbar icons)."""
             try:
@@ -2530,7 +2651,8 @@ if __name__ == "__main__":
                     for m in re.finditer(r'<img src="([^"]+)" width="(\d+)" height="(\d+)"', html_text):
                         self._img_natural[m.group(1)] = (int(m.group(2)), int(m.group(3)))
                     self._base_html = html_text
-                    self.browser.setHtml(html_text)
+                    self._zoom_steps = 0
+                    self.browser.setHtml(self._page_html())
                     self._build_toc()
 
                 # ---- wiring
@@ -2570,7 +2692,55 @@ if __name__ == "__main__":
                 self._fit_timer.timeout.connect(self._fit_images)
                 self._last_fit_width = None
                 self._zoom_steps = 0
+                for _b in (self.prev_btn, self.next_btn):
+                    _b.setMinimumSize(30, 24)
+                self._apply_chrome_style()
                 QTimer.singleShot(0, self._fit_images)
+
+            def _apply_chrome_style(self):
+                """Colours for the window AROUND the guide page (search box, buttons, contents
+                tree) in the current theme. The app's dark theme does not style plain tool
+                buttons, so ▲ / ▼ came out as light system buttons with white (invisible) text,
+                and on macOS the Top button lost its label. The page itself stays black on
+                white in both themes (its own stylesheet on the QTextBrowser wins)."""
+                app_ = self.parent() if self.parent() is not None else None
+                dark = getattr(app_, 'current_theme', None) == 'dark'
+                if app_ is None:
+                    for w in QApplication.topLevelWidgets():
+                        if hasattr(w, 'current_theme'):
+                            dark = w.current_theme == 'dark'
+                            break
+                if dark:
+                    c = dict(bg="#2D2D30", fg="#F1F1F1", btn="#3E3E42", btn_h="#4A4A50",
+                             bd="#5A5A5F", edit="#1E1E1E", tree="#252526", dis="#7A7A80")
+                else:
+                    c = dict(bg="#F3F4F6", fg="#1A1C1E", btn="#FFFFFF", btn_h="#E8EEF6",
+                             bd="#B8BCC4", edit="#FFFFFF", tree="#FFFFFF", dis="#9A9DA3")
+                self.setStyleSheet(f"""
+                    UserGuideWindow {{ background-color: {c['bg']}; }}
+                    QLabel {{ color: {c['fg']}; background: transparent; }}
+                    QToolButton, QPushButton {{ background-color: {c['btn']}; color: {c['fg']};
+                        border: 1px solid {c['bd']}; border-radius: 4px; padding: 3px 10px;
+                        min-height: 20px; }}
+                    QToolButton:hover, QPushButton:hover {{ background-color: {c['btn_h']}; }}
+                    QToolButton:pressed, QPushButton:pressed {{ background-color: #2A6FB0; color: white; }}
+                    QToolButton:disabled, QPushButton:disabled {{ color: {c['dis']}; }}
+                    QLineEdit {{ background-color: {c['edit']}; color: {c['fg']};
+                        border: 1px solid {c['bd']}; border-radius: 4px; padding: 3px 6px;
+                        selection-background-color: #3399FF; selection-color: white; }}
+                    QTreeWidget {{ background-color: {c['tree']}; color: {c['fg']};
+                        border: 1px solid {c['bd']}; }}
+                    QTreeWidget::item:selected {{ background-color: #2A6FB0; color: white; }}
+                    QToolTip {{ background-color: #FFFFE1; color: #000000; border: 1px solid #767676; }}
+                """)
+                # The page follows the theme: dark page with light text in dark mode.
+                page_bg, page_fg = ("#1E1F22", "#E4E6EA") if dark else ("#FFFFFF", "#1A1C1E")
+                self.browser.setStyleSheet(
+                    f"QTextBrowser {{ background-color: {page_bg}; color: {page_fg}; border: 1px solid "
+                    + c['bd'] + "; selection-background-color: #3399FF; selection-color: white; }")
+                if getattr(self, '_page_dark', None) is not None and self._page_dark != dark:
+                    self._rerender()
+                self._page_dark = dark
 
             # ---------------------------------------------------------- pictures
             def _guide_image(self, name):
@@ -2681,13 +2851,51 @@ if __name__ == "__main__":
                 if new_steps == self._zoom_steps or not getattr(self, "_base_html", None):
                     return
                 self._zoom_steps = new_steps
-                factor = 1.0 + 0.1 * new_steps
+                self._rerender()
+
+            # Guide colours -> dark-page colours (text, headings, links, shaded table headers).
+            # Coloured highlights (green / magenta / orange marks) read fine on dark and stay.
+            _DARK_COLOURS = {
+                "#1A1C1E": "#E4E6EA", "#1F3864": "#8AB4F8", "#0563C1": "#6CB4FF",
+                "#0550AE": "#6CB4FF", "#0000FF": "#6CB4FF", "#0969DA": "#6CB4FF",
+                "#2483E2": "#6CB4FF", "#2E74B5": "#7FB3E6", "#595959": "#B4B8BE",
+                "#59636E": "#A8B0B8", "#C00000": "#FF6B6B", "#BFBFBF": "#5A5F66",
+                "#E8EEF7": "#2F3B4C", "#000000": "#E4E6EA",
+            }
+
+            def _is_dark(self):
+                app_ = self.parent()
+                if app_ is not None and hasattr(app_, 'current_theme'):
+                    return app_.current_theme == 'dark'
+                for w in QApplication.topLevelWidgets():
+                    if hasattr(w, 'current_theme'):
+                        return w.current_theme == 'dark'
+                return False
+
+            def _page_html(self):
+                """The guide HTML at the current zoom, in the current theme's colours."""
+                factor = 1.0 + 0.1 * self._zoom_steps
 
                 def _scale(m):
-                    v = float(m.group(2)) * factor
-                    return "%s%.2fpt" % (m.group(1), v)
-
+                    return "%s%.2fpt" % (m.group(1), float(m.group(2)) * factor)
                 html_text = re.sub(r"(font-size:\s*)([\d.]+)pt", _scale, self._base_html)
+                if self._is_dark():
+                    cmap = self._DARK_COLOURS
+                    html_text = re.sub(r"#[0-9A-Fa-f]{6}\b",
+                                       lambda m: cmap.get(m.group(0).upper(), m.group(0)), html_text)
+                    # anything without its own colour follows the body
+                    html_text = html_text.replace(
+                        "<body>", '<body style="color:#E4E6EA; background-color:#1E1F22;">', 1)
+                return html_text
+
+            def _rerender(self):
+                """Lay the guide out again (zoom or theme changed), keeping the reading
+                position and the active search."""
+                if not getattr(self, "_base_html", None):
+                    return
+                factor = 1.0 + 0.1 * self._zoom_steps
+                new_steps = self._zoom_steps
+                html_text = self._page_html()
                 vbar = self.browser.verticalScrollBar()
                 try:
                     anchor_pos = self.browser.cursorForPosition(QPoint(0, 0)).position()
@@ -3913,8 +4121,9 @@ if __name__ == "__main__":
 
             def _export_data(self):
                 default_filename = f"Protein_Analysis_{datetime.datetime.now():%Y%m%d_%H%M%S}.txt"
-                file_path, _ = QFileDialog.getSaveFileName(self, "Export Analysis Data", default_filename, "Text Files (*.txt)")
+                file_path, _ = QFileDialog.getSaveFileName(self, "Export Analysis Data", gba_dialog_path(default_filename), "Text Files (*.txt)")
                 if not file_path: return
+                gba_remember_dir(file_path)
                 try:
                     content = [f"PROTEIN ANALYSIS REPORT", f"Generated: {datetime.datetime.now():%Y-%m-%d %H:%M:%S}\n"]
                     content.extend(["--- INPUT SEQUENCE ---", self.sequence_entry.toPlainText() + "\n"])
@@ -3938,8 +4147,9 @@ if __name__ == "__main__":
                 except Exception as e: QMessageBox.critical(self, "Export Error", f"Failed to export data: {e}")
 
             def _load_data(self):
-                file_path, _ = QFileDialog.getOpenFileName(self, "Load Analysis Data", "", "Text Files (*.txt)")
+                file_path, _ = QFileDialog.getOpenFileName(self, "Load Analysis Data", gba_last_dir(), "Text Files (*.txt)")
                 if not file_path: return
+                gba_remember_dir(file_path)
                 try:
                     with open(file_path, 'r', encoding='utf-8') as f: content = f.read()
                     def get_section(header, text):
@@ -4653,12 +4863,32 @@ if __name__ == "__main__":
             exported with the results. A pair that is already listed is not added twice."""
 
             MEASURES = (("Band Intensity", 'intensity'), ("Band %", 'band_pct'),
-                        ("Lane %", 'lane_pct'), ("Quantity", 'quantity'))
+                        ("Lane %", 'lane_pct'), ("Quantity", 'quantity'),
+                        ("Concentration", 'concentration'))
             COLUMNS = ("Lane A", "Band A", "Lane B", "Band B", "A", "B",
                        "A / B", "A − B", "% change (A vs B)", "log2(A / B)")
 
-            def __init__(self, results_data, comparisons, parent=None, title_suffix=""):
+            @staticmethod
+            def measure_label(label, key, conc):
+                """Measure name with its unit (Quantity (µg), Concentration (mg/mL))."""
+                if conc and key == 'quantity':
+                    return f"Quantity ({conc.get('qty_unit', 'µg')})"
+                if conc and key == 'concentration':
+                    return concentration_header(conc)
+                return label
+
+            @staticmethod
+            def measure_available(key, has_qty, conc):
+                if key == 'quantity':
+                    return bool(has_qty)
+                if key == 'concentration':
+                    return bool(has_qty and conc and conc.get('enabled'))
+                return True
+
+            def __init__(self, results_data, comparisons, parent=None, title_suffix="",
+                         conc_settings=None):
                 super().__init__(parent)
+                self.conc = normalize_concentration_settings(conc_settings) if conc_settings else None
                 self.setWindowTitle("Compare Bands" + (f" — {title_suffix}" if title_suffix else ""))
                 apply_dialog_geometry(self, "band_comparison", 900, 520, min_w=620, min_h=360)
                 self.results_data = results_data or {}
@@ -4701,13 +4931,16 @@ if __name__ == "__main__":
                 self.measure_combo = QComboBox()
                 has_qty = any(self._lane(l).get('quantities') for l in self.lane_ids)
                 for label, key in self.MEASURES:
-                    if key != 'quantity' or has_qty:
-                        self.measure_combo.addItem(label, key)
+                    if self.measure_available(key, has_qty, self.conc):
+                        self.measure_combo.addItem(self.measure_label(label, key, self.conc), key)
                 self.measure_combo.setToolTip(
                     "Band Intensity: background-subtracted band volume.\n"
                     "Band %: band volume / all band volumes in its lane.\n"
                     "Lane %: band volume / the whole lane's volume.\n"
-                    "Quantity: from the standard curve.")
+                    "Quantity: from the standard curve (needs at least two standards).\n"
+                    "Concentration: protein concentration of the original sample, from the\n"
+                    "quantity and each lane's own loading volume, buffer ratio and pre-dilution\n"
+                    "(turn it on in Advanced Options).")
                 measure_row.addWidget(self.measure_combo)
                 measure_row.addStretch(1)
                 layout.addLayout(measure_row)
@@ -4772,10 +5005,10 @@ if __name__ == "__main__":
                 return self.lane_of(self.results_data, lid)
 
             def _value(self, lid, band_idx, measure):
-                return self.band_value(self.results_data, lid, band_idx, measure)
+                return self.band_value(self.results_data, lid, band_idx, measure, self.conc)
 
             @staticmethod
-            def band_value(results_data, lid, band_idx, measure):
+            def band_value(results_data, lid, band_idx, measure, conc=None):
                 """One band's value on `measure` (None when it can't be computed)."""
                 lane = BandComparisonDialog.lane_of(results_data, lid)
                 areas = lane.get('areas') or []
@@ -4790,12 +5023,17 @@ if __name__ == "__main__":
                 if measure == 'lane_pct':
                     lane_int = TableWindow._lane_intensity_of(lane)
                     return area / lane_int * 100.0 if lane_int else None
-                if measure == 'quantity':
+                if measure in ('quantity', 'concentration'):
                     q = lane.get('quantities') or []
                     try:
-                        return float(q[band_idx]) if band_idx < len(q) else None
+                        qv = float(q[band_idx]) if band_idx < len(q) else None
                     except (TypeError, ValueError):
                         return None
+                    if qv is None or measure == 'quantity':
+                        return qv
+                    if not (conc and conc.get('enabled')):
+                        return None
+                    return concentration_value(qv, conc, lid)
                 return None
 
             def _fill_band_combo(self, lane_combo, band_combo):
@@ -4914,6 +5152,510 @@ if __name__ == "__main__":
                 QMessageBox.information(self, "Copied", "The comparison table has been copied to the clipboard.")
 
 
+        # ------------------------------------------------------------------ #
+        #  Protein concentration (Analysis Results > Band Analysis > Advanced Options)
+        # ------------------------------------------------------------------ #
+        # Concentration of the protein in the ORIGINAL sample, from the band quantity
+        # read off the standard curve:
+        #     sample in the well (uL) = volume loaded x sample parts / (buffer parts + sample parts)
+        #     concentration          = quantity / sample in the well x pre-dilution
+        # Units: the quantity unit is the unit the standard amounts were typed in.
+        CONC_QTY_UNITS = (("pg", 1e-12), ("ng", 1e-9), ("µg", 1e-6), ("mg", 1e-3))
+        # value in this unit = concentration in g/L x factor
+        CONC_OUT_UNITS = (("mg/mL", 1.0), ("µg/mL", 1e3), ("ng/mL", 1e6),
+                          ("µg/µL", 1.0), ("ng/µL", 1e3))
+        CONC_BUFFER_PRESETS = (("2× loading buffer (1 : 1)", 1.0, 1.0),
+                               ("4× loading buffer (1 : 3)", 1.0, 3.0),
+                               ("5× loading buffer (1 : 4)", 1.0, 4.0),
+                               ("6× loading buffer (1 : 5)", 1.0, 5.0),
+                               ("No loading buffer (0 : 1)", 0.0, 1.0))
+        CONC_LANE_KEYS = ('volume_ul', 'buffer_parts', 'sample_parts', 'dilution')
+
+        def default_concentration_settings():
+            return {'enabled': False, 'qty_unit': 'µg', 'conc_unit': 'mg/mL',
+                    'volume_ul': 10.0, 'buffer_parts': 1.0, 'sample_parts': 3.0,
+                    'dilution': 1.0, 'per_lane_enabled': False, 'per_lane': {}}
+
+        def _conc_lane_values_ok(p):
+            try:
+                return (float(p['volume_ul']) > 0 and float(p['buffer_parts']) >= 0
+                        and float(p['sample_parts']) > 0 and float(p['dilution']) > 0)
+            except (KeyError, TypeError, ValueError):
+                return False
+
+        def normalize_concentration_settings(s):
+            """A complete, valid settings dict from whatever was stored (None, an old file,
+            hand-edited JSON). Bad values fall back to the defaults."""
+            d = default_concentration_settings()
+            if not isinstance(s, dict):
+                return d
+            d['enabled'] = bool(s.get('enabled', False))
+            if s.get('qty_unit') in dict(CONC_QTY_UNITS):
+                d['qty_unit'] = s['qty_unit']
+            if s.get('conc_unit') in dict(CONC_OUT_UNITS):
+                d['conc_unit'] = s['conc_unit']
+            cand = {k: s.get(k, d[k]) for k in CONC_LANE_KEYS}
+            try:
+                cand = {k: float(v) for k, v in cand.items()}
+                if _conc_lane_values_ok(cand):
+                    d.update(cand)
+            except (TypeError, ValueError):
+                pass
+            d['per_lane_enabled'] = bool(s.get('per_lane_enabled', False))
+            per = s.get('per_lane') if isinstance(s.get('per_lane'), dict) else {}
+            for lid, v in per.items():
+                if not isinstance(v, dict):
+                    continue
+                try:
+                    p = {k: float(v.get(k, d[k])) for k in CONC_LANE_KEYS}
+                except (TypeError, ValueError):
+                    continue
+                if _conc_lane_values_ok(p):
+                    d['per_lane'][str(lid)] = p
+            return d
+
+        def concentration_lane_params(s, lane_id):
+            """Volume loaded, buffer : sample and pre-dilution used for one lane."""
+            p = {k: float(s[k]) for k in CONC_LANE_KEYS}
+            if s.get('per_lane_enabled'):
+                ov = (s.get('per_lane') or {}).get(str(lane_id))
+                if isinstance(ov, dict):
+                    p.update({k: float(ov[k]) for k in CONC_LANE_KEYS if k in ov})
+            return p
+
+        def concentration_sample_volume_ul(p):
+            try:
+                v, b, sm = float(p['volume_ul']), float(p['buffer_parts']), float(p['sample_parts'])
+            except (KeyError, TypeError, ValueError):
+                return None
+            if v <= 0 or sm <= 0 or b < 0:
+                return None
+            return v * sm / (b + sm)
+
+        def concentration_value(qty, s, lane_id):
+            """Concentration of the original sample for a quantity in lane `lane_id`, in
+            s['conc_unit'], or None when it cannot be computed."""
+            try:
+                q = float(qty)
+            except (TypeError, ValueError):
+                return None
+            if not math.isfinite(q):
+                return None
+            p = concentration_lane_params(s, lane_id)
+            vs = concentration_sample_volume_ul(p)
+            if not vs:
+                return None
+            grams = q * dict(CONC_QTY_UNITS).get(s.get('qty_unit'), 1e-6)
+            c_g_per_l = grams / (vs * 1e-6) * float(p['dilution'])
+            return c_g_per_l * dict(CONC_OUT_UNITS).get(s.get('conc_unit'), 1.0)
+
+        def fmt_concentration(v):
+            if v is None:
+                return ""
+            return f"{v:.4g}"
+
+        def concentration_header(s):
+            return f"Concentration ({s.get('conc_unit', 'mg/mL')})"
+
+        def concentration_status_text(s):
+            if not s.get('enabled'):
+                return f"Concentration: off (quantities in {s.get('qty_unit', 'µg')})"
+            p = {k: s[k] for k in CONC_LANE_KEYS}
+            vs = concentration_sample_volume_ul(p) or 0.0
+            txt = (f"Concentration: on, in {s['conc_unit']} (quantities in {s['qty_unit']}); "
+                   f"{s['volume_ul']:g} µL loaded, buffer {s['buffer_parts']:g} : sample "
+                   f"{s['sample_parts']:g} = {vs:.3g} µL sample per well")
+            if float(s['dilution']) != 1.0:
+                txt += f", pre-diluted {s['dilution']:g}×"
+            n = len(s.get('per_lane') or {}) if s.get('per_lane_enabled') else 0
+            if n:
+                txt += f"; {n} lane{'s' if n != 1 else ''} with own values"
+            return txt
+
+        class _ConcValueDelegate(QStyledItemDelegate):
+            """Number editor for the per-lane table (columns 1-4)."""
+            RANGES = {1: (0.001, 100000.0, 3, " µL"), 2: (0.0, 1000.0, 3, ""),
+                      3: (0.001, 1000.0, 3, ""), 4: (0.001, 1000000.0, 3, " ×")}
+
+            def createEditor(self, parent, option, index):
+                lo, hi, dec, suf = self.RANGES.get(index.column(), (0.0, 1e6, 2, ""))
+                ed = QDoubleSpinBox(parent)
+                ed.setRange(lo, hi); ed.setDecimals(dec); ed.setSuffix(suf)
+                ed.setFrame(False)
+                return ed
+
+            def setEditorData(self, editor, index):
+                try:
+                    editor.setValue(float(index.data(Qt.EditRole)))
+                except (TypeError, ValueError):
+                    pass
+
+            def setModelData(self, editor, model, index):
+                editor.interpretText()
+                model.setData(index, f"{editor.value():g}", Qt.EditRole)
+
+        class ConcentrationOptionsDialog(ManagedDialog):
+            """Band Analysis > Advanced Options: turn on the Concentration column and say how
+            the samples were loaded (default for every lane, optionally per lane)."""
+
+            LANE_COLS = ("Lane", "Volume loaded (µL)", "Buffer parts", "Sample parts",
+                         "Pre-dilution (×)", "Sample in well (µL)")
+
+            def __init__(self, settings, lane_ids, parent=None, title_suffix=""):
+                super().__init__(parent)
+                self.setWindowTitle("Advanced Options — Concentration"
+                                    + (f" ({title_suffix})" if title_suffix else ""))
+                apply_dialog_geometry(self, "concentration_options", 720, 640, min_w=560, min_h=480)
+                self._s = normalize_concentration_settings(settings)
+                self.lane_ids = [str(l) for l in (lane_ids or [])]
+                # Per-lane overrides: lane -> dict, or absent = follows the defaults.
+                # Kept exactly as stored, including lanes this gel does not have (they are
+                # not shown, but they are saved back unchanged).
+                self._over = {str(k): dict(v) for k, v in self._s['per_lane'].items()}
+                self._filling = False
+
+                outer = QVBoxLayout(self)
+                # The settings scroll as one page (the OK row stays put), so nothing is squeezed
+                # on a short screen or at a large UI scale.
+                _scroll = QScrollArea(); _scroll.setWidgetResizable(True)
+                _scroll.setFrameShape(QFrame.NoFrame)
+                _body = QWidget(); lay = QVBoxLayout(_body)
+                _scroll.setWidget(_body)
+                outer.addWidget(_scroll, 1)
+                intro = QLabel(
+                    "Turn the band <b>Quantity</b> (from the standard curve) into the "
+                    "<b>concentration of the protein in your sample</b>. Say how much was "
+                    "loaded into each well and how the sample was mixed with loading buffer.")
+                intro.setWordWrap(True)
+                lay.addWidget(intro)
+
+                self.enable_cb = QCheckBox("Show protein concentration (adds a Concentration "
+                                           "column next to Quantity)")
+                self.enable_cb.setChecked(self._s['enabled'])
+                lay.addWidget(self.enable_cb)
+                self.off_hint = QLabel("The sample loading settings below are greyed out: tick "
+                                       "<b>Show protein concentration</b> above to use them. "
+                                       "The units can be set either way.")
+                self.off_hint.setWordWrap(True)
+                self.off_hint.setStyleSheet(f"color:{_hint_color('warn')}; font-style:italic;")
+                lay.addWidget(self.off_hint)
+
+                units = QGroupBox("Units")
+                ug = QGridLayout(units)
+                self.qty_unit_combo = QComboBox()
+                for u, _f in CONC_QTY_UNITS:
+                    self.qty_unit_combo.addItem(u)
+                self.qty_unit_combo.setCurrentText(self._s['qty_unit'])
+                self.qty_unit_combo.setToolTip(
+                    "The unit you typed the standard amounts in (Set as Standard / Set Lane as "
+                    "Standard). The Quantity column is in this unit.")
+                self.conc_unit_combo = QComboBox()
+                for u, _f in CONC_OUT_UNITS:
+                    self.conc_unit_combo.addItem(u)
+                self.conc_unit_combo.setCurrentText(self._s['conc_unit'])
+                self.conc_unit_combo.setToolTip("Unit of the Concentration column. "
+                                                "mg/mL = µg/µL; µg/mL = ng/µL.")
+                ug.addWidget(QLabel("Quantity unit (unit of your standards):"), 0, 0)
+                ug.addWidget(self.qty_unit_combo, 0, 1)
+                ug.addWidget(QLabel("Concentration unit:"), 1, 0)
+                ug.addWidget(self.conc_unit_combo, 1, 1)
+                ug.setColumnStretch(2, 1)
+                lay.addWidget(units)
+
+                load = QGroupBox("Sample loading (used for every lane)")
+                lg = QGridLayout(load)
+                self.vol_spin = QDoubleSpinBox()
+                self.vol_spin.setRange(0.01, 100000.0); self.vol_spin.setDecimals(2)
+                self.vol_spin.setSuffix(" µL"); self.vol_spin.setValue(self._s['volume_ul'])
+                self.vol_spin.setToolTip("Total volume pipetted into the well "
+                                         "(sample + loading buffer).")
+                self.preset_combo = QComboBox()
+                for name, _b, _s in CONC_BUFFER_PRESETS:
+                    self.preset_combo.addItem(name)
+                self.preset_combo.addItem("Custom")
+                self.preset_combo.setToolTip("Pick your loading buffer strength to fill in the "
+                                             "buffer : sample ratio, or type your own ratio.")
+                self.buf_spin = QDoubleSpinBox()
+                self.buf_spin.setRange(0.0, 1000.0); self.buf_spin.setDecimals(2)
+                self.buf_spin.setValue(self._s['buffer_parts'])
+                self.buf_spin.setToolTip("Parts of loading buffer (and anything else added, "
+                                         "e.g. reducing agent) mixed with the sample.")
+                self.smp_spin = QDoubleSpinBox()
+                self.smp_spin.setRange(0.01, 1000.0); self.smp_spin.setDecimals(2)
+                self.smp_spin.setValue(self._s['sample_parts'])
+                self.smp_spin.setToolTip("Parts of sample in that mix.")
+                self.dil_spin = QDoubleSpinBox()
+                self.dil_spin.setRange(0.001, 1000000.0); self.dil_spin.setDecimals(3)
+                self.dil_spin.setSuffix(" ×"); self.dil_spin.setValue(self._s['dilution'])
+                self.dil_spin.setToolTip(
+                    "If the sample was diluted BEFORE it was mixed with loading buffer (e.g. "
+                    "1 : 10 in water or lysis buffer), enter 10 to get the concentration of "
+                    "the undiluted sample. 1 = not diluted.")
+                lg.addWidget(QLabel("Volume loaded per well:"), 0, 0)
+                lg.addWidget(self.vol_spin, 0, 1, 1, 3)
+                lg.addWidget(QLabel("Loading buffer:"), 1, 0)
+                lg.addWidget(self.preset_combo, 1, 1, 1, 3)
+                lg.addWidget(QLabel("Buffer : sample (volume ratio):"), 2, 0)
+                lg.addWidget(self.buf_spin, 2, 1)
+                lg.addWidget(QLabel(":"), 2, 2)
+                lg.addWidget(self.smp_spin, 2, 3)
+                lg.addWidget(QLabel("Sample pre-dilution:"), 3, 0)
+                lg.addWidget(self.dil_spin, 3, 1, 1, 3)
+                self.formula_lbl = QLabel("")
+                self.formula_lbl.setWordWrap(True)
+                self.formula_lbl.setStyleSheet(f"color:{_hint_color('info')};")
+                lg.addWidget(self.formula_lbl, 4, 0, 1, 5)
+                lg.setColumnStretch(4, 1)
+                lay.addWidget(load)
+
+                per = QGroupBox("Different volumes per lane")
+                pl = QVBoxLayout(per)
+                self.per_lane_cb = QCheckBox("Some lanes were loaded differently "
+                                             "(set the volume per lane)")
+                self.per_lane_cb.setChecked(self._s['per_lane_enabled'])
+                pl.addWidget(self.per_lane_cb)
+                self.per_hint = QLabel("")
+                self.per_hint.setWordWrap(True)
+                pl.addWidget(self.per_hint)
+                self.lane_table = QTableWidget(len(self.lane_ids), len(self.LANE_COLS))
+                self.lane_table.setHorizontalHeaderLabels(list(self.LANE_COLS))
+                self.lane_table.verticalHeader().setVisible(False)
+                self.lane_table.setItemDelegate(_ConcValueDelegate(self.lane_table))
+                self.lane_table.setSelectionBehavior(QTableWidget.SelectItems)
+                self.lane_table.setEditTriggers(QTableWidget.DoubleClicked | QTableWidget.EditKeyPressed
+                                                | QTableWidget.AnyKeyPressed | QTableWidget.SelectedClicked)
+                self.lane_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+                self.lane_table.horizontalHeader().setStretchLastSection(True)
+                self.lane_table.setMinimumHeight(max(160, min(360, 34 + 30 * max(1, len(self.lane_ids)))))
+                pl.addWidget(self.lane_table, 1)
+                prow = QHBoxLayout()
+                self.reset_sel_btn = QPushButton("Reset Selected Lanes")
+                self.reset_sel_btn.setToolTip("Selected lanes follow the defaults above again.")
+                self.reset_all_btn = QPushButton("Reset All Lanes")
+                self.reset_all_btn.setToolTip("Every lane follows the defaults above again.")
+                prow.addWidget(self.reset_sel_btn); prow.addWidget(self.reset_all_btn); prow.addStretch()
+                pl.addLayout(prow)
+                lay.addWidget(per, 1)
+                if not self.lane_ids:
+                    per.setVisible(False)
+
+                bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel
+                                      | QDialogButtonBox.RestoreDefaults)
+                bb.accepted.connect(self.accept); bb.rejected.connect(self.reject)
+                bb.button(QDialogButtonBox.RestoreDefaults).clicked.connect(self._restore_defaults)
+                bb.button(QDialogButtonBox.RestoreDefaults).setToolTip(
+                    "Concentration off, µg and mg/mL, 10 µL loaded, buffer 1 : sample 3, "
+                    "no pre-dilution, no per-lane values.")
+                outer.addWidget(bb)
+
+                _off = ("Greyed out: tick 'Show protein concentration' at the top to use this.")
+                for w in (self.vol_spin, self.preset_combo, self.buf_spin, self.smp_spin,
+                          self.dil_spin, self.per_lane_cb):
+                    _DisabledTipFilter.install(w, _off)
+                _lane_off = ("Greyed out: tick 'Some lanes were loaded differently' above to "
+                             "set the volume per lane. Until then every lane uses the "
+                             "defaults.")
+                for w in (self.lane_table, self.reset_sel_btn, self.reset_all_btn):
+                    _DisabledTipFilter.install(w, _lane_off)
+
+                self.enable_cb.toggled.connect(self._update_enabled)
+                self.per_lane_cb.toggled.connect(self._update_enabled)
+                for w in (self.vol_spin, self.buf_spin, self.smp_spin, self.dil_spin):
+                    w.valueChanged.connect(self._defaults_changed)
+                self.qty_unit_combo.currentTextChanged.connect(self._defaults_changed)
+                self.conc_unit_combo.currentTextChanged.connect(self._defaults_changed)
+                self.preset_combo.activated.connect(self._preset_picked)
+                self.lane_table.itemChanged.connect(self._lane_item_changed)
+                self.reset_sel_btn.clicked.connect(self._reset_selected)
+                self.reset_all_btn.clicked.connect(self._reset_all_lanes)
+                _sc = QShortcut(QKeySequence.Paste, self.lane_table)
+                _sc.setContext(Qt.WidgetWithChildrenShortcut)
+                _sc.activated.connect(self._paste_into_table)
+                _scd = QShortcut(QKeySequence.Delete, self.lane_table)
+                _scd.setContext(Qt.WidgetShortcut)
+                _scd.activated.connect(self._reset_selected)
+
+                self._sync_preset()
+                self._fill_table()
+                self._update_enabled()
+
+            # --- helpers ---
+            def _defaults(self):
+                return {'volume_ul': self.vol_spin.value(), 'buffer_parts': self.buf_spin.value(),
+                        'sample_parts': self.smp_spin.value(), 'dilution': self.dil_spin.value()}
+
+            def _sync_preset(self):
+                b, sm = self.buf_spin.value(), self.smp_spin.value()
+                idx = len(CONC_BUFFER_PRESETS)
+                for i, (_n, pb, ps) in enumerate(CONC_BUFFER_PRESETS):
+                    if abs(pb - b) < 1e-9 and abs(ps - sm) < 1e-9:
+                        idx = i
+                        break
+                self.preset_combo.blockSignals(True)
+                self.preset_combo.setCurrentIndex(idx)
+                self.preset_combo.blockSignals(False)
+
+            def _preset_picked(self, i):
+                if 0 <= i < len(CONC_BUFFER_PRESETS):
+                    _n, b, sm = CONC_BUFFER_PRESETS[i]
+                    self.buf_spin.blockSignals(True); self.smp_spin.blockSignals(True)
+                    self.buf_spin.setValue(b); self.smp_spin.setValue(sm)
+                    self.buf_spin.blockSignals(False); self.smp_spin.blockSignals(False)
+                    self._defaults_changed()
+
+            def _defaults_changed(self, *_a):
+                self._sync_preset()
+                d = self._defaults()
+                vs = concentration_sample_volume_ul(d) or 0.0
+                q, c = self.qty_unit_combo.currentText(), self.conc_unit_combo.currentText()
+                txt = (f"Each well holds {vs:.3g} µL of sample ({d['volume_ul']:g} µL × "
+                       f"{d['sample_parts']:g} / ({d['buffer_parts']:g} + {d['sample_parts']:g})). "
+                       f"Concentration ({c}) = Quantity ({q}) ÷ {vs:.3g} µL")
+                if d['dilution'] != 1.0:
+                    txt += f" × {d['dilution']:g} (pre-dilution)"
+                txt += "."
+                self.formula_lbl.setText(txt)
+                self._fill_table()
+
+            def _update_enabled(self, *_a):
+                on = self.enable_cb.isChecked()
+                # Units stay available: the Quantity column shows its unit either way.
+                for w in (self.vol_spin, self.preset_combo, self.buf_spin, self.smp_spin,
+                          self.dil_spin, self.per_lane_cb, self.formula_lbl):
+                    w.setEnabled(on)
+                self.off_hint.setVisible(not on)
+                per_on = on and self.per_lane_cb.isChecked()
+                for w in (self.lane_table, self.reset_sel_btn, self.reset_all_btn):
+                    w.setEnabled(per_on)
+                if not on:
+                    self.per_hint.setText("")
+                elif not per_on:
+                    self.per_hint.setText("Every lane uses the loading values above. Tick the box "
+                                          "to give some lanes their own values.")
+                    self.per_hint.setStyleSheet(f"color:{_hint_color('warn')}; font-style:italic;")
+                else:
+                    self.per_hint.setText(
+                        "Double-click a cell (or just start typing) to change it; lanes you change "
+                        "are shown in bold, the rest follow the values above. Select several cells "
+                        "and type once to set them all. You can also paste a column of numbers "
+                        "from Excel (Ctrl+V / Cmd+V). Delete resets the selected lanes.")
+                    self.per_hint.setStyleSheet(f"color:{_hint_color('info')}; font-style:italic;")
+                self._defaults_changed()
+
+            def _row_values(self, lid):
+                p = dict(self._defaults())
+                if lid in self._over:
+                    p.update(self._over[lid])
+                return p
+
+            def _fill_table(self):
+                self._filling = True
+                try:
+                    d = self._defaults()
+                    for r, lid in enumerate(self.lane_ids):
+                        p = self._row_values(lid)
+                        own = lid in self._over
+                        vals = [f"Lane {lid}", f"{p['volume_ul']:g}", f"{p['buffer_parts']:g}",
+                                f"{p['sample_parts']:g}", f"{p['dilution']:g}",
+                                f"{(concentration_sample_volume_ul(p) or 0.0):.3g}"]
+                        for c, v in enumerate(vals):
+                            it = self.lane_table.item(r, c)
+                            if it is None:
+                                it = QTableWidgetItem()
+                                self.lane_table.setItem(r, c, it)
+                            it.setText(v)
+                            fl = Qt.ItemIsSelectable | Qt.ItemIsEnabled
+                            if 1 <= c <= 4:
+                                fl |= Qt.ItemIsEditable
+                            it.setFlags(fl)
+                            # Bold = this lane's own value (differs from the defaults above).
+                            _diff = own and 1 <= c <= 4 and abs(p[CONC_LANE_KEYS[c - 1]] - d[CONC_LANE_KEYS[c - 1]]) > 1e-12
+                            f = it.font(); f.setBold(bool(_diff) or (own and c == 5)); it.setFont(f)
+                            if c == 0:
+                                it.setToolTip("Own values" if own else "Follows the defaults above")
+                finally:
+                    self._filling = False
+
+            def _set_lane_value(self, lid, key, val):
+                p = self._row_values(lid)
+                p[key] = float(val)
+                if not _conc_lane_values_ok(p):
+                    return
+                d = self._defaults()
+                if all(abs(p[k] - d[k]) < 1e-12 for k in CONC_LANE_KEYS):
+                    self._over.pop(lid, None)
+                else:
+                    self._over[lid] = p
+
+            def _lane_item_changed(self, item):
+                if self._filling or item is None or not (1 <= item.column() <= 4):
+                    return
+                try:
+                    val = float(item.text().replace(',', '.').split()[0])
+                except (ValueError, IndexError):
+                    self._fill_table()
+                    return
+                key = CONC_LANE_KEYS[item.column() - 1]
+                rows = {item.row()}
+                # Typing into one of several selected cells sets them all.
+                sel = self.lane_table.selectedIndexes()
+                if any(ix.row() == item.row() and ix.column() == item.column() for ix in sel):
+                    rows |= {ix.row() for ix in sel if ix.column() == item.column()}
+                for r in rows:
+                    if 0 <= r < len(self.lane_ids):
+                        self._set_lane_value(self.lane_ids[r], key, val)
+                self._fill_table()
+
+            def _reset_all_lanes(self):
+                for lid in self.lane_ids:
+                    self._over.pop(lid, None)
+                self._fill_table()
+
+            def _reset_selected(self):
+                for r in {ix.row() for ix in self.lane_table.selectedIndexes()}:
+                    if 0 <= r < len(self.lane_ids):
+                        self._over.pop(self.lane_ids[r], None)
+                self._fill_table()
+
+            def _paste_into_table(self):
+                """Paste numbers copied from a spreadsheet, starting at the current cell."""
+                txt = QApplication.clipboard().text() or ""
+                cur = self.lane_table.currentIndex()
+                r0 = cur.row() if cur.isValid() else 0
+                c0 = cur.column() if cur.isValid() and 1 <= cur.column() <= 4 else 1
+                for dr, line in enumerate(l for l in txt.splitlines() if l.strip()):
+                    for dc, cell in enumerate(line.split('\t')):
+                        r, c = r0 + dr, c0 + dc
+                        if r >= len(self.lane_ids) or not (1 <= c <= 4):
+                            continue
+                        try:
+                            v = float(cell.strip().replace(',', '.').split()[0])
+                        except (ValueError, IndexError):
+                            continue
+                        self._set_lane_value(self.lane_ids[r], CONC_LANE_KEYS[c - 1], v)
+                self._fill_table()
+
+            def _restore_defaults(self):
+                d = default_concentration_settings()
+                self.enable_cb.setChecked(False)
+                self.qty_unit_combo.setCurrentText(d['qty_unit'])
+                self.conc_unit_combo.setCurrentText(d['conc_unit'])
+                for w, k in ((self.vol_spin, 'volume_ul'), (self.buf_spin, 'buffer_parts'),
+                             (self.smp_spin, 'sample_parts'), (self.dil_spin, 'dilution')):
+                    w.blockSignals(True); w.setValue(d[k]); w.blockSignals(False)
+                self.per_lane_cb.setChecked(False)
+                self._over.clear()
+                self._update_enabled()
+
+            def settings(self):
+                s = {'enabled': self.enable_cb.isChecked(),
+                     'qty_unit': self.qty_unit_combo.currentText(),
+                     'conc_unit': self.conc_unit_combo.currentText(),
+                     'per_lane_enabled': self.per_lane_cb.isChecked(),
+                     'per_lane': {k: dict(v) for k, v in self._over.items()}}
+                s.update(self._defaults())
+                return normalize_concentration_settings(s)
+
         class TableWindow(ManagedDialog):
             HISTORY_FILE_NAME = "analysis_history.json"
             BAND_TABLE_HEADERS = ("Band", "Band Intensity", "Band %", "Lane %", "Quantity (Unit)")
@@ -4927,6 +5669,149 @@ if __name__ == "__main__":
                 "including signal that is not in a detected band.",
                 "Quantity from the standard curve (when standards are defined).",
             )
+
+            CONC_TOOLTIP = (
+                "Concentration of the protein in the original sample: Quantity ÷ sample volume "
+                "in the well (volume loaded × sample share of the sample + loading buffer mix), "
+                "× pre-dilution. Set up in Band Analysis > Advanced Options.")
+
+            def _band_headers(self, conc=None):
+                """Band table column titles. With concentration on, the Quantity column shows
+                its unit and a Concentration column follows it."""
+                conc = conc if conc is not None else getattr(self, '_active_conc', None)
+                h = list(self.BAND_TABLE_HEADERS)
+                if conc:
+                    # The unit is a setting of its own: shown even with concentration off.
+                    h[4] = f"Quantity ({conc.get('qty_unit', 'µg')})"
+                if conc and conc.get('enabled'):
+                    h.append(concentration_header(conc))
+                return h
+
+            def _band_tooltips(self, conc=None):
+                conc = conc if conc is not None else getattr(self, '_active_conc', None)
+                t = list(self.BAND_TABLE_TOOLTIPS)
+                if conc and conc.get('enabled'):
+                    t.append(self.CONC_TOOLTIP)
+                return t
+
+            def _initial_conc_settings(self):
+                """The image's own concentration settings (saved with its analysis), else the
+                user's last-used loading values (without per-lane values, which belong to one
+                gel)."""
+                s = getattr(self.parent_app, 'concentration_settings', None)
+                if isinstance(s, dict):
+                    return normalize_concentration_settings(s)
+                try:
+                    s = normalize_concentration_settings(
+                        _gba_load_settings_dict().get('concentration_defaults'))
+                except Exception:
+                    s = default_concentration_settings()
+                return s
+
+            @staticmethod
+            def _remembered_conc_settings():
+                """The last concentration settings the user accepted (any gel)."""
+                try:
+                    return normalize_concentration_settings(
+                        _gba_load_settings_dict().get('concentration_defaults'))
+                except Exception:
+                    return default_concentration_settings()
+
+            def _history_entry_selected(self):
+                lw = getattr(self, 'previous_sessions_listwidget', None)
+                if lw is None:
+                    return None
+                r = lw.currentRow()
+                if 0 <= r < len(self.analysis_history):
+                    return self.analysis_history[r]
+                return None
+
+            def _conc_for(self, is_for_history):
+                if is_for_history:
+                    e = self._history_entry_selected()
+                    return normalize_concentration_settings((e or {}).get('concentration_settings'))
+                return self.current_conc_settings
+
+            def _open_concentration_options(self, is_for_history=False):
+                """Band Analysis > Advanced Options: the Concentration column."""
+                if is_for_history:
+                    entry = self._history_entry_selected()
+                    if entry is None:
+                        QMessageBox.information(self, "Advanced Options",
+                                                "Select a saved analysis in the list first.")
+                        return
+                    lanes = list((entry.get('results_data') or {}).keys())
+                    # Analyses saved before 9.9.4 (or never set up) have no settings of their
+                    # own: start from the user's last-used values rather than blank defaults.
+                    if isinstance(entry.get('concentration_settings'), dict):
+                        cur = self._conc_for(True)
+                    else:
+                        cur = self._remembered_conc_settings()
+                    title = entry.get('user_defined_name') or entry.get('source_image_name') or ""
+                else:
+                    lanes = list(self.current_results_data.keys())
+                    cur = self.current_conc_settings
+                    title = ""
+                try:
+                    lanes = sorted(lanes, key=lambda l: (int(l) if str(l).lstrip('-').isdigit() else 10**9, str(l)))
+                except Exception:
+                    pass
+                dlg = ConcentrationOptionsDialog(cur, lanes, parent=self, title_suffix=title)
+                if dlg.exec() != QDialog.Accepted:
+                    return
+                new = dlg.settings()
+                if is_for_history:
+                    entry['concentration_settings'] = new
+                    self._save_history()
+                    self._update_analysis_display_for_tab(is_for_history=True)
+                else:
+                    self.current_conc_settings = new
+                    if self.parent_app is not None:
+                        self.parent_app.concentration_settings = copy.deepcopy(new)
+                        try:
+                            self.parent_app._analysis_dirty_since_load = True
+                        except Exception:
+                            pass
+                    self._update_analysis_display_for_tab(is_for_history=False)
+                # Remember everything, per-lane values included, for the next gel.
+                try:
+                    data = _gba_load_settings_dict()
+                    data['concentration_defaults'] = copy.deepcopy(new)
+                    _atomic_write_json(_gba_settings_filepath(), _json_safe(data))
+                except Exception:
+                    log_traceback()
+
+            def _refresh_conc_status(self, is_for_history):
+                """No summary line any more (removed on request); the current settings are
+                listed in the Advanced Options button's tooltip instead."""
+                btn = getattr(self, 'advanced_options_history_button' if is_for_history
+                              else 'advanced_options_button', None)
+                if btn is not None:
+                    conc = self._conc_for(is_for_history)
+                    base = ("Units of the Quantity column and the protein concentration "
+                            "(volume loaded, loading buffer : sample, pre-dilution; per lane if needed).")
+                    tip = base + "\n\nNow: " + concentration_status_text(conc).replace("Concentration: ", "concentration ")
+                    if is_for_history:
+                        btn.setProperty("gba_tip_on", tip)
+                        _DisabledTipFilter.refresh(btn)
+                    else:
+                        btn.setToolTip(tip)
+                lbl = getattr(self, 'conc_status_history_lbl' if is_for_history else 'conc_status_lbl', None)
+                if lbl is None:
+                    return
+                conc = self._conc_for(is_for_history)
+                txt = concentration_status_text(conc)
+                warn = False
+                if conc.get('enabled'):
+                    std = (self._history_entry_selected() or {}).get('standard_dictionary') if is_for_history \
+                        else self.current_standard_dictionary
+                    if not std or len(std) < 2:
+                        warn = True
+                        txt += (" — no quantities yet: the Concentration column fills in once at "
+                                "least two standards are set (Set Lane as Standard, or Set as "
+                                "Standard in the densitometry window).")
+                lbl.setText(txt)
+                lbl.setStyleSheet(f"color:{_hint_color('warn' if warn else ('info' if conc.get('enabled') else 'muted'))};")
 
             @staticmethod
             def _lane_intensity_of(lane_data):
@@ -4945,7 +5830,8 @@ if __name__ == "__main__":
                 if whole is None:
                     return "—"
                 return f"{(float(part) / float(whole) * 100):.2f}%" if whole else "0.00%"
-            current_lane_pil_images = {} 
+
+            current_lane_pil_images = {}
 
             def __init__(self, current_peak_areas_data, current_standard_dictionary,
                          current_is_standard_mode, current_calculated_quantities_data,
@@ -4979,6 +5865,8 @@ if __name__ == "__main__":
                 self.current_model_name = "Linear"
                 self.current_fit_params = None
                 self.current_label_font_size = 30
+                self.current_conc_settings = self._initial_conc_settings()
+                self._active_conc = self.current_conc_settings
 
                 if self.is_current_data_multi_lane:
                     for lane_id_key in current_peak_areas_data.keys():
@@ -4989,15 +5877,18 @@ if __name__ == "__main__":
                             'settings': self.current_peak_settings_data.get(lane_id_key, {}) or {}
                         }
                         if self.parent_app and hasattr(self.parent_app, 'multi_lane_definitions'):
+                            # The lane previews show the canvas as it looks, placed layers
+                            # (not rasterized) included.
+                            _canvas = self.parent_app._display_canvas_image()
                             for lane_def in self.parent_app.multi_lane_definitions:
                                 if lane_def['id'] == lane_id_key: 
                                     q_img_region = None
-                                    if lane_def['type'] == 'quad': q_img_region = self.parent_app.quadrilateral_to_rect(self.parent_app.image, lane_def['points_label'])
+                                    if lane_def['type'] == 'quad': q_img_region = self.parent_app.quadrilateral_to_rect(_canvas, lane_def['points_label'])
                                     elif lane_def['type'] == 'rectangle':
                                         img_coords = self.parent_app._map_label_rect_to_image_rect(lane_def['points_label'][0])
-                                        if img_coords and self.parent_app.image: q_img_region = self.parent_app.image.copy(*img_coords)
+                                        if img_coords and _canvas: q_img_region = _canvas.copy(*img_coords)
                                     if q_img_region and not q_img_region.isNull():
-                                        pil_for_lane = self.parent_app.convert_qimage_to_grayscale_pil(q_img_region)
+                                        pil_for_lane = self._lane_display_pil(q_img_region)
                                         if pil_for_lane: self.current_lane_pil_images[lane_id_key] = pil_for_lane 
                                     break
                 elif current_peak_areas_data is not None: 
@@ -5008,13 +5899,14 @@ if __name__ == "__main__":
                             'settings': self.current_peak_settings_data.get(1, {}) or {}
                      }
                      if self.parent_app and self.parent_app.image: 
+                        _canvas = self.parent_app._display_canvas_image()
                         extracted_qimage_single = None
-                        if self.parent_app.live_view_label.quad_points and len(self.parent_app.live_view_label.quad_points) == 4: extracted_qimage_single = self.parent_app.quadrilateral_to_rect(self.parent_app.image, self.parent_app.live_view_label.quad_points)
+                        if self.parent_app.live_view_label.quad_points and len(self.parent_app.live_view_label.quad_points) == 4: extracted_qimage_single = self.parent_app.quadrilateral_to_rect(_canvas, self.parent_app.live_view_label.quad_points)
                         elif self.parent_app.live_view_label.bounding_box_preview:
                             img_coords_s = self.parent_app._map_label_rect_to_image_rect(QRectF(QPointF(self.parent_app.live_view_label.bounding_box_preview[0],self.parent_app.live_view_label.bounding_box_preview[1]),QPointF(self.parent_app.live_view_label.bounding_box_preview[2],self.parent_app.live_view_label.bounding_box_preview[3])).normalized())
-                            if img_coords_s: extracted_qimage_single = self.parent_app.image.copy(*img_coords_s)
+                            if img_coords_s: extracted_qimage_single = _canvas.copy(*img_coords_s)
                         if extracted_qimage_single and not extracted_qimage_single.isNull():
-                            pil_for_lane = self.parent_app.convert_qimage_to_grayscale_pil(extracted_qimage_single)  # was extracted_qimage
+                            pil_for_lane = self._lane_display_pil(extracted_qimage_single)
                             if pil_for_lane: self.current_lane_pil_images[1] = pil_for_lane
 
                 self.current_standard_dictionary = current_standard_dictionary if current_standard_dictionary is not None else {}
@@ -5030,6 +5922,7 @@ if __name__ == "__main__":
                     self.current_band_comparisons = []
                     if self.parent_app is not None:
                         self.parent_app.latest_band_comparisons = self.current_band_comparisons
+                self._current_lane_tab_index = 0
                 self.analysis_name_input_widget = None
                 self.analysis_history = [] 
                 self.delete_entry_button = None; self.export_previous_button = None; self.previous_sessions_listwidget = None
@@ -5075,6 +5968,7 @@ if __name__ == "__main__":
                         "analysis_settings": peak_dialog_settings_current,
                         "quantification_model": self.current_model_name, # --- NEW: Save the selected model ---
                         "band_comparisons": [list(c) for c in self.current_band_comparisons],
+                        "concentration_settings": copy.deepcopy(self.current_conc_settings),
                     }
                     self.analysis_history.insert(0, new_entry)
                     self._save_history()
@@ -5131,6 +6025,14 @@ if __name__ == "__main__":
 
                 results_group = QGroupBox("Band Analysis")
                 results_layout = QVBoxLayout(results_group)
+                self.conc_status_lbl = None     # no summary line (user request, 2026-12-10)
+                self.advanced_options_button = QPushButton("Advanced Options…")
+                self.advanced_options_button.setToolTip(
+                    "Show the protein concentration next to Quantity: set the units, the volume "
+                    "loaded per well, the loading buffer : sample ratio and a pre-dilution, for "
+                    "all lanes or per lane.")
+                self.advanced_options_button.clicked.connect(
+                    lambda: self._open_concentration_options(False))
                 results_display_area = QWidget()
                 self.results_display_layout_current = QVBoxLayout(results_display_area)
                 self.results_display_layout_current.setContentsMargins(0,0,0,0)
@@ -5143,16 +6045,42 @@ if __name__ == "__main__":
                 # the page scroll instead let the table grow to its full row count, so it
                 # never scrolled on its own — and then there was no table scrollbar to keep
                 # in step with the lane image.
-                tab_outer_layout.addWidget(current_page_scroll, 0)
-                results_group.setMinimumHeight(240)
-                tab_outer_layout.addWidget(results_group, 1)
-                current_buttons_layout = QHBoxLayout()
+                # A draggable divider (the same grip as the one below the image viewer)
+                # between the identification + Standard Curve page and Band Analysis: the
+                # curve gets room as soon as it is drawn, and either part can be made
+                # bigger by dragging. (A fixed-height page scroll here stayed at its opening
+                # size, so a curve drawn later -- Set Lane as Standard -- was not visible.)
+                current_page_scroll.setMinimumHeight(70)
+                results_group.setMinimumHeight(200)
+                self.current_splitter = _GripSplitter(Qt.Vertical)
+                self.current_splitter.setObjectName("ResultsSplitter")
+                self.current_splitter.setChildrenCollapsible(False)
+                self.current_splitter.setHandleWidth(10)
+                self.current_splitter.addWidget(current_page_scroll)
+                self.current_splitter.addWidget(results_group)
+                self.current_splitter.setStretchFactor(0, 0)
+                self.current_splitter.setStretchFactor(1, 1)
+                try:
+                    self.current_splitter.handle(1).setToolTip(
+                        "Drag to resize the standard curve and the band table")
+                except Exception:
+                    pass
+                self.current_page_scroll = current_page_scroll
+                self._curve_area_state = None
+                tab_outer_layout.addWidget(self.current_splitter, 1)
                 copy_current_button = QPushButton("Copy Active Lane Table")
                 copy_current_button.clicked.connect(self._copy_active_lane_table_data)
                 compare_current_button = QPushButton("Compare Bands…")
                 compare_current_button.setToolTip(
                     "Compare any band of any lane with another band (ratio, difference, % change).")
                 compare_current_button.clicked.connect(self._open_current_band_comparison)
+                set_std_current_button = QPushButton("Set Lane as Standard…")
+                set_std_current_button.setToolTip(
+                    "Use the active lane as a quantity standard: type its known amount and the "
+                    "lane's All bands intensity is added to the standard curve (the same as Set "
+                    "as Standard in the densitometry window). 0 removes it again.")
+                set_std_current_button.clicked.connect(self._set_active_lane_as_standard)
+                self.set_std_current_button = set_std_current_button
                 export_current_button = QPushButton("Export All Lanes to Excel")
                 export_current_button.clicked.connect(lambda: self._export_to_excel_generic(
                     self.current_results_data,
@@ -5167,10 +6095,17 @@ if __name__ == "__main__":
                     "fitting, per-lane band images and the annotated gel image) that lets "
                     "anyone replicate this analysis.")
                 export_pdf_current_button.clicked.connect(self._export_current_to_pdf)
-                current_buttons_layout.addWidget(copy_current_button); current_buttons_layout.addWidget(compare_current_button); current_buttons_layout.addStretch(); current_buttons_layout.addWidget(export_pdf_current_button); current_buttons_layout.addWidget(export_current_button)
+                # A wrapping row: on a narrow window or at a large UI / display scale the
+                # buttons move to a second row instead of being squeezed until their text
+                # is cut off.
+                current_buttons_box = QWidget()
+                current_buttons_layout = _FlowLayout(current_buttons_box, 8, 6)
+                for _b in (self.advanced_options_button, copy_current_button, compare_current_button,
+                           set_std_current_button, export_pdf_current_button, export_current_button):
+                    current_buttons_layout.addWidget(_b)
                 # Buttons live OUTSIDE the scroll area so they stay reachable at any size.
                 current_buttons_layout.setContentsMargins(9, 4, 9, 4)
-                tab_outer_layout.addLayout(current_buttons_layout)
+                tab_outer_layout.addWidget(current_buttons_box)
                 self.tab_widget.addTab(current_tab_widget, "Current Analysis")
 
             def _apply_plot_group_sizing(self, group_box, has_standard_curve):
@@ -5185,6 +6120,42 @@ if __name__ == "__main__":
                 else:
                     group_box.setMinimumHeight(0)
                     group_box.setMaximumHeight(group_box.sizeHint().height() + 8)
+                if group_box is getattr(self, 'plot_group_current', None):
+                    # Move the divider only when the curve appears / disappears, so a size
+                    # the user dragged to is kept while the curve stays.
+                    state = bool(has_standard_curve)
+                    if state != getattr(self, '_curve_area_state', None):
+                        self._curve_area_state = state
+                        QTimer.singleShot(0, self._fit_curve_area)
+
+            def _fit_curve_area(self):
+                """Give the page above Band Analysis (name + Standard Curve) the height it
+                needs: the whole curve when one is drawn (at most ~55% of the space), only the
+                model row when there is none."""
+                sp = getattr(self, 'current_splitter', None)
+                page = getattr(self, 'current_page_scroll', None)
+                if sp is None or page is None:
+                    return
+                try:
+                    total = sum(sp.sizes())
+                    if total <= 0:
+                        total = max(400, self.height() - 140)
+                    content = page.widget()
+                    want = (content.minimumSizeHint().height() if content is not None else 120) + 6
+                    if self._curve_area_state:
+                        want = max(want, 280 + 140)
+                        top = min(want, int(total * 0.55))
+                    else:
+                        top = min(want, int(total * 0.45))
+                    top = max(70, top)
+                    sp.setSizes([top, max(200, total - top)])
+                    if self._curve_area_state:
+                        # Short window (small screen / large scale): show the curve itself
+                        # rather than the Analysis Name box above it.
+                        QTimer.singleShot(0, lambda: page.ensureWidgetVisible(
+                            self.plot_group_current, 0, 0))
+                except Exception:
+                    log_traceback()
 
             def _create_previous_results_tab(self):
                 previous_tab_widget = QWidget()
@@ -5218,6 +6189,15 @@ if __name__ == "__main__":
                 self._apply_plot_group_sizing(self.previous_plot_groupbox, False)
                 right_layout.addWidget(self.previous_plot_groupbox)
 
+                self.conc_status_history_lbl = None
+                self.advanced_options_history_button = QPushButton("Advanced Options…")
+                self.advanced_options_history_button.setToolTip(
+                    "Concentration settings of the selected saved analysis.")
+                _DisabledTipFilter.install(self.advanced_options_history_button,
+                                           "Greyed out: select a saved analysis in the list first.")
+                self.advanced_options_history_button.setEnabled(False)
+                self.advanced_options_history_button.clicked.connect(
+                    lambda: self._open_concentration_options(True))
                 self.history_results_display_container = QWidget()
                 self.history_results_display_layout = QVBoxLayout(self.history_results_display_container); self.history_results_display_layout.setContentsMargins(0,0,0,0)
                 initial_hist_table_placeholder = QLabel("Lane data will appear here."); initial_hist_table_placeholder.setAlignment(Qt.AlignCenter)
@@ -5231,7 +6211,7 @@ if __name__ == "__main__":
                     "Compare any band of any lane in the selected analysis with another band.")
                 self.compare_previous_button.clicked.connect(self._open_history_band_comparison)
                 self.compare_previous_button.setEnabled(False)
-                previous_table_buttons_layout.addWidget(copy_previous_button); previous_table_buttons_layout.addWidget(self.compare_previous_button); previous_table_buttons_layout.addStretch(); previous_table_buttons_layout.addWidget(self.export_previous_button)
+                previous_table_buttons_layout.addWidget(self.advanced_options_history_button); previous_table_buttons_layout.addWidget(copy_previous_button); previous_table_buttons_layout.addWidget(self.compare_previous_button); previous_table_buttons_layout.addStretch(); previous_table_buttons_layout.addWidget(self.export_previous_button)
                 right_layout.addLayout(previous_table_buttons_layout); previous_main_layout.addWidget(right_pane_history_widget, 2)
                 self.tab_widget.addTab(previous_tab_widget, "Analysis History")
                 self._populate_previous_sessions_list()
@@ -5288,7 +6268,8 @@ if __name__ == "__main__":
                     if self.parent_app is not None:
                         self.parent_app.latest_standard_curve_model = model_name
 
-                    if self.current_standard_dictionary and self.parent_app:
+                    if self.current_standard_dictionary and len(self.current_standard_dictionary) >= 2 \
+                            and self.parent_app:
                         std_qtys = list(self.current_standard_dictionary.keys())
                         std_areas = list(self.current_standard_dictionary.values())
                         for lane_id, lane_content in self.current_results_data.items():
@@ -5297,6 +6278,13 @@ if __name__ == "__main__":
                                 new_qtys, params = self.parent_app._perform_quantification(model_name, std_qtys, std_areas, sample_areas)
                                 self.current_results_data[lane_id]['quantities'] = new_qtys
                                 self.current_fit_params = params
+                    else:
+                        # Fewer than two standards (e.g. one was just cleared): no curve, so
+                        # no curve quantities -- stale ones from the old curve must not stay.
+                        for lane_content in self.current_results_data.values():
+                            if isinstance(lane_content, dict):
+                                lane_content['quantities'] = []
+                        self.current_fit_params = None
                     
                     new_plot = self._create_standard_curve_plot_generic(self.current_standard_dictionary, model_name)
                     old_widget = self.plot_placeholder_current.layout().takeAt(0).widget() if self.plot_placeholder_current.layout() else None
@@ -5313,6 +6301,8 @@ if __name__ == "__main__":
                     self.results_display_layout_current.addWidget(new_content)
             
             def _create_results_display_widget(self, results_data, std_dict, is_multi_lane, is_for_history):
+                self._active_conc = self._conc_for(is_for_history)
+                self._refresh_conc_status(is_for_history)
                 # Calibrated range, so the table can flag quantities read outside it.
                 try:
                     _sq = [float(k) for k in (std_dict or {}).keys()]
@@ -5322,7 +6312,8 @@ if __name__ == "__main__":
                 container = QWidget()
                 layout = QVBoxLayout(container)
                 layout.setContentsMargins(0, 0, 0, 0)
-                is_std_mode = bool(std_dict)
+                is_std_mode = bool(std_dict) and len(std_dict) >= 2
+                editable = not is_for_history
 
                 # --- Shared font-size control for ALL lanes in this display ---
                 font_registry = {'spinboxes': [], 'refreshers': []}
@@ -5361,6 +6352,12 @@ if __name__ == "__main__":
                         )
                         tabs.addTab(widget, f"Lane {lane_id}")
 
+                    if editable:
+                        # Set Lane as Standard rebuilds the tables: stay on the same lane.
+                        if 0 <= self._current_lane_tab_index < tabs.count():
+                            tabs.setCurrentIndex(self._current_lane_tab_index)
+                        tabs.currentChanged.connect(
+                            lambda i: setattr(self, '_current_lane_tab_index', i))
                     layout.addWidget(tabs)
 
                 elif 1 in results_data:
@@ -5393,6 +6390,7 @@ if __name__ == "__main__":
                 entry = self.analysis_history[selected_row_index]
                 self.delete_entry_button.setEnabled(True); self.export_previous_button.setEnabled(True)
                 self.compare_previous_button.setEnabled(True)
+                self.advanced_options_history_button.setEnabled(True)
 
                 # --- NEW: Set the model combo box from history ---
                 saved_model = entry.get("quantification_model", "Linear") # Default to Linear if not saved
@@ -5562,6 +6560,22 @@ if __name__ == "__main__":
                 except TypeError as e:
                     QMessageBox.critical(self, "Save History Error",
                                         f"Data contains non-serializable type: {e}")
+            @staticmethod
+            def _lane_display_pil(qimg):
+                """The lane exactly as the main preview shows it (colour, Levels/Gamma and the
+                rest of the display adjustments, the same 16->8-bit conversion), as an RGBA PIL
+                image. Lane previews used to be re-stretched lane by lane (1-99 percentile /
+                autocontrast), so they did not look like the gel on the canvas. Display only:
+                the measurements never read these."""
+                try:
+                    if qimg is None or qimg.isNull():
+                        return None
+                    q = qimg.convertToFormat(QImage.Format_ARGB32)
+                    return ImageQt.fromqimage(q).convert("RGBA")
+                except Exception:
+                    log_traceback()
+                    return None
+
             def _render_lane_pixmap(self, pil_lane_image, peak_details_for_lane, font_size):
                 """
                 Render lane image with band labels drawn in a white left margin using Qt painter.
@@ -5570,16 +6584,13 @@ if __name__ == "__main__":
                 try:
                     display_pil = pil_lane_image.copy()
 
-                    # --- Normalise to RGBA via PIL ---
+                    # --- To RGBA, WITHOUT re-stretching: the lane looks as it does on the canvas ---
                     if display_pil.mode in ['I', 'I;16'] or display_pil.mode.startswith("I;16"):
                         arr = np.array(display_pil, dtype=np.float32)
-                        lo, hi = np.percentile(arr, 1), np.percentile(arr, 99)
-                        if hi <= lo:
-                            lo, hi = np.min(arr), np.max(arr)
-                        norm = np.clip((arr - lo) / (hi - lo + 1e-9), 0.0, 1.0)
-                        display_pil_rgba = Image.fromarray((norm * 255).astype(np.uint8)).convert("RGBA")
+                        display_pil_rgba = Image.fromarray(
+                            np.clip(np.rint(arr / 257.0), 0, 255).astype(np.uint8)).convert("RGBA")
                     elif display_pil.mode == 'L':
-                        display_pil_rgba = ImageOps.autocontrast(display_pil, cutoff=1).convert("RGBA")
+                        display_pil_rgba = display_pil.convert("RGBA")
                     else:
                         display_pil_rgba = display_pil.convert("RGBA")
 
@@ -5702,15 +6713,18 @@ if __name__ == "__main__":
                 # No QScrollArea wrapper: a QTableWidget scrolls itself, and wrapping it
                 # produced a second, redundant scrollbar right next to the table's own.
                 table_for_lane = QTableWidget()
-                table_for_lane.setColumnCount(len(self.BAND_TABLE_HEADERS))
-                table_for_lane.setHorizontalHeaderLabels(list(self.BAND_TABLE_HEADERS))
-                for _c, _tip in enumerate(self.BAND_TABLE_TOOLTIPS):
+                _hdrs = self._band_headers()
+                table_for_lane.setColumnCount(len(_hdrs))
+                table_for_lane.setHorizontalHeaderLabels(_hdrs)
+                for _c, _tip in enumerate(self._band_tooltips()):
                     table_for_lane.horizontalHeaderItem(_c).setToolTip(_tip)
                 table_for_lane.setEditTriggers(QTableWidget.NoEditTriggers)
                 table_for_lane.setSelectionBehavior(QTableWidget.SelectRows)
                 table_for_lane.setMinimumHeight(120)
-                single_lane_data = {1: {'areas': peak_areas, 'quantities': calculated_quantities,
-                                        'details': peak_details_for_lane or []}}
+                # Keyed by the real lane id: the Concentration column needs the lane's own
+                # loading volume.
+                single_lane_data = {lane_id: {'areas': peak_areas, 'quantities': calculated_quantities,
+                                              'details': peak_details_for_lane or []}}
                 self._populate_table_generic(table_for_lane, single_lane_data, is_std_mode, is_multi_lane_data=False)
                 lane_layout.addWidget(table_for_lane, 3)
 
@@ -5839,6 +6853,78 @@ if __name__ == "__main__":
                                                    lane_image_scroll.verticalScrollBar())
 
                 return lane_widget
+            def _active_current_lane_id(self):
+                ids = sorted(k for k, v in self.current_results_data.items()
+                             if isinstance(v, dict))
+                if not ids:
+                    return None
+                if not self.is_current_data_multi_lane:
+                    return ids[0]
+                i = int(getattr(self, '_current_lane_tab_index', 0) or 0)
+                return ids[i] if 0 <= i < len(ids) else ids[0]
+
+            def _set_active_lane_as_standard(self):
+                """Set as Standard from the results window: the active lane's All bands
+                intensity goes into the app's standard curve with the amount typed here."""
+                app = self.parent_app
+                lid = self._active_current_lane_id()
+                if lid is None or app is None or not hasattr(app, 'quantities_peak_area_dict'):
+                    QMessageBox.information(self, "Set as Standard", "There is no lane to use.")
+                    return
+                areas = self.current_results_data[lid].get('areas') or []
+                total = float(sum(float(a) for a in areas)) if areas else 0.0
+                if total <= 0:
+                    QMessageBox.information(self, "Set as Standard",
+                                            "No bands are detected in this lane, so it has no "
+                                            "intensity to use.")
+                    return
+                d = app.quantities_peak_area_dict
+                tol = 1e-6 * max(1.0, abs(total))
+                current_q = next((float(k) for k, v in d.items()
+                                  if abs(float(v) - total) <= tol), 0.0)
+                lane_txt = f"Lane {lid}" if self.is_current_data_multi_lane else "this lane"
+                q, ok = QInputDialog.getDouble(
+                    self, "Set as Standard",
+                    f"Known amount in {lane_txt}\n"
+                    f"(All bands intensity {format_intensity_value(total)}; 0 removes it from "
+                    f"the standards):", current_q, 0.0, 1e12, 4)
+                if not ok:
+                    return
+                for k in [k for k, v in d.items() if abs(float(v) - total) <= tol]:
+                    d.pop(k, None)                 # this lane's earlier entry
+                if q > 0:
+                    d[float(q)] = total
+                self._standards_changed()
+                n = len(d)
+                if q > 0 and n < 2:
+                    QMessageBox.information(self, "Set as Standard",
+                                            f"{lane_txt[0].upper() + lane_txt[1:]} is a standard. "
+                                            f"Set at least one more lane to draw the standard curve.")
+
+            def _standards_changed(self):
+                """After the app's standards dict was edited here: refresh the main window's
+                standard fields + stored quantities, then this window."""
+                app = self.parent_app
+                d = app.quantities_peak_area_dict
+                try:
+                    app.standard_protein_values.setText(", ".join(f"{k:.2f}" for k in d.keys()))
+                    app.standard_protein_areas_text.setText(", ".join(f"{v:.3f}" for v in d.values()))
+                except Exception:
+                    pass
+                for fn, kw in (('_requantify_loaded_results', {'only_existing': False}),
+                               ('_refresh_sample_results_text', {})):
+                    try:
+                        getattr(app, fn)(**kw)
+                    except Exception:
+                        log_traceback()
+                self.current_standard_dictionary = d
+                self.current_is_standard_mode = len(d) >= 2
+                try:
+                    app._analysis_dirty_since_load = True
+                except Exception:
+                    pass
+                self._update_analysis_display_for_tab(is_for_history=False)
+
             def _open_current_band_comparison(self):
                 if not self.current_results_data:
                     QMessageBox.information(self, "Compare Bands", "There is no analysis to compare.")
@@ -5846,7 +6932,8 @@ if __name__ == "__main__":
                 name = (self.analysis_name_input_widget.text().strip()
                         if self.analysis_name_input_widget else "") or self.source_image_name_current
                 BandComparisonDialog(self.current_results_data, self.current_band_comparisons,
-                                     parent=self, title_suffix=name).exec()
+                                     parent=self, title_suffix=name,
+                                     conc_settings=self._conc_for(False)).exec()
 
             def _open_history_band_comparison(self):
                 row = self.previous_sessions_listwidget.currentRow() if self.previous_sessions_listwidget else -1
@@ -5859,7 +6946,8 @@ if __name__ == "__main__":
                     comps = entry["band_comparisons"] = []
                 before = [list(c) for c in comps]
                 BandComparisonDialog(entry.get("results_data", {}), comps, parent=self,
-                                     title_suffix=entry.get("user_defined_name", "")).exec()
+                                     title_suffix=entry.get("user_defined_name", ""),
+                                     conc_settings=self._conc_for(True)).exec()
                 if [list(c) for c in comps] != before:
                     self._save_history()
 
@@ -6026,7 +7114,8 @@ if __name__ == "__main__":
                         default_filename_base,
                         entry.get("standard_dictionary", {}),
                         is_multi_lane_data=hist_is_multi_lane,
-                        band_comparisons=entry.get("band_comparisons") or []
+                        band_comparisons=entry.get("band_comparisons") or [],
+                        conc_settings=normalize_concentration_settings(entry.get("concentration_settings"))
                     )
                 else:
                     QMessageBox.information(self, "No Selection", "Please select a history entry to export.")
@@ -6069,6 +7158,9 @@ if __name__ == "__main__":
                     return
 
                 current_row_idx = 0
+                _conc = getattr(self, '_active_conc', None) or {}
+                _conc_on = bool(_conc.get('enabled'))
+                _qty_col = 4 + (1 if is_multi_lane_data else 0)
                 for lane_id_sorted in sorted(results_data.keys()): 
                     lane_data = results_data[lane_id_sorted]
                     peak_areas = lane_data.get('areas', [])
@@ -6079,8 +7171,10 @@ if __name__ == "__main__":
                     # Two footer rows: the sum of the bands and the whole lane.
                     table_widget.setRowCount(current_row_idx + len(peak_areas) + 2)
 
-                    def _put(row, band_label, intensity, band_pct, lane_pct, qty, bold=False):
+                    def _put(row, band_label, intensity, band_pct, lane_pct, qty, bold=False, conc=""):
                         cells = [band_label, intensity, band_pct, lane_pct, qty]
+                        if _conc_on:
+                            cells.append(conc)
                         if is_multi_lane_data:
                             cells.insert(0, str(lane_id_sorted))
                         for c, text in enumerate(cells):
@@ -6095,20 +7189,32 @@ if __name__ == "__main__":
                         quantity_str = ""
                         if is_standard_mode and calculated_quantities and band_idx < len(calculated_quantities):
                             quantity_str = f"{calculated_quantities[band_idx]:.3f}" # More precision
+                        conc_str = ""
+                        if _conc_on and quantity_str:
+                            conc_str = fmt_concentration(concentration_value(
+                                calculated_quantities[band_idx], _conc, lane_id_sorted))
                         _put(current_row_idx, f"Band {band_idx + 1}", f"{area:.3f}",
-                             band_pct, lane_pct, quantity_str)
+                             band_pct, lane_pct, quantity_str, conc=conc_str)
                         if quantity_str:
                             self._flag_out_of_range_qty(
-                                table_widget.item(current_row_idx, table_widget.columnCount() - 1),
+                                table_widget.item(current_row_idx, _qty_col),
                                 calculated_quantities[band_idx])
+                            if conc_str:
+                                self._flag_out_of_range_qty(
+                                    table_widget.item(current_row_idx, _qty_col + 1),
+                                    calculated_quantities[band_idx])
                         current_row_idx += 1
                     total_qty = ""
                     if is_standard_mode and calculated_quantities:
                         try: total_qty = f"{sum(float(q) for q in calculated_quantities):.3f}"
                         except (ValueError, TypeError): total_qty = ""
+                    total_conc = ""
+                    if _conc_on and total_qty:
+                        total_conc = fmt_concentration(concentration_value(total_qty, _conc, lane_id_sorted))
                     _put(current_row_idx, "All bands", f"{total_area_this_lane:.3f}",
                          "100.00%" if total_area_this_lane else "0.00%",
-                         self._fmt_pct(total_area_this_lane, lane_int), total_qty, bold=True)
+                         self._fmt_pct(total_area_this_lane, lane_int), total_qty, bold=True,
+                         conc=total_conc)
                     current_row_idx += 1
                     _put(current_row_idx, "Whole lane",
                          f"{lane_int:.3f}" if lane_int is not None else "—",
@@ -6152,7 +7258,7 @@ if __name__ == "__main__":
 
             def _export_to_excel_generic(self, results_data_for_export, analysis_name_for_filename_base="Analysis_Results",
                                          standard_dict_for_export=None, is_multi_lane_data=False, lane_pil_images=None,
-                                         band_comparisons=None):
+                                         band_comparisons=None, conc_settings=None):
                 from openpyxl.styles import Font, Border, Side, PatternFill, Alignment
                 from openpyxl.utils import get_column_letter
                 import tempfile
@@ -6166,10 +7272,11 @@ if __name__ == "__main__":
                     final_default_filename = f"Analysis_{current_timestamp_str}_{safe_analysis_name}"
 
                 file_path, _ = QFileDialog.getSaveFileName(
-                    self, "Save Excel File", f"{final_default_filename}.xlsx",
+                    self, "Save Excel File", gba_dialog_path(f"{final_default_filename}.xlsx"),
                     "Excel Files (*.xlsx)", options=QFileDialog.Options())
                 if not file_path:
                     return
+                gba_remember_dir(file_path)
 
                 # ---- Image support ----
                 try:
@@ -6185,6 +7292,10 @@ if __name__ == "__main__":
                             if results_data_for_export.get(lid, {}).get('areas')]
                 has_quantities = any(results_data_for_export[lid].get('quantities') for lid in lane_ids)
                 is_std_mode = bool(standard_dict_for_export) or has_quantities
+                conc = (normalize_concentration_settings(conc_settings) if conc_settings is not None
+                        else getattr(self, 'current_conc_settings', default_concentration_settings()))
+                conc_on = bool(conc.get('enabled'))
+                band_headers = self._band_headers(conc)
 
                 # ---- Styles ----
                 header_font = Font(bold=True, color="FFFFFF")
@@ -6204,7 +7315,7 @@ if __name__ == "__main__":
                                      lane_intensity=None):
                     """Header + band rows + an "All bands" (sum) row + a "Whole lane" row. Returns
                     the first row after the table."""
-                    cols = (["Lane ID"] if with_lane_col else []) + list(self.BAND_TABLE_HEADERS)
+                    cols = (["Lane ID"] if with_lane_col else []) + list(band_headers)
                     for j, h in enumerate(cols, start=1):
                         c = ws.cell(row=top_row, column=j, value=h)
                         c.font = header_font; c.fill = header_fill; c.border = box; c.alignment = center
@@ -6226,6 +7337,13 @@ if __name__ == "__main__":
                             try: cc.value = float(f"{float(quantities[i]):.3f}")
                             except (ValueError, TypeError): cc.value = quantities[i]
                         cc.border = box
+                        if conc_on:
+                            j += 1
+                            cc = ws.cell(row=r, column=j)
+                            if is_std_mode and quantities and i < len(quantities):
+                                cv = concentration_value(quantities[i], conc, lane_id)
+                                cc.value = float(f"{cv:.4g}") if cv is not None else None
+                            cc.border = box
                         r += 1
 
                     # ---- Total row (sum of areas) ----
@@ -6238,10 +7356,19 @@ if __name__ == "__main__":
                     cc = ws.cell(row=r, column=j, value=(total_area / lane_intensity) if lane_intensity else None)
                     cc.number_format = '0.00%'; cc.font = total_font; cc.fill = total_fill; cc.border = box; j += 1
                     cc = ws.cell(row=r, column=j)
+                    _tq = None
                     if is_std_mode and quantities:
-                        try: cc.value = float(f"{sum(float(x) for x in quantities):.3f}")
+                        try:
+                            _tq = sum(float(x) for x in quantities)
+                            cc.value = float(f"{_tq:.3f}")
                         except (ValueError, TypeError): pass
                     cc.font = total_font; cc.fill = total_fill; cc.border = box
+                    if conc_on:
+                        j += 1
+                        cc = ws.cell(row=r, column=j)
+                        cv = concentration_value(_tq, conc, lane_id) if _tq is not None else None
+                        cc.value = float(f"{cv:.4g}") if cv is not None else None
+                        cc.font = total_font; cc.fill = total_fill; cc.border = box
                     r += 1
                     # ---- Whole-lane row ----
                     j = 1
@@ -6253,6 +7380,8 @@ if __name__ == "__main__":
                     cc = ws.cell(row=r, column=j); cc.fill = total_fill; cc.border = box; j += 1
                     cc = ws.cell(row=r, column=j, value=1.0 if lane_intensity else None); cc.number_format = '0.00%'; cc.font = total_font; cc.fill = total_fill; cc.border = box; j += 1
                     cc = ws.cell(row=r, column=j); cc.fill = total_fill; cc.border = box
+                    if conc_on:
+                        cc = ws.cell(row=r, column=j + 1); cc.fill = total_fill; cc.border = box
                     return r + 1
 
                 workbook = openpyxl.Workbook()
@@ -6263,7 +7392,7 @@ if __name__ == "__main__":
                 if lane_ids:
                     ws_sum = workbook.create_sheet("Summary")
                     ws_sum.cell(row=1, column=1, value="Summary — All Lanes & Bands").font = title_font
-                    set_widths(ws_sum, [12, 12, 16, 12, 12, 16])
+                    set_widths(ws_sum, [12, 12, 16, 12, 12, 16] + ([20] if conc_on else []))
 
                     row = 3
                     grand_total_area = 0.0
@@ -6310,7 +7439,7 @@ if __name__ == "__main__":
                     write_band_table(ws, table_top,
                                      results_data_for_export[lid].get('areas', []),
                                      results_data_for_export[lid].get('quantities', []),
-                                     with_lane_col=False,
+                                     with_lane_col=False, lane_id=lid,
                                      lane_intensity=self._lane_intensity_of(results_data_for_export[lid]))
 
                 # ================= STANDARD CURVE SHEET =================
@@ -6328,23 +7457,53 @@ if __name__ == "__main__":
                         except (ValueError, TypeError):
                             pass
 
+                # ================= CONCENTRATION SETTINGS SHEET =================
+                if conc_on and lane_ids:
+                    ws_c = workbook.create_sheet("Concentration Settings")
+                    ws_c.cell(row=1, column=1, value="Concentration settings").font = title_font
+                    set_widths(ws_c, [30, 18, 14, 14, 16, 18])
+                    info = [("Quantity unit (standards)", conc['qty_unit']),
+                            ("Concentration unit", conc['conc_unit']),
+                            ("Volume loaded per well (µL)", conc['volume_ul']),
+                            ("Loading buffer : sample", f"{conc['buffer_parts']:g} : {conc['sample_parts']:g}"),
+                            ("Sample pre-dilution (×)", conc['dilution']),
+                            ("Formula", "Concentration = Quantity ÷ (volume loaded × sample parts ÷ "
+                                        "(buffer parts + sample parts)) × pre-dilution")]
+                    for i_, (k_, v_) in enumerate(info, start=3):
+                        ws_c.cell(row=i_, column=1, value=k_).font = total_font
+                        ws_c.cell(row=i_, column=2, value=v_)
+                    r_ = 3 + len(info) + 1
+                    for j_, h_ in enumerate(("Lane", "Volume loaded (µL)", "Buffer parts", "Sample parts",
+                                             "Pre-dilution (×)", "Sample in well (µL)"), start=1):
+                        c_ = ws_c.cell(row=r_, column=j_, value=h_)
+                        c_.font = header_font; c_.fill = header_fill; c_.border = box; c_.alignment = center
+                    for lid in lane_ids:
+                        r_ += 1
+                        p_ = concentration_lane_params(conc, lid)
+                        for j_, v_ in enumerate((f"Lane {lid}", p_['volume_ul'], p_['buffer_parts'],
+                                                 p_['sample_parts'], p_['dilution'],
+                                                 round(concentration_sample_volume_ul(p_) or 0.0, 4)), start=1):
+                            c_ = ws_c.cell(row=r_, column=j_, value=v_); c_.border = box
+
                 # ================= BAND COMPARISONS SHEET =================
                 if band_comparisons:
                     ws_cmp = workbook.create_sheet("Band Comparisons")
                     ws_cmp.cell(row=1, column=1, value="Band Comparisons").font = title_font
                     set_widths(ws_cmp, [10, 10, 10, 10, 16, 16, 12, 16, 18, 12])
                     row = 3
+                    _cmp_conc = conc if (conc and conc.get('enabled')) else (conc or None)
                     for m_label, m_key in BandComparisonDialog.MEASURES:
-                        if m_key == 'quantity' and not has_quantities:
+                        if not BandComparisonDialog.measure_available(m_key, has_quantities, _cmp_conc):
                             continue
+                        m_label = BandComparisonDialog.measure_label(m_label, m_key, _cmp_conc)
                         ws_cmp.cell(row=row, column=1, value=f"Compared by: {m_label}").font = total_font
                         row += 1
                         for j, h in enumerate(BandComparisonDialog.COLUMNS, start=1):
                             c = ws_cmp.cell(row=row, column=j, value=h)
                             c.font = header_font; c.fill = header_fill; c.border = box; c.alignment = center
                         row += 1
-                        value_fn = (lambda lid, bi, ms, _rd=results_data_for_export:
-                                    BandComparisonDialog.band_value(_rd, lid, bi, ms))
+                        value_fn = (lambda lid, bi, ms, _rd=results_data_for_export, _c=_cmp_conc:
+                                    BandComparisonDialog.band_value(_rd, lid, bi, ms, _c))
                         is_pct = m_key in ('band_pct', 'lane_pct')
                         for comp in band_comparisons:
                             la, ba, lb, bb = comp
@@ -6414,7 +7573,8 @@ if __name__ == "__main__":
                     lane_pil_images=self.current_lane_pil_images,
                     analysis_settings=analysis_settings, model_name=model_name,
                     gel_qimage=gel_qimage, source_image_name=self.source_image_name_current,
-                    timestamp=datetime.datetime.now().isoformat())
+                    timestamp=datetime.datetime.now().isoformat(),
+                    conc_settings=self.current_conc_settings)
 
             def _compute_standard_fit(self, standard_dictionary, model_name):
                 """Fit the standard curve and return a dict describing the fit, or None.
@@ -6438,7 +7598,8 @@ if __name__ == "__main__":
             def _export_to_pdf_generic(self, results_data_for_export, analysis_name="Analysis_Results",
                                        standard_dict_for_export=None, is_multi_lane_data=False,
                                        lane_pil_images=None, analysis_settings=None, model_name="Linear",
-                                       gel_qimage=None, source_image_name="Unknown", timestamp=None):
+                                       gel_qimage=None, source_image_name="Unknown", timestamp=None,
+                                       conc_settings=None):
                 """Generate a complete, non-editable PDF report of an analysis.
 
                 The report bundles every detail needed to replicate the result: acquisition
@@ -6458,16 +7619,26 @@ if __name__ == "__main__":
                 ts_file = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
                 default_filename = f"Report_{ts_file}_{safe_name}"
                 file_path, _ = QFileDialog.getSaveFileName(
-                    self, "Save PDF Report", f"{default_filename}.pdf",
+                    self, "Save PDF Report", gba_dialog_path(f"{default_filename}.pdf"),
                     "PDF Files (*.pdf)", options=QFileDialog.Options())
                 if not file_path:
                     return
+                gba_remember_dir(file_path)
 
                 lane_ids = [lid for lid in sorted(results_data_for_export.keys())
                             if results_data_for_export.get(lid, {}).get('areas')]
                 has_quantities = any(results_data_for_export[lid].get('quantities') for lid in lane_ids)
                 is_std_mode = bool(standard_dict_for_export) or has_quantities
+                conc = normalize_concentration_settings(conc_settings)
+                conc_on = bool(conc.get('enabled')) and is_std_mode
+                qty_label = f"Quantity ({conc['qty_unit']})"
+                conc_label = f"Conc. ({conc['conc_unit']})"
 
+                def _conc_cell(q, lid):
+                    try:
+                        return fmt_concentration(concentration_value(q, conc, lid))
+                    except Exception:
+                        return ""
                 # Pretty timestamp
                 ts_display = "N/A"
                 if timestamp:
@@ -6882,6 +8053,10 @@ if __name__ == "__main__":
                             ("Lanes analyzed", str(len(lane_ids))),
                             ("Quantification", "Standard-curve mode" if is_std_mode else "Relative (% area) only"),
                             ("Regression model", str(model_name) if is_std_mode else "N/A"),
+                            ("Protein concentration",
+                             (f"On, in {conc['conc_unit']} (quantities in {conc['qty_unit']}); see the "
+                              f"Protein concentration page" if conc_on else
+                              ("On, but no standard curve: not computed" if conc.get('enabled') else "Off"))),
                         ]
                         fig.text(MARGIN_L, 0.925, "Analysis metadata", fontsize=12, fontweight="bold")
                         _h_meta = _table_h(len(meta_lines))
@@ -7361,6 +8536,64 @@ if __name__ == "__main__":
                                      fontweight="bold", ha="center")
                             _finish_page(fig, pdf)
 
+                        # =============== PROTEIN CONCENTRATION PAGE ===============
+                        if conc_on and lane_ids:
+                            fig = plt.figure(figsize=A4)
+                            fig.suptitle("Protein concentration — sample loading",
+                                         fontsize=14, fontweight="bold", y=0.97)
+                            _y_c = _para(
+                                fig, MARGIN_L, 0.92,
+                                "The concentration of the protein in each original sample is "
+                                "calculated from the band quantity read off the standard curve:\n"
+                                "   sample in the well = volume loaded × sample parts ÷ (buffer parts + sample parts)\n"
+                                "   concentration = quantity ÷ sample in the well × pre-dilution\n"
+                                f"Quantities are in {conc['qty_unit']} (the unit the standards were "
+                                f"entered in); concentrations are in {conc['conc_unit']}.",
+                                9, justify=False)
+                            c_rows = [["Volume loaded per well", f"{conc['volume_ul']:g} µL"],
+                                      ["Loading buffer : sample", f"{conc['buffer_parts']:g} : {conc['sample_parts']:g}"],
+                                      ["Sample pre-dilution", f"{conc['dilution']:g} ×"],
+                                      ["Per-lane values", (f"Yes ({len(conc['per_lane'])} lane(s) differ)"
+                                                           if conc['per_lane_enabled'] and conc['per_lane'] else "No — all lanes use the values above")]]
+                            _y_top = (_y_c if isinstance(_y_c, (int, float)) else 0.80) - 0.03
+                            _h_c = _table_h(len(c_rows))
+                            ax_c = fig.add_axes([MARGIN_L, _y_top - _h_c, CONTENT_W, _h_c])
+                            _add_table(ax_c, ["Setting", "Value"], c_rows,
+                                       col_widths=[0.5, 0.5], font_size=9)
+                            l_cols = ["Lane", "Volume loaded (µL)", "Buffer : sample", "Pre-dilution (×)",
+                                      "Sample in well (µL)", f"All bands ({conc['conc_unit']})"]
+                            l_rows = []
+                            for lid in lane_ids:
+                                p_ = concentration_lane_params(conc, lid)
+                                qs = results_data_for_export[lid].get('quantities', []) or []
+                                try:
+                                    tq = sum(float(x) for x in qs) if qs else None
+                                except (TypeError, ValueError):
+                                    tq = None
+                                l_rows.append([str(lid), f"{p_['volume_ul']:g}",
+                                               f"{p_['buffer_parts']:g} : {p_['sample_parts']:g}",
+                                               f"{p_['dilution']:g}",
+                                               f"{(concentration_sample_volume_ul(p_) or 0.0):.3g}",
+                                               _conc_cell(tq, lid) if tq is not None else ""])
+                            _y_l = _y_top - _h_c - 0.05
+                            fig.text(MARGIN_L, _y_l + 0.012, "Per-lane loading", fontsize=11, fontweight="bold")
+                            max_rows_c = 4
+                            while max_rows_c < len(l_rows) and _table_h(max_rows_c + 1) <= _y_l - 0.08:
+                                max_rows_c += 1
+                            for start in range(0, len(l_rows), max(1, max_rows_c)):
+                                chunk = l_rows[start:start + max(1, max_rows_c)]
+                                if start > 0:
+                                    _finish_page(fig, pdf)
+                                    fig = plt.figure(figsize=A4)
+                                    fig.suptitle("Protein concentration — sample loading (cont.)",
+                                                 fontsize=14, fontweight="bold", y=0.97)
+                                    _y_l = 0.92
+                                _h_l = min(_y_l - 0.08, _table_h(len(chunk)))
+                                ax_l = fig.add_axes([MARGIN_L, _y_l - _h_l, CONTENT_W, _h_l])
+                                _add_table(ax_l, l_cols, chunk,
+                                           col_widths=[1.0 / len(l_cols)] * len(l_cols), font_size=8)
+                            _finish_page(fig, pdf)
+
                         # =============== SUMMARY TABLE PAGE ===============
                         if lane_ids:
                             fig = plt.figure(figsize=A4)
@@ -7368,7 +8601,9 @@ if __name__ == "__main__":
                                          fontweight="bold", y=0.97)
                             col_labels = ["Lane", "Band", "Band intensity", "Band %", "Lane %"]
                             if is_std_mode:
-                                col_labels.append("Quantity")
+                                col_labels.append(qty_label)
+                            if conc_on:
+                                col_labels.append(conc_label)
                             # Only add the Clipping column when something is actually saturated,
                             # so clean analyses keep the compact original table.
                             show_clip_col = total_saturated_bands > 0
@@ -7392,15 +8627,26 @@ if __name__ == "__main__":
                                             try: qv = f"{float(qtys[i]):.3f}"
                                             except (ValueError, TypeError): qv = str(qtys[i])
                                         row.append(qv)
+                                    if conc_on:
+                                        row.append(_conc_cell(qtys[i], lid) if qtys and i < len(qtys) else "")
                                     if show_clip_col:
                                         row.append(f"{sat_frac.get(i, 0.0)*100:.0f}% clipped"
                                                    if i in sat_idx else "")
                                     summary_rows.append(row)
                                     summary_flags.append(i in sat_idx)
-                                _pad = [""] * (int(is_std_mode) + int(show_clip_col))
-                                summary_rows.append([f"Lane {lid}", "All bands", f"{total:.3f}",
-                                                     "100.00%" if total else "",
-                                                     TableWindow._fmt_pct(total, lane_int)] + _pad)
+                                _pad = [""] * (int(is_std_mode) + int(conc_on) + int(show_clip_col))
+                                _all = [f"Lane {lid}", "All bands", f"{total:.3f}",
+                                        "100.00%" if total else "",
+                                        TableWindow._fmt_pct(total, lane_int)]
+                                if is_std_mode:
+                                    try: _tq = sum(float(x) for x in qtys) if qtys else None
+                                    except (TypeError, ValueError): _tq = None
+                                    _all.append(f"{_tq:.3f}" if _tq is not None else "")
+                                    if conc_on:
+                                        _all.append(_conc_cell(_tq, lid) if _tq is not None else "")
+                                if show_clip_col:
+                                    _all.append("")
+                                summary_rows.append(_all)
                                 summary_flags.append(False)
                                 summary_rows.append([f"Lane {lid}", "Whole lane",
                                                      f"{lane_int:.3f}" if lane_int is not None else "—",
@@ -7486,7 +8732,9 @@ if __name__ == "__main__":
                             col_labels = ["Band", "Band intensity", "Band %", "Lane %"]
                             lane_int = TableWindow._lane_intensity_of(results_data_for_export[lid])
                             if is_std_mode:
-                                col_labels.append("Quantity")
+                                col_labels.append(qty_label)
+                            if conc_on:
+                                col_labels.append(conc_label)
                             if show_bounds_col:
                                 col_labels.append("Band range (px)")
                             if show_clip_col:
@@ -7505,6 +8753,8 @@ if __name__ == "__main__":
                                         try: qv = f"{float(qtys[i]):.3f}"
                                         except (ValueError, TypeError): qv = str(qtys[i])
                                     row.append(qv)
+                                if conc_on:
+                                    row.append(_conc_cell(qtys[i], lid) if qtys and i < len(qtys) else "")
                                 if show_bounds_col:
                                     _d = details[i] if i < len(details) and isinstance(details[i], dict) else {}
                                     _rs, _re = int(_d.get('region_start', -1)), int(_d.get('region_end', -1))
@@ -7521,10 +8771,18 @@ if __name__ == "__main__":
                                         row.append("")
                                 rows.append(row)
                                 row_flags.append(i in lane_sat_idx or i in lane_fit)
-                            _pad = [""] * (int(is_std_mode) + int(show_bounds_col)
+                            _pad = [""] * (int(is_std_mode) + int(conc_on) + int(show_bounds_col)
                                            + int(show_clip_col) + int(show_fit_col))
-                            rows.append(["All bands", f"{total:.3f}", "100.00%" if total else "",
-                                         TableWindow._fmt_pct(total, lane_int)] + _pad)
+                            _all = ["All bands", f"{total:.3f}", "100.00%" if total else "",
+                                    TableWindow._fmt_pct(total, lane_int)]
+                            if is_std_mode:
+                                try: _tq = sum(float(x) for x in qtys) if qtys else None
+                                except (TypeError, ValueError): _tq = None
+                                _all.append(f"{_tq:.3f}" if _tq is not None else "")
+                                if conc_on:
+                                    _all.append(_conc_cell(_tq, lid) if _tq is not None else "")
+                            _all += [""] * (int(show_bounds_col) + int(show_clip_col) + int(show_fit_col))
+                            rows.append(_all)
                             row_flags.append(False)
                             rows.append(["Whole lane",
                                          f"{lane_int:.3f}" if lane_int is not None else "—",
@@ -7933,6 +9191,35 @@ if __name__ == "__main__":
                 )
                 font = profile_method_label.font(); font.setBold(True); profile_method_label.setFont(font)
                 global_settings_layout.addWidget(profile_method_label, 4, 1, 1, 2)
+
+                # v9.9.4: Set as Standard -- the lane on screen becomes a quantity standard
+                # (its Total intensity = the sum of its band areas, the same number "Analyze
+                # as Standard" stores). Kept in the dialog until OK, so Cancel discards it,
+                # and re-read at OK so later band edits on that lane are included.
+                self._dialog_standards = {}          # lane id -> known amount
+                self._dialog_std_remove_keys = set() # amounts already on the curve to drop at OK
+                self._standard_row_label = QLabel("Standard:")
+                global_settings_layout.addWidget(self._standard_row_label, 5, 0)
+                _std_row = QHBoxLayout(); _std_row.setContentsMargins(0, 0, 0, 0)
+                self.set_standard_button = QPushButton("Set as Standard\u2026")
+                self.set_standard_button.setToolTip(
+                    "Use this lane as a quantity standard: enter its known amount and the lane's "
+                    "Total intensity (the sum of its band areas) is added to the standard curve "
+                    "when you click OK.\nEnter 0 to remove this lane from the standards.")
+                self.set_standard_button.clicked.connect(self._on_set_as_standard)
+                self.clear_standard_button = QPushButton("Clear Standard")
+                self.clear_standard_button.setToolTip(
+                    "Remove this lane from the standards (a lane set here, or one already on the "
+                    "standard curve). Applied when you click OK.")
+                self.clear_standard_button.clicked.connect(self._on_clear_standard)
+                self.clear_standard_button.setEnabled(False)
+                self.standard_status_label = QLabel("")
+                self.standard_status_label.setWordWrap(True)
+                _std_row.addWidget(self.set_standard_button)
+                _std_row.addWidget(self.clear_standard_button)
+                _std_row.addWidget(self.standard_status_label, 1)
+                _std_wrap = QWidget(); _std_wrap.setLayout(_std_row)
+                global_settings_layout.addWidget(_std_wrap, 5, 1, 1, 2)
                 global_settings_layout.addWidget(QLabel("Area Method:"), 2, 0)
 
                 self.method_combobox = QComboBox()
@@ -8039,6 +9326,7 @@ if __name__ == "__main__":
                 self.invert_display_button.setToolTip("Flip dark-on-light vs light-on-dark. Use whichever makes bands appear as upward peaks.")
                 self.invert_display_button.setCheckable(True)
                 self.invert_display_button.toggled.connect(self._toggle_inversion_display)
+                self.invert_display_button.clicked.connect(self._remember_user_polarity)
                 self.invert_display_button.setChecked(self.is_inverted)
                 manual_actions_layout.addWidget(self.add_peak_manually_button)
                 manual_actions_layout.addWidget(self.delete_selected_peak_button)
@@ -8310,6 +9598,15 @@ if __name__ == "__main__":
             def _toggle_inversion_display(self, checked):
                 self.is_inverted = checked
                 self.regenerate_profile_and_detect()
+
+            def _remember_user_polarity(self, checked):
+                # A CLICK (never a programmatic setChecked) is the user's own choice for this
+                # image: the next densitometry run keeps it instead of re-deciding it.
+                try:
+                    if self.parent_app is not None:
+                        self.parent_app._dens_polarity_user = bool(checked)
+                except Exception:
+                    pass
 
             def _on_method_changed(self):
                 self.update_rb_controls_enabled_state()
@@ -8857,7 +10154,7 @@ if __name__ == "__main__":
                     worst = max((s['frac'] for s in sat if s.get('saturated')), default=0.0)
                     parts.append(f"⚠ {n_sat} saturated band{'s' if n_sat != 1 else ''} "
                                  f"(up to {worst * 100:.0f}% clipped) — areas underestimated")
-                    self.quality_label.setStyleSheet("color:#b30000; font-weight:bold;")
+                    self.quality_label.setStyleSheet(f"color:{_hint_color('error')}; font-weight:bold;")
                 else:
                     self.quality_label.setStyleSheet("")
 
@@ -9639,9 +10936,171 @@ if __name__ == "__main__":
                 self._recalculate_all_regions()
                 self.update_plot()
 
+            # ---- v9.9.4: Set as Standard ------------------------------------------------
+            def set_standard_option_visible(self, visible):
+                """Hidden where it makes no sense (a dialog that already IS a standard, the
+                ladder dialog)."""
+                for w in (getattr(self, 'set_standard_button', None),
+                          getattr(self, 'clear_standard_button', None),
+                          getattr(self, 'standard_status_label', None),
+                          getattr(self, '_standard_row_label', None)):
+                    if w is not None:
+                        w.setVisible(bool(visible))
+                if not visible:
+                    self._dialog_standards = {}
+                    self._dialog_std_remove_keys = set()
+
+            def _current_lane_total_intensity(self):
+                try:
+                    return float(sum(float(i.get('area', 0.0) or 0.0)
+                                     for i in (self.get_final_peak_info() or [])))
+                except Exception:
+                    log_traceback()
+                    return 0.0
+
+            def _update_standard_status(self):
+                lab = getattr(self, 'standard_status_label', None)
+                if lab is None:
+                    return
+                lid = getattr(self, 'current_lane_id', None)
+                q = self._dialog_standards.get(lid)
+                on_curve = self._lane_curve_standard_key()
+                btn = getattr(self, 'clear_standard_button', None)
+                if btn is not None:
+                    btn.setEnabled(q is not None or on_curve is not None)
+                if q is None:
+                    if on_curve is not None:
+                        lab.setText(f"<b>Standard: {on_curve:g}</b> (already on the standard curve)")
+                        return
+                    others = len(self._dialog_standards)
+                    removed = len(getattr(self, '_dialog_std_remove_keys', ()) or ())
+                    parts = []
+                    if others:
+                        parts.append(f"{others} lane{'s' if others != 1 else ''} set as standard")
+                    if removed:
+                        parts.append(f"{removed} standard{'s' if removed != 1 else ''} cleared "
+                                     f"(removed when you click OK)")
+                    lab.setText("; ".join(parts))
+                    return
+                _tot = float(getattr(self, '_plot_total_area', 0.0) or 0.0) \
+                    if len(self.peaks) else 0.0
+                lab.setText(f"<b>Standard: {q:g}</b> (Total intensity "
+                            f"{format_intensity_value(_tot)}"
+                            f"; added when you click OK)")
+
+            def _lane_curve_standard_key(self):
+                """Amount under which the lane on screen is ALREADY on the app's standard curve
+                (its Total intensity equals a stored standard area), or None. Ignores entries
+                already cleared in this dialog."""
+                app = getattr(self, 'parent_app', None)
+                d = getattr(app, 'quantities_peak_area_dict', None) if app is not None else None
+                _pk = getattr(self, 'peaks', None)
+                if not d or _pk is None or len(_pk) == 0:      # peaks is a numpy array
+                    return None
+                try:
+                    # The total update_plot just integrated (cheap; this runs on every plot
+                    # refresh), else integrate once.
+                    total = 0.0
+                    if getattr(self, '_plot_total_area_lane', object()) == getattr(self, 'current_lane_id', None):
+                        total = float(getattr(self, '_plot_total_area', 0.0) or 0.0)
+                    if total <= 0:
+                        total = self._current_lane_total_intensity()
+                    if total <= 0:
+                        return None
+                    tol = 1e-6 * max(1.0, abs(total))
+                    for k, v in d.items():
+                        if float(k) in self._dialog_std_remove_keys:
+                            continue
+                        if abs(float(v) - total) <= tol:
+                            return float(k)
+                except Exception:
+                    log_traceback()
+                return None
+
+            def _on_clear_standard(self):
+                lid = getattr(self, 'current_lane_id', None)
+                if lid is None:
+                    return
+                self._dialog_standards.pop(lid, None)
+                k = self._lane_curve_standard_key()
+                if k is not None:
+                    self._dialog_std_remove_keys.add(float(k))
+                self._update_standard_status()
+
+            def _on_set_as_standard(self):
+                lid = getattr(self, 'current_lane_id', None)
+                if lid is None:
+                    return
+                if lid in getattr(self, 'mwm_lane_ids', set()):
+                    QMessageBox.information(self, "Set as Standard",
+                                            "This lane is a molecular-weight ladder and cannot be a quantity standard.")
+                    return
+                if not len(self.peaks):
+                    QMessageBox.information(self, "Set as Standard",
+                                            "No bands are detected in this lane, so it has no intensity to use. "
+                                            "Detect or add the band first.")
+                    return
+                total = self._current_lane_total_intensity()
+                lane_txt = f"Lane {lid}" if len(self.lanes_data) > 1 else "this lane"
+                q, ok = QInputDialog.getDouble(
+                    self, "Set as Standard",
+                    f"Known amount in {lane_txt}\n(Total intensity {format_intensity_value(total)}; "
+                    f"0 removes it from the standards):",
+                    float(self._dialog_standards.get(lid, 0.0)), 0.0, 1e12, 4)
+                if not ok:
+                    return
+                if q <= 0:
+                    self._dialog_standards.pop(lid, None)
+                else:
+                    self._dialog_standards[lid] = float(q)
+                self._update_standard_status()
+
+            def _commit_dialog_standards(self):
+                """Write the lanes set as standards into the app's standard curve, each with the
+                lane's FINAL Total intensity (after every edit made in the dialog)."""
+                app = self.parent_app
+                removals = set(getattr(self, '_dialog_std_remove_keys', ()) or ())
+                if (not self._dialog_standards and not removals) or app is None or \
+                        not hasattr(app, 'quantities_peak_area_dict'):
+                    return
+                try:
+                    for k in list(app.quantities_peak_area_dict.keys()):
+                        if float(k) in removals:
+                            app.quantities_peak_area_dict.pop(k, None)
+                    if len(self.lanes_data) > 1:
+                        info = self.get_all_lanes_peak_info() or {}
+                    else:
+                        info = {self.lanes_data[0]['id']: self.get_final_peak_info() or []}
+                    added = []
+                    for lid, q in self._dialog_standards.items():
+                        lane_info = info.get(lid) or []
+                        total = float(sum(float(i.get('area', 0.0) or 0.0) for i in lane_info))
+                        if total > 0:
+                            app.quantities_peak_area_dict[float(q)] = total
+                            added.append((lid, q, total))
+                    if not added and not removals:
+                        return
+                    d = app.quantities_peak_area_dict
+                    try:
+                        app.standard_protein_values.setText(", ".join(f"{k:.2f}" for k in d.keys()))
+                        app.standard_protein_areas_text.setText(", ".join(f"{v:.3f}" for v in d.values()))
+                    except Exception:
+                        pass
+                    for fn, kw in (('_requantify_loaded_results', {'only_existing': False}),
+                                   ('_refresh_sample_results_text', {}),
+                                   ('_sync_table_window_standards', {})):
+                        try:
+                            getattr(app, fn)(**kw)
+                        except Exception:
+                            log_traceback()
+                    self.standards_added = added
+                except Exception:
+                    log_traceback()
+
             def accept_and_close(self):
                 self._save_current_lane_state()
                 self._propagate_settings_to_all_lanes(recompute=True)
+                self._commit_dialog_standards()
                 self._final_settings = {
                     'rolling_ball_radius': self.rolling_ball_radius,
                     'denoise_sigma': self.denoise_sigma,
@@ -9985,6 +11444,7 @@ if __name__ == "__main__":
                 self._load_lane_state(new_lane_id)
                 self._update_gui_controls_from_loaded_state()
                 self._refresh_mwm_picker()
+                self._update_standard_status()
                 self.ax.cla()
                 self.ax_image.cla()
                 self.background_blit = None
@@ -10655,6 +12115,7 @@ if __name__ == "__main__":
                 # (Auto Gel preview), so the numbers can never differ between paths.
                 global_sl_baseline, total_area = self._integrate_band_areas()
                 self._plot_total_area = float(total_area)
+                self._plot_total_area_lane = getattr(self, 'current_lane_id', None)
 
                 profile_range_plot = np.ptp(profile_for_display) if np.ptp(profile_for_display) > 0 else 1.0
                 max_y_for_plot_limit = np.max(profile_for_display) if len(profile_for_display) > 0 else 1.0
@@ -10906,6 +12367,8 @@ if __name__ == "__main__":
                 if _tot > 0 and len(self.peaks):
                     _title += f"  \u2014  Total intensity: {format_intensity_value(_tot)}"
                 self.ax.set_title(_title, fontsize=_fs(10), weight='bold')
+                if getattr(self, 'standard_status_label', None) is not None:
+                    self._update_standard_status()
                 self.ax.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
 
                 if len(profile_to_plot_and_calc) > 1:
@@ -12929,7 +14392,12 @@ if __name__ == "__main__":
                     
                     for i, lane_def in enumerate(self.app_instance.multi_lane_definitions):
                         is_selected_this_lane = (self.app_instance.current_selection_mode in ["select_for_move", "dragging_shape", "resizing_corner", "skewing_edge"] and self.app_instance.moving_multi_lane_index == i)
-                        pen_color = Qt.magenta if is_selected_this_lane else Qt.darkYellow
+                        # In Move/Resize the boxes turn red: they are not Move/Resize objects
+                        # (Analysis tab ▸ Move/Resize/Delete Area moves them).
+                        _in_mr = self.app_instance.current_selection_mode in (
+                            "select_custom_item", "dragging_custom_item", "resizing_custom_item")
+                        pen_color = (Qt.magenta if is_selected_this_lane
+                                     else (Qt.red if _in_mr else Qt.darkYellow))
                         pen_width_multilane = max(0.5, (2.0 if is_selected_this_lane else 1.0) / self.zoom_level)
                         pen_defined_lane = QPen(pen_color, pen_width_multilane, Qt.SolidLine); painter.setPen(pen_defined_lane)
                         center_point, corners = QPointF(), []
@@ -13642,6 +15110,43 @@ if __name__ == "__main__":
             def minimumSizeHint(self):
                 return QSize(120, 80)
 
+
+        class _DisabledTipFilter(QObject):
+            """Gives a widget two tooltips: its normal one, and one that says WHY it is greyed
+            out and how to turn it on. The tooltip is swapped whenever the widget is enabled or
+            disabled, wherever that happens. Qt still shows tooltips on disabled widgets."""
+
+            @classmethod
+            def install(cls, widget, disabled_tip, enabled_tip=None):
+                if widget is None:
+                    return
+                if enabled_tip is None:
+                    enabled_tip = widget.toolTip()
+                widget.setProperty("gba_tip_on", enabled_tip or "")
+                widget.setProperty("gba_tip_off", disabled_tip or "")
+                f = getattr(widget, '_gba_tip_filter', None)
+                if f is None:
+                    f = cls(widget)
+                    widget.installEventFilter(f)
+                    widget._gba_tip_filter = f
+                cls.refresh(widget)
+
+            @staticmethod
+            def refresh(widget):
+                try:
+                    on = widget.property("gba_tip_on") or ""
+                    off = widget.property("gba_tip_off") or ""
+                    widget.setToolTip(on if widget.isEnabled() else (off or on))
+                except Exception:
+                    pass
+
+            def eventFilter(self, obj, event):
+                try:
+                    if event.type() == QEvent.EnabledChange:
+                        self.refresh(obj)
+                except Exception:
+                    pass
+                return False
 
         class AutoGelAnalysisDialog(ManagedDialog):
             """
@@ -14792,7 +16297,7 @@ if __name__ == "__main__":
                 self._step_label.setText("Step 3 — Lane Detection")
                 if hasattr(self, '_p2_next_btn'):
                     self._p2_next_btn.setText(
-                        "Accept Lanes & Label  →" if self._do_markers else "Run Analysis  →")
+                        "Accept Lanes && Label  →" if self._do_markers else "Run Analysis  →")
                 self._stack.setCurrentIndex(2)
                 self._run_lane_detection()
 
@@ -14936,6 +16441,41 @@ if __name__ == "__main__":
                     rs_row.addWidget(b_)
                 g.addWidget(_rs_box, 6, 0, 1, 2)
 
+                # Why some settings are greyed out (or not used) and how to turn them on.
+                self._p1_hint_lbl = QLabel("")
+                self._p1_hint_lbl.setWordWrap(True)
+                self._p1_hint_lbl.setVisible(False)
+                g.addWidget(self._p1_hint_lbl, 7, 0, 1, 2)
+                self._p1_del_btn.setToolTip("Delete the selected lane (Delete / Backspace key).")
+                _DisabledTipFilter.install(
+                    self._p1_del_btn,
+                    "Greyed out: no lane is selected.\n"
+                    "Click a lane on the gel preview or on the intensity plot to select it, "
+                    "then delete it here or with the Delete / Backspace key.")
+                _DisabledTipFilter.install(
+                    self._p1_reset_shape_btn,
+                    "Greyed out: the selected lane has not been reshaped (or no lane is selected).\n"
+                    "Select a lane and drag its corner or edge handles; this button then turns it "
+                    "back into a full-height upright lane.")
+                _target_off = ("Greyed out: Target Lanes is set to a number, so exactly that many "
+                               "lanes are fitted and this setting is not used.\n"
+                               "To turn it on, set Target Lanes to Auto (0).")
+                for _w in (self._p1_sl_pr, self._p1_lbl_pr, self._p1_sl_ht, self._p1_lbl_ht,
+                           self._p1_sl_d, self._p1_lbl_d):
+                    _DisabledTipFilter.install(
+                        _w, _target_off,
+                        "Peak detection on the intensity plot. Moving this slider makes the "
+                        "lanes come from the plot peaks (Whole gel is switched off).")
+                _DisabledTipFilter.install(
+                    self._p1_comb_cb,
+                    "Greyed out: Target Lanes is set to a number, so the lanes are fitted and "
+                    "the wells are not used.\nTo turn it on, set Target Lanes to Auto (0).")
+                if int(getattr(self, '_lane_target', 0) or 0) >= 1:   # e.g. preset by the AI
+                    for _w in (self._p1_sl_pr, self._p1_lbl_pr, self._p1_sl_ht, self._p1_lbl_ht,
+                               self._p1_sl_d, self._p1_lbl_d, self._p1_comb_cb):
+                        _w.setEnabled(False)
+                self._p1_update_hints()
+
                 g.setColumnStretch(1, 1)
                 layout.addWidget(ctrl)
 
@@ -15018,10 +16558,51 @@ if __name__ == "__main__":
                 auto = self._lane_target <= 0
                 for w in (getattr(self, '_p1_sl_pr', None), getattr(self, '_p1_lbl_pr', None),
                           getattr(self, '_p1_sl_ht', None), getattr(self, '_p1_lbl_ht', None),
-                          getattr(self, '_p1_sl_d', None), getattr(self, '_p1_lbl_d', None)):
+                          getattr(self, '_p1_sl_d', None), getattr(self, '_p1_lbl_d', None),
+                          getattr(self, '_p1_comb_cb', None)):
                     if w is not None:
                         w.setEnabled(auto)
+                self._p1_update_hints()
                 self._schedule_lane_detection()
+
+            def _p1_update_hints(self):
+                """The line under the lane-detection settings: says which settings are greyed out
+                or not used right now, why, and how to turn them on."""
+                lbl = getattr(self, '_p1_hint_lbl', None)
+                if lbl is None:
+                    return
+                n = int(getattr(self, '_lane_target', 0) or 0)
+                src = getattr(self, '_lane_source', None)
+                cb = getattr(self, '_p1_comb_cb', None)
+                whole = bool(cb is not None and cb.isChecked())
+                warn, text = False, ""
+                if n >= 1:
+                    warn = True
+                    text = (f"Min Prominence, Min Height, Min Spacing and Whole gel are greyed out: "
+                            f"Target Lanes is set to {n}, so exactly {n} lanes are fitted instead of "
+                            f"detected. To use them, set Target Lanes to Auto (0).")
+                elif whole and src == 'whole':
+                    text = ("Whole gel is on: the lanes come from the wells / gel body, so Min "
+                            "Prominence, Min Height and Min Spacing are not used. Moving one of "
+                            "these sliders switches Whole gel off and detects the lanes from the "
+                            "intensity-plot peaks.")
+                elif whole:
+                    warn = True
+                    text = ("Whole gel is ticked, but no wells or gel body were found (is the gel "
+                            "already cropped to its lanes?), so the lanes come from the "
+                            "intensity-plot peaks and the sliders. Untick Whole gel, or crop less "
+                            "tightly in Step 2 so the wells show.")
+                elif src == 'bands':
+                    text = ("The lanes were counted from the bands, so the sliders are not used "
+                            "yet. Move a slider to detect the lanes from the intensity-plot peaks, "
+                            "or set Target Lanes to the number of lanes.")
+                elif src in ('none', 'peaks') and not (getattr(self, '_lane_bounds', None) or []):
+                    warn = True
+                    text = ("No lanes found. Lower Min Prominence or Min Height, set Target Lanes "
+                            "to the number of lanes, or add lanes by hand with Add Lane.")
+                lbl.setText(text)
+                lbl.setVisible(bool(text))
+                lbl.setStyleSheet(f"color:{_hint_color('warn' if warn else 'info')}; font-style:italic;")
 
             def _fit_target_lanes(self, n):
                 """Lane bounds [[x0, x1], ...] for exactly `n` lanes.
@@ -15150,7 +16731,7 @@ if __name__ == "__main__":
                     "These apply to the top labels in the output. White padding auto-fits the "
                     "rotated labels so they never clip the border.")
                 style_note.setWordWrap(True)
-                style_note.setStyleSheet("color:#555; font-style:italic;")
+                style_note.setStyleSheet(f"color:{_hint_color('muted')}; font-style:italic;")
                 sg.addWidget(style_note, 3, 0, 1, 4)
                 sg.setColumnStretch(1, 1); sg.setColumnStretch(3, 1)
                 layout.addWidget(style_grp)
@@ -15224,6 +16805,12 @@ if __name__ == "__main__":
                 global_g.addWidget(self._p2_lbl_rb, 1, 0)
                 global_g.addWidget(self._p2_sl_rb,  1, 1)
                 global_g.addWidget(self._p2_auto_rb_chk, 1, 2)
+                _DisabledTipFilter.install(
+                    self._p2_sl_rb,
+                    "Greyed out: Auto is ticked, so the radius is chosen for each lane from its "
+                    "band widths.\nUntick Auto to set the radius yourself.",
+                    "Rolling-ball radius in pixels (larger than the widest band).")
+                self._p2_sl_rb.setEnabled(not self._band_auto_rb)
 
                 self._p2_lbl_pos = QLabel("Band Position:")
                 self._p2_pos_combo = QComboBox()
@@ -15322,7 +16909,7 @@ if __name__ == "__main__":
 
                 hint_lbl = QLabel("💡 Drag the green dashed fence lines in the profile to manually modify analysis integration widths.")
                 hint_lbl.setWordWrap(True)
-                hint_lbl.setStyleSheet("color:#666; font-size:10px; padding:2px;")
+                hint_lbl.setStyleSheet(f"color:{_hint_color('muted')}; font-size:10px; padding:2px;")
                 layout.addWidget(hint_lbl)
 
                 nav = QHBoxLayout()
@@ -15695,9 +17282,14 @@ if __name__ == "__main__":
             def _run_lane_detection(self):
                 H, W = self._gel_arr.shape[:2]
                 col_norm = self._compute_lane_profile()
+                self._lane_source = 'peaks'
                 if not (int(getattr(self, '_lane_target', 0) or 0) >= 1) and self._comb_lane_detection():
+                    self._lane_source = 'whole' if getattr(self, '_comb_result', None) else 'bands'
+                    self._p1_update_hints()
                     self._draw_phase1_figure(col_norm)
                     return
+                if int(getattr(self, '_lane_target', 0) or 0) >= 1:
+                    self._lane_source = 'target'
 
                 if np.ptp(col_norm) < 1e-9:
                     self._lane_peaks  = np.array([], dtype=int)
@@ -16196,6 +17788,7 @@ if __name__ == "__main__":
             def _draw_phase1_figure(self, col_norm):
                 """Update the lane figure. The gel image/axes are persistent (see
                 _p1_build_base); only the lane overlays and the profile curve are replaced."""
+                self._p1_update_hints()
                 self._last_col_norm = col_norm
                 try:
                     dsp, Hd, Wd = self._gel_display_array()
@@ -17431,6 +19024,21 @@ if __name__ == "__main__":
                         # would double-process / wash the image out).  Resetting AFTER the
                         # commit also re-derives the level-slider ranges from the gel's own
                         # bit depth, avoiding an 8-bit/16-bit mismatch.
+                        # With Settings ▸ Densitometry ▸ "Measure raw pixel data" (the default)
+                        # the gel was cut from the RAW pixels: only the inversion is baked in,
+                        # not Levels/Gamma, CLAHE, sharpening or the channel mixer. Those are
+                        # the user's display adjustments of the preview, so they are put back
+                        # after the reset — resetting them made the image jump back to how it
+                        # looked before they were made.
+                        _keep_display = None
+                        if bool(getattr(app, 'densitometry_raw_data', True)) \
+                                and getattr(app, 'adjustment_context', 'Main Image') == "Main Image":
+                            _keep_display = {
+                                'levels_gamma': dict(getattr(app, 'main_levels_gamma', {}) or {}),
+                                'channel_mixer': dict(getattr(app, 'channel_mixer_data', {}) or {}),
+                                'unsharp_mask': dict(getattr(app, 'unsharp_mask_data', {}) or {}),
+                                'clahe': dict(getattr(app, 'clahe_data', {}) or {}),
+                            }
                         app.main_image_is_inverted = False
                         app._finalize_permanent_transformation(gel_qimg)
                         app.main_image_is_inverted = False
@@ -17438,6 +19046,11 @@ if __name__ == "__main__":
                             app.reset_all_adjustments()
                         except Exception:
                             pass
+                        if _keep_display is not None:
+                            try:
+                                app._restore_display_adjustments(_keep_display)
+                            except Exception:
+                                log_traceback()
                 except Exception:
                     log_traceback()
 
@@ -17718,6 +19331,7 @@ if __name__ == "__main__":
                 # global Skew slider) commit as QUADS so they keep their trapezoid shape and
                 # remain editable corner-by-corner in the main view.
                 app.multi_lane_definitions = []
+                app._lane_definitions_replaced()
                 try:
                     new_img_w = float(app.image.width())
                     new_img_h = float(app.image.height())
@@ -18289,6 +19903,85 @@ if __name__ == "__main__":
             spans = [sp for sp in spans if sp[0] < nr and sp[1] < nc]
             return cells, fmt, spans
 
+        class _GridOutlineOverlay(QWidget):
+            """Draws the table's Outline in the Insert / Edit Table grid AROUND THE CELLS
+            (first row/column to last), in the chosen line color and width -- not around
+            the whole grid widget, whose empty area below / right of the cells is not part
+            of the table. A transparent, mouse-transparent child of the grid's viewport."""
+            def __init__(self, table):
+                super().__init__(table.viewport())
+                self._t = table
+                self.color = QColor('#000000')
+                self.line_w = 1
+                self.on = True
+                self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+                self.setAttribute(Qt.WA_NoSystemBackground, True)
+                self.setAutoFillBackground(False)
+                self.setFocusPolicy(Qt.NoFocus)
+                for sig in (table.horizontalHeader().sectionResized,
+                            table.verticalHeader().sectionResized,
+                            table.horizontalScrollBar().valueChanged,
+                            table.verticalScrollBar().valueChanged):
+                    sig.connect(self._later)
+                m = table.model()
+                for sig in (m.rowsInserted, m.rowsRemoved, m.columnsInserted, m.columnsRemoved,
+                            m.modelReset, m.layoutChanged):
+                    sig.connect(self._later)
+                table.viewport().installEventFilter(self)
+                self.sync()
+
+            def _later(self, *_a):
+                QTimer.singleShot(0, self.sync)
+
+            def eventFilter(self, obj, ev):
+                try:
+                    if ev.type() == QEvent.Resize:
+                        self._later()
+                except Exception:
+                    pass
+                return False
+
+            def sync(self):
+                try:
+                    self.setGeometry(self._t.viewport().rect())
+                    self.raise_()
+                    self.update()
+                except RuntimeError:
+                    pass          # grid already deleted
+
+            def paintEvent(self, _e):
+                try:
+                    t = self._t
+                    nr, nc = t.rowCount(), t.columnCount()
+                    if nr == 0 or nc == 0:
+                        return
+                    x0 = t.columnViewportPosition(0)
+                    x1 = t.columnViewportPosition(nc - 1) + t.columnWidth(nc - 1)
+                    y0 = t.rowViewportPosition(0)
+                    y1 = t.rowViewportPosition(nr - 1) + t.rowHeight(nr - 1)
+                    if not self.on:
+                        # Qt draws each cell's grid line on its own right / bottom pixel, so
+                        # the last column and last row still show an outer edge. Without an
+                        # Outline the table has inner lines only: paint those two edges over
+                        # in the cells' white "paper".
+                        if t.showGrid():
+                            p = QPainter(self)
+                            p.setPen(QPen(QColor('#FFFFFF'), 1))
+                            p.drawLine(QPointF(x1 - 0.5, y0), QPointF(x1 - 0.5, y1))
+                            p.drawLine(QPointF(x0, y1 - 0.5), QPointF(x1, y1 - 0.5))
+                            p.end()
+                        return
+                    w = float(max(1, self.line_w)); h = w / 2.0
+                    p = QPainter(self)
+                    pen = QPen(self.color, w); pen.setJoinStyle(Qt.MiterJoin)
+                    p.setPen(pen); p.setBrush(Qt.NoBrush)
+                    # the cell grid lines sit on each cell's last pixel row/column: put the
+                    # outline's outer edge on the cells' edge so the two meet cleanly
+                    p.drawRect(QRectF(x0 + h, y0 + h, max(0.0, x1 - x0 - w), max(0.0, y1 - y0 - w)))
+                    p.end()
+                except Exception:
+                    pass
+
         class TableEditorDialog(ManagedDialog):
             """Editor for an on-image table: a grid of cells you type or paste into, with
             font, alignment, line and column-width options. It only collects settings
@@ -18298,6 +19991,7 @@ if __name__ == "__main__":
             WIDTH_MODES = (("Fit the text", 'fit'),
                            ("Equal widths", 'equal'),
                            ("Snap to lanes (top labels)", 'lanes'),
+                           ("Snap to analysis boxes (densitometry)", 'boxes'),
                            ("Keep current size", 'keep'))
 
             def __init__(self, app, settings, is_new, parent=None):
@@ -18381,6 +20075,7 @@ if __name__ == "__main__":
                                      "Empty cells stay empty on the image.")
                 self.grid.setMinimumHeight(110)
                 self.grid.horizontalHeader().setDefaultSectionSize(70)
+                self._grid_outline = _GridOutlineOverlay(self.grid)
                 self.grid.itemSelectionChanged.connect(self._sync_style_buttons)
                 root.addWidget(self.grid, 3)
                 self._paste_shortcut = QShortcut(QKeySequence(QKeySequence.Paste), self.grid)
@@ -18467,16 +20162,18 @@ if __name__ == "__main__":
                     "How wide the columns are.\n• Fit the text — each column as wide as its "
                     "longest cell.\n• Equal widths — all as wide as the widest.\n• Snap to lanes — "
                     "each column is centered on a lane (the positions of the top labels), so the "
-                    "table lines up with the gel.\n• Keep current size — leave the size you "
+                    "table lines up with the gel.\n• Snap to analysis boxes — each column spans one "
+                    "densitometry lane box (the boxes you measured), from its left to its right edge."
+                    "\n• Keep current size — leave the size you "
                     "dragged it to on the image.")
                 self.label_col_cb = QCheckBox("First column holds row labels")
                 self.label_col_cb.setChecked(bool(st.get('label_col', True)))
-                self.label_col_cb.setToolTip("Snap to lanes: the first column is not a lane — it sits to "
+                self.label_col_cb.setToolTip("Snap to lanes / analysis boxes: the first column is not a lane — it sits to "
                                              "the left of the first lane column and fits its text.")
                 self.first_lane_spin = QSpinBox(); self.first_lane_spin.setRange(1, 99)
                 self.first_lane_spin.setValue(max(1, int(st.get('first_lane', 1))))
-                self.first_lane_spin.setToolTip("Snap to lanes: which lane (top label, counted from the "
-                                                "left) the first lane column belongs to — use 2 to skip "
+                self.first_lane_spin.setToolTip("Snap to lanes / analysis boxes: which lane (top label or "
+                                                "analysis box, counted from the left) the first lane column belongs to — use 2 to skip "
                                                 "a ladder in lane 1.")
                 _size_tip = (
                     "Set sizes by hand, in image pixels. Leave it empty for automatic sizes.\n"
@@ -18552,6 +20249,8 @@ if __name__ == "__main__":
                                 app._table_norm_spans(st.get('spans'), _nr0, _nc0))
                 self.rows_spin.valueChanged.connect(self._resize_grid)
                 self.cols_spin.valueChanged.connect(self._resize_grid)
+                # (connected BEFORE the live preview, so the preview sees the cleared values)
+                self.width_box.currentIndexChanged.connect(self._on_width_mode_changed)
                 self.grid.itemChanged.connect(live)
                 self.paste_btn.clicked.connect(lambda *_a: self.paste_clipboard(at_current=False))
                 self.copy_btn.clicked.connect(lambda *_a: self.copy_table())
@@ -18567,6 +20266,9 @@ if __name__ == "__main__":
                             self.dy_spin.valueChanged):
                     sig.connect(live)
                 self._loading = False
+                # Show the Text and Lines look (font, alignment, lines, outline) as soon as
+                # the window opens, not only after the first setting is changed.
+                self._sync_grid_look()
                 self._sync_enabled()
                 self._fit_to_screen()
 
@@ -18596,9 +20298,85 @@ if __name__ == "__main__":
                     log_traceback()
 
             # -- helpers --
+            def _on_width_mode_changed(self, *_a):
+                """Snap to lanes places the lane columns itself: clear a horizontal move and
+                hand-typed column widths left over from moving / resizing the table, so the
+                snap is visible at once (and the boxes don't claim sizes that are ignored)."""
+                if self._loading or self.width_box.currentData() not in ('lanes', 'boxes'):
+                    return
+                self._loading = True
+                try:
+                    self.dx_spin.setValue(0)
+                    lead = 1 if (self.label_col_cb.isChecked() and self.cols_spin.value() >= 2) else 0
+                    vals = self.parse_sizes(self.col_w_edit.text(), self.cols_spin.value())
+                    keep = ("%g" % vals[0]) if (lead and vals and vals[0]) else ""
+                    self.col_w_edit.setText(keep)
+                finally:
+                    self._loading = False
+
+            def _sync_grid_look(self):
+                """The cell grid shows the table as the Text and Lines settings make it:
+                font, size, text color, alignment, line color / width, outline and inner
+                lines (per-cell bold / italic / underline are kept)."""
+                g = self.grid
+                try:
+                    fam = self.font_box.currentFont().family()
+                    # the grid is an editor: show the size, but keep it readable on screen
+                    pt = max(8, min(26, int(round(self.size_spin.value()))))
+                    tcol = QColor(self._get_text_color())
+                    lcol = QColor(self._get_line_color()).name()
+                    al = {'left': Qt.AlignLeft, 'right': Qt.AlignRight}.get(
+                        self.align_box.currentData(), Qt.AlignHCenter) | Qt.AlignVCenter
+                    lw = max(1, min(6, int(round(self.thick_spin.value()))))
+                    g.blockSignals(True)
+                    try:
+                        for r in range(g.rowCount()):
+                            for c in range(g.columnCount()):
+                                it = g.item(r, c)
+                                if it is None:
+                                    it = QTableWidgetItem(""); g.setItem(r, c, it)
+                                f = it.font()
+                                b, i_, u = f.bold(), f.italic(), f.underline()
+                                f = QFont(fam); f.setPointSize(pt)
+                                f.setBold(b); f.setItalic(i_); f.setUnderline(u)
+                                it.setFont(f)
+                                it.setForeground(tcol)
+                                it.setTextAlignment(al)
+                    finally:
+                        g.blockSignals(False)
+                    g.setShowGrid(self.grid_cb.isChecked())
+                    # The editor's own frame is neutral; the table's Outline is drawn around
+                    # the cells themselves (_GridOutlineOverlay), not around the widget.
+                    # The cells preview the table AS DRAWN ON THE IMAGE: white "paper", the
+                    # chosen text color and line color, in both themes. (The app style sheet
+                    # forces theme colors on every table cell -- light text on dark grey in
+                    # dark mode, where the default black lines and outline were invisible, and
+                    # the chosen text color was never shown.) Selection stays highlighted;
+                    # the frame and headers follow the theme.
+                    dark = getattr(self.app, 'current_theme', 'light') == 'dark'
+                    frame = '#505055' if dark else '#C0C5CB'
+                    sel = '#007ACC' if dark else '#5D98D4'
+                    g.setStyleSheet(
+                        f"QTableWidget {{ gridline-color: {lcol}; border: 1px solid {frame}; }}"
+                        f" QTableWidget::item {{ color: {tcol.name()}; background-color: #FFFFFF; }}"
+                        f" QTableWidget::item:selected {{ color: #FFFFFF; background-color: {sel}; }}"
+                        # the in-cell editor while typing: same paper and text color
+                        f" QTableWidget QLineEdit {{ color: {tcol.name()}; background-color: #FFFFFF;"
+                        f" border: 1px solid {sel}; border-radius: 0px; padding: 0px 2px; min-height: 0px; }}")
+                    ov = getattr(self, '_grid_outline', None)
+                    if ov is not None:
+                        ov.color = QColor(lcol); ov.line_w = lw
+                        ov.on = self.border_cb.isChecked()
+                        ov.sync()
+                    g.verticalHeader().setMinimumSectionSize(QFontMetrics(QFont(fam, pt)).height() + 6)
+                    g.resizeRowsToContents()
+                except Exception:
+                    log_traceback()
+
             def _changed(self, *_a):
                 if self._loading:
                     return
+                self._sync_grid_look()
                 self._sync_enabled()
                 try:
                     self._live_preview()
@@ -18606,11 +20384,27 @@ if __name__ == "__main__":
                     log_traceback()
 
             def _sync_enabled(self):
-                lanes_mode = (self.width_box.currentData() == 'lanes')
+                wmode = self.width_box.currentData()
+                lanes_mode = wmode in ('lanes', 'boxes')
                 self.label_col_cb.setEnabled(lanes_mode)
                 self.first_lane_spin.setEnabled(lanes_mode)
+                # snapped columns sit on their lanes: only Move down applies
+                self.dx_spin.setEnabled(not lanes_mode)
                 n_lanes = len(getattr(self.app, 'top_markers', []) or [])
-                if lanes_mode and n_lanes < 2:
+                if wmode == 'boxes':
+                    try:
+                        n_boxes = len(self.app._analysis_box_spans())
+                    except Exception:
+                        n_boxes = 0
+                    nd = self.cols_spin.value() - (1 if self.label_col_cb.isChecked() and self.cols_spin.value() >= 2 else 0)
+                    if n_boxes < 1:
+                        self.lane_note.setText("Snap to analysis boxes needs the densitometry lane boxes on "
+                                               "the image (Analysis tab ▸ define lanes, or Auto Gel "
+                                               "Analysis) — the columns fit the text until then.")
+                    else:
+                        self.lane_note.setText(f"{nd} lane column(s) over analysis boxes {self.first_lane_spin.value()}–"
+                                               f"{self.first_lane_spin.value() + nd - 1} of the {n_boxes} boxes.")
+                elif lanes_mode and n_lanes < 2:
                     self.lane_note.setText("Snap to lanes needs at least two top labels placed on the image "
                                            "(Markers tab ▸ Place Top, or Auto Lane) — the columns fit the "
                                            "text until then.")
@@ -19202,6 +20996,16 @@ if __name__ == "__main__":
                        (no SVG plugin needed) and stays crisp at any DPI. */
                     image: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAABFElEQVR4nO2WQU7DMBBF37itWMCG2yCx6KLr9gK9ZK/AAom7dMEGFkWKh82PaoViR6lRiuQvWbGc+f9PJhM70NDQMDNsCsndDQgaABGIZua1EsuZhyn3fsPUCjwAz8CTlt6AVzP7mKI3xtDcfan51t2P/hNHd98qZqnXVC2BoOshMYzu/qURk/VDyqlhvtDYyaAbGKYJdZrvel5JP1umpIwL4B24B5xz9w8RpfkJPAIdQO7rKJUpiLwBVjLIcYJiVsBG3KxHMQFd18CdxEuIil2P8ajTKFeglED/xC/AaUR8r3kSJ9W4iNtuwqSJHNgnCV8S7NdMsc65ia/DrBuRxP5sK/4fh9HA/CaO4/l+SBoaGmrjG09kMtR+9L0MAAAAAElFTkSuQmCC);
                 }
+                /* Disabled controls are drawn grey (text, indicators, group titles, slider
+                   handles) so it is obvious they cannot be used right now. */
+                QRadioButton:disabled, QCheckBox:disabled, QLabel:disabled, QToolButton:disabled { color: #A0A4A8; }
+                QRadioButton::indicator:disabled { background-color: #E8EAED; border-color: #D0D5DB; }
+                QRadioButton::indicator:checked:disabled { background-color: #B8C2CC; border-color: #B8C2CC; }
+                QCheckBox::indicator:checked:disabled { background-color: #B8C2CC; border-color: #B8C2CC; }
+                QGroupBox:disabled { color: #A0A4A8; }
+                QGroupBox::title:disabled { background-color: #B8C2CC; color: #F4F6F8; }
+                QSlider::handle:horizontal:disabled { background: #C8CDD2; border-color: #B0B5BA; }
+                QSlider::groove:horizontal:disabled { background: #F0F2F5; border-color: #D8DCE0; }
                 QSpinBox, QDoubleSpinBox {
                     background-color: #FFFFFF;
                     border: 1px solid #D0D5DB;
@@ -19299,6 +21103,21 @@ if __name__ == "__main__":
                 QTabBar::tab { background-color: #38383C; border: 1px solid #505055; border-bottom: none; color: #A0A0A0; border-top-left-radius: 3px; border-top-right-radius: 3px; padding: 5px 10px; margin-right: 2px; }
                 QTabBar::tab:selected { background: #2D2D30; border-bottom-color: #2D2D30; font-weight: bold; color: #F1F1F1; }
                 QTabBar::tab:!selected:hover { background: #4A4A4F; color: #F1F1F1; }
+                /* Scroll arrows of a tab bar with more tabs than fit (e.g. Lane 1 ... Lane 12 in
+                   Analysis Results): without these rules the platform drew white buttons. */
+                QTabBar QToolButton { background-color: #3C3C3F; border: 1px solid #505055; border-radius: 3px; margin: 1px; }
+                QTabBar::scroller { width: 44px; }
+                QTabBar QToolButton:hover { background-color: #4A4A4F; }
+                QTabBar QToolButton:disabled { background-color: #333336; }
+                QTabBar QToolButton::left-arrow { image: url(gba-vector-left.png); width: 12px; height: 12px; }
+                QTabBar QToolButton::right-arrow { image: url(gba-vector-right.png); width: 12px; height: 12px; }
+                /* The pop-up list of a drop-down: its frame was drawn white by the platform
+                   (white bands above and below the items in the dark theme). */
+                QComboBoxPrivateContainer { background-color: #3C3C3F; border: 1px solid #505055; }
+                /* Plain list pop-up instead of the menu-style one: the menu-style pop-up (the
+                   native macOS menu with a check mark) ignores the dark colours and paints white
+                   scroller bands above and below the items. */
+                QComboBox, QFontComboBox { combobox-popup: 0; }
                 QCheckBox { spacing: 5px; }
                 QCheckBox::indicator {
                     width: 13px;
@@ -19468,6 +21287,16 @@ if __name__ == "__main__":
                     border: 1px solid #009AFF;
                     image: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAABFElEQVR4nO2WQU7DMBBF37itWMCG2yCx6KLr9gK9ZK/AAom7dMEGFkWKh82PaoViR6lRiuQvWbGc+f9PJhM70NDQMDNsCsndDQgaABGIZua1EsuZhyn3fsPUCjwAz8CTlt6AVzP7mKI3xtDcfan51t2P/hNHd98qZqnXVC2BoOshMYzu/qURk/VDyqlhvtDYyaAbGKYJdZrvel5JP1umpIwL4B24B5xz9w8RpfkJPAIdQO7rKJUpiLwBVjLIcYJiVsBG3KxHMQFd18CdxEuIil2P8ajTKFeglED/xC/AaUR8r3kSJ9W4iNtuwqSJHNgnCV8S7NdMsc65ia/DrBuRxP5sK/4fh9HA/CaO4/l+SBoaGmrjG09kMtR+9L0MAAAAAElFTkSuQmCC);
                 }
+                /* Disabled controls are drawn grey (text, indicators, group titles, slider
+                   handles) so it is obvious they cannot be used right now. */
+                QRadioButton:disabled, QCheckBox:disabled, QLabel:disabled, QToolButton:disabled { color: #6E6E73; }
+                QRadioButton::indicator:disabled { background-color: #2F2F32; border-color: #45454A; }
+                QRadioButton::indicator:checked:disabled { background-color: #4A5560; border-color: #4A5560; }
+                QCheckBox::indicator:checked:disabled { background-color: #4A5560; border-color: #4A5560; }
+                QGroupBox:disabled { color: #6E6E73; }
+                QGroupBox::title:disabled { background-color: #4A5560; color: #9A9AA0; }
+                QSlider::handle:horizontal:disabled { background: #55595E; border-color: #606469; }
+                QSlider::groove:horizontal:disabled { background: #2F2F32; border-color: #45454A; }
                 QSpinBox, QDoubleSpinBox {
                     background-color: #3C3C3F;
                     border: 1px solid #505055;
@@ -19785,6 +21614,7 @@ if __name__ == "__main__":
                 self.latest_calculated_quantities = []
                 # Regression model the saved densitometry results were quantified with.
                 self.latest_standard_curve_model = "Linear"
+                self.concentration_settings = None   # Band Analysis > Advanced Options (per image)
                 # True once the user edits anything after an analysis load/save — Load
                 # Analysis uses it to decide whether to warn before overwriting.
                 self._analysis_dirty_since_load = False
@@ -20176,6 +22006,15 @@ if __name__ == "__main__":
                         else:
                             pts = [QPointF(m, m), QPointF(S - m, m), QPointF(S / 2.0, S - m)]
                         p.drawPolygon(QPolygonF(pts))
+                    elif kind in ("left", "right"):
+                        p.setPen(Qt.NoPen)
+                        p.setBrush(QBrush(col))
+                        m = S * 0.26
+                        if kind == "left":
+                            pts = [QPointF(S - m, m), QPointF(S - m, S - m), QPointF(m, S / 2.0)]
+                        else:
+                            pts = [QPointF(m, m), QPointF(m, S - m), QPointF(S - m, S / 2.0)]
+                        p.drawPolygon(QPolygonF(pts))
                     elif kind == "check":
                         pen = QPen(col)
                         pen.setWidthF(S * 0.13)
@@ -20225,6 +22064,10 @@ if __name__ == "__main__":
                     qss = swap(qss, "QSpinBox::up-arrow", up)
                     qss = swap(qss, "QSpinBox::down-arrow", down)
                     qss = swap(qss, "QComboBox::down-arrow", down)
+                    left = self._render_indicator_png("left", arrow_hex)
+                    right = self._render_indicator_png("right", arrow_hex)
+                    qss = swap(qss, "QTabBar QToolButton::left-arrow", left)
+                    qss = swap(qss, "QTabBar QToolButton::right-arrow", right)
                     qss = swap(qss, "QCheckBox::indicator:checked", chk)
                     qss = swap(qss, "QRadioButton::indicator:checked", dot)
                     # Checkable items in list/tree/table views (the MWM per-band "Show labels"
@@ -20542,6 +22385,12 @@ if __name__ == "__main__":
                 
                 # --- FIX: Call the helper method to regenerate icons with the new theme color ---
                 self._update_toolbar_icons()
+                for _w in QApplication.topLevelWidgets():
+                    if type(_w).__name__ == "UserGuideWindow":
+                        try:
+                            _w._apply_chrome_style()
+                        except Exception:
+                            pass
 
                 self._update_levels_histogram()
                 # Keep the green interactive-tool buttons + active status message in sync
@@ -20647,6 +22496,7 @@ if __name__ == "__main__":
                 config_data["autosave_on_crash"] = bool(getattr(self, "autosave_on_crash", True))
                 config_data["densitometry_raw_data"] = bool(getattr(self, "densitometry_raw_data", True))
                 config_data["show_saturated_pixels"] = bool(getattr(self, "show_saturated_pixels", False))
+                config_data["auto_invert_polarity"] = bool(getattr(self, "auto_invert_polarity", True))
                 config_data["convert_layer_labels_on_save"] = self._layer_label_save_mode()
 
                 if hasattr(self, 'gpu_id_input'):
@@ -21889,6 +23739,8 @@ if __name__ == "__main__":
                 _set(dcb, lambda v: dcb.setChecked(v), bool(getattr(self, 'densitometry_raw_data', True)))
                 scb = getattr(self, 'show_saturated_checkbox', None)
                 _set(scb, lambda v: scb.setChecked(v), bool(getattr(self, 'show_saturated_pixels', False)))
+                pcb = getattr(self, 'auto_invert_polarity_checkbox', None)
+                _set(pcb, lambda v: pcb.setChecked(v), bool(getattr(self, 'auto_invert_polarity', True)))
                 lcb = getattr(self, 'layer_label_save_combo', None)
                 if lcb is not None:
                     _li = lcb.findData(self._layer_label_save_mode())
@@ -23397,6 +25249,18 @@ if __name__ == "__main__":
                 self.update_live_view()
                 return n
 
+            def _on_auto_invert_polarity_toggled(self, checked):
+                """Settings > Densitometry > Auto-invert light bands: persist. Applies to the next
+                image opened, pasted or dropped (see _auto_polarity_inverted)."""
+                self.auto_invert_polarity = bool(checked)
+                try:
+                    data = _gba_load_settings_dict()
+                    data["auto_invert_polarity"] = self.auto_invert_polarity
+                    os.makedirs(os.path.dirname(_gba_settings_filepath()), exist_ok=True)
+                    _atomic_write_json(_gba_settings_filepath(), data)
+                except Exception:
+                    log_traceback("persist auto invert polarity setting")
+
             def _on_show_saturated_toggled(self, checked):
                 """Settings > Densitometry > Show saturated bands: apply now and persist."""
                 self.show_saturated_pixels = bool(checked)
@@ -24529,7 +26393,7 @@ if __name__ == "__main__":
                         # committed output is never forced to grayscale.
                         color_np = self.qimage_to_numpy(region_qimg)
                         try:   # the same region as the main preview shows it (display only)
-                            display_np = self.qimage_to_numpy(self.image.copy(*img_coords))
+                            display_np = self.qimage_to_numpy(self._display_canvas_image().copy(*img_coords))
                         except Exception:
                             display_np = None
                         self._aag_open_wizard(pil, img_coords, is_quad=False,
@@ -24544,6 +26408,20 @@ if __name__ == "__main__":
                         self.live_view_label.setCursor(Qt.ArrowCursor)
                         self.clear_mode_status()
                         self.update_live_view()
+
+            def _display_canvas_image(self):
+                """The canvas as the preview shows it: the main image WITH any placed Image 1 /
+                Image 2 layers (not rasterized) composited in, display adjustments applied.
+                self.image alone leaves the layers out, so a wizard preview cut from it was
+                blank where a placed gel sits."""
+                if self._overlay_layers_live():
+                    try:
+                        comp = self._render_layer_composite(raw=False, for_analysis=False)
+                        if comp is not None and not comp.isNull():
+                            return comp
+                    except Exception:
+                        log_traceback()
+                return self.image
 
             def _aag_launch_from_quad(self, quad_pts_label):
                 try:
@@ -24560,7 +26438,7 @@ if __name__ == "__main__":
                     # survive into the committed output (no grayscale conversion).
                     color_np = self.qimage_to_numpy(warped)
                     try:   # the same quadrilateral of the main preview (display only)
-                        display_np = self.qimage_to_numpy(self.quadrilateral_to_rect(self.image, quad_pts_label))
+                        display_np = self.qimage_to_numpy(self.quadrilateral_to_rect(self._display_canvas_image(), quad_pts_label))
                     except Exception:
                         display_np = None
                     # Map label-space quad points to image-space
@@ -25071,6 +26949,7 @@ if __name__ == "__main__":
                     persist_checked=self.persist_peak_settings_enabled,
                     parent=self
                 )
+                dialog.set_standard_option_visible(False)      # ladder dialog
                 # The lanes were cut from _get_fully_adjusted_image_for_analysis, which honours
                 # Settings > Densitometry > Measure raw pixel data; the report states it.
                 dialog.measure_raw_pixel_data = bool(getattr(self, 'densitometry_raw_data', True))
@@ -25393,6 +27272,12 @@ if __name__ == "__main__":
                     # Fixed radius for standards. Seeded from the lane, this is the radius the
                     # lane was actually measured with (also when it was Auto-sized).
                     settings_to_use = {**settings_to_use, 'auto_adjust_rb_radius': False}
+                # Band polarity from the image itself, so light bands (e.g. a DNA gel kept in
+                # its usual light-on-dark look, or a fluorescence scan) are never measured as
+                # dips between them.
+                _pol_inv = self._densitometry_polarity_inverted()
+                if _pol_inv is not None:
+                    settings_to_use = {**settings_to_use, 'is_inverted': bool(_pol_inv)}
 
                 if isinstance(pil_image_for_dialog, list):
                     dialog = PeakAreaDialog(
@@ -25428,6 +27313,8 @@ if __name__ == "__main__":
                     # The lanes were cut from _get_fully_adjusted_image_for_analysis, which honours
                     # Settings > Densitometry > Measure raw pixel data; the report states it.
                     dialog.measure_raw_pixel_data = bool(getattr(self, 'densitometry_raw_data', True))
+                    if is_standard:
+                        dialog.set_standard_option_visible(False)
 
                     peak_info_list = None
                     if dialog.exec() == QDialog.Accepted:
@@ -25903,6 +27790,7 @@ if __name__ == "__main__":
                     # Restore Analysis Regions
                     serialized_defs = state_dict.get("multi_lane_definitions", [])
                     self.multi_lane_definitions = []
+                    self._lane_definitions_replaced()
                     for d in serialized_defs:
                         restored_def = {'type': d['type'], 'id': d['id']}
                         if d['type'] == 'quad':
@@ -26092,7 +27980,6 @@ if __name__ == "__main__":
                     "when the prediction changes. Saved and exported with the figure; un-tick to "
                     "remove them.")
                 self.show_oligomer_glyco_overlay_checkbox.stateChanged.connect(self._on_oligomer_overlay_toggled)
-                mw_layout.addWidget(self.show_oligomer_glyco_overlay_checkbox, 1, 0, 1, 4)
 
                 self.show_partial_glycosylation_checkbox = QCheckBox("Show Partial Glycosylation")
                 self.show_partial_glycosylation_checkbox.setToolTip(
@@ -26101,7 +27988,11 @@ if __name__ == "__main__":
                     "  ON  -> 50, 52, 54, 56 kDa (0-3 sites occupied)\n"
                     "  OFF -> 56 kDa (all sites occupied)")
                 self.show_partial_glycosylation_checkbox.stateChanged.connect(self._on_partial_glycosylation_toggled)
-                mw_layout.addWidget(self.show_partial_glycosylation_checkbox, 2, 0, 1, 4)
+                # The two overlay options side by side (they wrap on a narrow window).
+                _ov_box, _ov_row = self._make_flow_row(h_spacing=16)
+                for _cb in (self.show_oligomer_glyco_overlay_checkbox, self.show_partial_glycosylation_checkbox):
+                    _ov_row.addWidget(_cb)
+                mw_layout.addWidget(_ov_box, 1, 0, 1, 5)
 
                 main_layout.addWidget(mw_group)
 
@@ -26544,6 +28435,9 @@ if __name__ == "__main__":
                     self.multi_lane_processing_finished = bool(
                         dens.get("multi_lane_processing_finished", False))
                     self.latest_standard_curve_model = str(dens.get("standard_curve_model", "Linear"))
+                    _cs = dens.get("concentration_settings")
+                    self.concentration_settings = (normalize_concentration_settings(_cs)
+                                                   if isinstance(_cs, dict) else None)
                     # Band boundaries + per-lane settings (absent in files written before
                     # these keys existed, which simply load as empty and re-detect).
                     self.latest_multi_lane_band_state = _to_int_keyed(
@@ -26561,6 +28455,7 @@ if __name__ == "__main__":
                     self.latest_peak_details = []
                     self.latest_calculated_quantities = []
                     self.latest_standard_curve_model = "Linear"
+                    self.concentration_settings = None
                     self.latest_multi_lane_band_state = {}
                     self.latest_multi_lane_settings = {}
                     # Only the flag was ever stored at the top level.
@@ -27388,6 +29283,10 @@ if __name__ == "__main__":
                 if not self.moving_multi_lane_index >= 0 or not (event.buttons() & Qt.LeftButton):
                     return
 
+                if self.moving_multi_lane_index >= len(getattr(self, 'multi_lane_definitions', None) or []):
+                    # The boxes were replaced under the drag (undo/redo, Place, open, load).
+                    self._lane_definitions_replaced()
+                    return
                 current_mouse_pos_ls = self.live_view_label.transform_point(event.position())
                 new_shape_points_label = list(self.shape_points_at_drag_start_label)
                 lane_def = self.multi_lane_definitions[self.moving_multi_lane_index]
@@ -27464,7 +29363,7 @@ if __name__ == "__main__":
                         _edited_lane = new_def
                     # --- END OF THE FIX ---
 
-                    elif self.moving_multi_lane_index >= 0:
+                    elif 0 <= self.moving_multi_lane_index < len(self.multi_lane_definitions):
                         lane = self.multi_lane_definitions[self.moving_multi_lane_index]
                         if self.current_selection_mode == "skewing_edge":
                             lane['type'] = 'quad'
@@ -27500,6 +29399,30 @@ if __name__ == "__main__":
                     self.live_view_label._custom_left_click_handler_from_app = self.handle_area_selection_click
                     self.update_live_view()
             
+            def _lane_definitions_replaced(self):
+                """The densitometry boxes were rebuilt (undo/redo, opening an image or an
+                analysis): the selected-box index no longer refers to the same box and may be
+                out of range. Drop the selection and end any box drag in progress, staying in
+                Move/Resize/Delete Area mode if it was on."""
+                self.moving_multi_lane_index = -1
+                lv = getattr(self, 'live_view_label', None)
+                if lv is None:
+                    return
+                if getattr(self, 'current_selection_mode', None) in ("dragging_shape", "resizing_corner", "skewing_edge"):
+                    lv.drag_preview_quad_points = None
+                    self.shape_points_at_drag_start_label = []; self.resizing_corner_index = -1
+                    if hasattr(self, 'skewing_edge_index'): self.skewing_edge_index = -1
+                    self.is_duplicating_shape = False
+                    self.current_selection_mode = "select_for_move"; lv.mode = "select_for_move"
+                    lv.setCursor(Qt.ArrowCursor)
+                    lv._custom_mouseMoveEvent_from_app = None
+                    lv._custom_mouseReleaseEvent_from_app = None
+                    lv._custom_left_click_handler_from_app = self.handle_area_selection_click
+                    try:
+                        lv.update()
+                    except Exception:
+                        pass
+
             def cancel_selection_or_move_mode(self):
                 self.current_selection_mode = None
                 self.live_view_label.mode = None
@@ -27834,6 +29757,9 @@ if __name__ == "__main__":
                 # ── Multi-lane: one dialog with lane-selector dropdown ──────────
                 if len(extracted_regions_info) > 1:
                     all_lanes_info = self.calculate_peak_area(extracted_regions_info)
+                    # Re-read: Set as Standard in the dialog may have added standards.
+                    std_qtys = list(self.quantities_peak_area_dict.keys())
+                    std_areas = list(self.quantities_peak_area_dict.values())
                     if all_lanes_info:
                         for lane_id, peak_info_for_lane in all_lanes_info.items():
                             if peak_info_for_lane:
@@ -27862,6 +29788,8 @@ if __name__ == "__main__":
                 else:
                     lane_id = extracted_regions_info[0]['id']
                     peak_info_for_lane = self.calculate_peak_area(extracted_regions_info[0]['pil'])
+                    std_qtys = list(self.quantities_peak_area_dict.keys())
+                    std_areas = list(self.quantities_peak_area_dict.values())
                     if peak_info_for_lane:
                         areas = [float(round(info['area'], 3)) for info in peak_info_for_lane]
                         self.latest_multi_lane_peak_areas[lane_id] = areas
@@ -28270,7 +30198,7 @@ if __name__ == "__main__":
 
                 self.overlay_region_label = QLabel("No regions — full image")
                 self.overlay_region_label.setStyleSheet(
-                    "color: #555; font-style: italic; border: 1px solid #ccc; padding: 2px; border-radius: 3px;"
+                    "color: #8A8A8A; font-style: italic; border: 1px solid #8A8A8A; padding: 2px; border-radius: 3px;"
                 )
                 self.overlay_region_label.setAlignment(Qt.AlignCenter)
                 _reg_row_box, _reg_row = self._make_flow_row()
@@ -28339,7 +30267,8 @@ if __name__ == "__main__":
                 falls back to the last folder an overlay was taken from, then to the user's
                 home, so it is never a dead path.
                 """
-                for candidate in (getattr(self, 'image_path', None),
+                last = _GBA_LAST_DIR.get("dir") or _gba_load_settings_dict().get("last_folder")
+                for candidate in (last, getattr(self, 'image_path', None),
                                   getattr(self, '_last_overlay_dir', None)):
                     if not candidate:
                         continue
@@ -28360,6 +30289,7 @@ if __name__ == "__main__":
                     self._last_overlay_dir = os.path.dirname(file_path)
                 except Exception:
                     pass
+                gba_remember_dir(file_path)
 
                 self.image2_annotations = None   # a file has no editable annotations to carry
                 overlay_image = QImage(file_path)
@@ -28404,7 +30334,7 @@ if __name__ == "__main__":
                 # --- ADDED: Auto-invert 16-bit overlay ---
                 # Mirrors open_image_from_path's handling of the main image, so a 16-bit
                 # overlay isn't composited as a negative of an auto-inverted 16-bit base.
-                if self.image2_original.format() == QImage.Format_Grayscale16:
+                if self._auto_polarity_inverted(self.image2_original, kind='overlay'):
                     self.image2_adjustments['is_inverted'] = True
                 # -----------------------------------------
 
@@ -28424,6 +30354,10 @@ if __name__ == "__main__":
                 # is what made 16-bit overlays render with the opposite polarity to the base.
                 self.adjustment_context = "Overlay 2 (Overlay)"
                 self.is_in_dedicated_edit_mode = True
+                try:
+                    self._sync_transform_tab_target()
+                except Exception:
+                    log_traceback()
                 self._update_level_slider_ranges_and_defaults()
                 self._load_adjustments_to_ui("Overlay 2 (Overlay)")
                 self._update_overlay_preview(2)
@@ -28439,7 +30373,7 @@ if __name__ == "__main__":
                 if n == 0:
                     self.overlay_region_label.setText("No regions — full image")
                     self.overlay_region_label.setStyleSheet(
-                        "color: #555; font-style: italic; border: 1px solid #ccc; "
+                        "color: #8A8A8A; font-style: italic; border: 1px solid #8A8A8A; "
                         "padding: 2px; border-radius: 3px;"
                     )
                 else:
@@ -29010,7 +30944,9 @@ if __name__ == "__main__":
             # undo only has to remember the small geometry dict.
 
             def _layer_geom_default(self):
-                return {'crop': None, 'flip_h': False, 'flip_v': False}
+                # warp: {'m': 3x3 homography (row-major, 9 floats), 'w', 'h'} applied to the
+                # untouched source BEFORE flip + crop (Transform tab skew / perspective).
+                return {'crop': None, 'flip_h': False, 'flip_v': False, 'warp': None}
 
             def _layer_sync_source(self, idx):
                 """Adopt image{idx}_original as a NEW untouched source when it was replaced
@@ -29036,12 +30972,18 @@ if __name__ == "__main__":
             def _layer_is_cropped(self, idx):
                 return self._layer_geom(idx).get('crop') is not None
 
-            def _layer_build(self, idx, geom):
-                """Derive image{idx}_original from the source + geometry and refresh caches."""
+            def _layer_build(self, idx, geom, preview=False):
+                """Derive image{idx}_original from the source + geometry and refresh caches.
+                preview=True shows `geom` without making it the layer's stored geometry."""
                 src = getattr(self, f'_layer{idx}_source', None)
                 if src is None or src.isNull():
                     return False
                 img = QImage(src)
+                wp = geom.get('warp')
+                if wp:
+                    wimg = self._warp_qimage(img, wp['m'], int(wp['w']), int(wp['h']))
+                    if wimg is not None and not wimg.isNull():
+                        img = wimg
                 if geom.get('flip_h') or geom.get('flip_v'):
                     img = self._flip_qimage(img, bool(geom.get('flip_h')), bool(geom.get('flip_v')))
                 c = geom.get('crop')
@@ -29052,7 +30994,8 @@ if __name__ == "__main__":
                     img = img.copy(x, y, w, h)
                     geom = dict(geom); geom['crop'] = (x, y, w, h)
                 setattr(self, f'image{idx}_original', img)
-                setattr(self, f'_layer{idx}_geom', dict(geom))
+                if not preview:
+                    setattr(self, f'_layer{idx}_geom', dict(geom))
                 setattr(self, f'_layer{idx}_built_key', img.cacheKey())
                 try:
                     self._overlay_content_cache = {}
@@ -29065,6 +31008,286 @@ if __name__ == "__main__":
             @staticmethod
             def _flip_qimage(img, horizontal, vertical):
                 return img.mirrored(bool(horizontal), bool(vertical))
+
+            def _warp_qimage(self, img, m9, out_w, out_h):
+                """Perspective-warp a QImage (any bit depth) with the 3x3 matrix `m9`;
+                uncovered corners are transparent. Same resampling as the main image's
+                perspective correction."""
+                try:
+                    arr = self.qimage_to_numpy(img)
+                    if arr is None:
+                        return None
+                    h, w = arr.shape[:2]
+                    if arr.ndim == 2:
+                        a = np.full((h, w), 65535 if arr.dtype == np.uint16 else 255, dtype=arr.dtype)
+                        arr4 = cv2.merge([arr, arr, arr, a])
+                    elif arr.shape[2] == 3:
+                        a = np.full((h, w), 65535 if arr.dtype == np.uint16 else 255, dtype=arr.dtype)
+                        c1, c2, c3 = cv2.split(arr)
+                        arr4 = cv2.merge([c1, c2, c3, a])
+                    else:
+                        arr4 = arr
+                    M = np.array(m9, dtype=np.float64).reshape(3, 3)
+                    out = cv2.warpPerspective(arr4, M, (max(1, int(out_w)), max(1, int(out_h))),
+                                              flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT,
+                                              borderValue=(0, 0, 0, 0))
+                    q = self.numpy_to_qimage(out)
+                    return q if (q is not None and not q.isNull()) else None
+                except Exception:
+                    log_traceback()
+                    return None
+
+            def _layer_base_size(self, idx, geom=None):
+                """Size of the layer before flip + crop: the warped size, else the source."""
+                g = geom if geom is not None else self._layer_geom(idx)
+                wp = g.get('warp')
+                if wp:
+                    return int(wp['w']), int(wp['h'])
+                src = getattr(self, f'_layer{idx}_source', None)
+                return (src.width(), src.height()) if src is not None else (0, 0)
+
+            def _layer_full_matrix(self, idx, geom=None):
+                """3x3 matrix: layer SOURCE pixel -> displayed (derived) pixel, through
+                warp, flip and crop."""
+                g = geom if geom is not None else self._layer_geom(idx)
+                wp = g.get('warp')
+                H = np.array(wp['m'], dtype=np.float64).reshape(3, 3) if wp else np.eye(3)
+                W, Hh = self._layer_base_size(idx, g)
+                F = np.eye(3)
+                if g.get('flip_h'):
+                    F = np.array([[-1, 0, W], [0, 1, 0], [0, 0, 1]], dtype=np.float64) @ F
+                if g.get('flip_v'):
+                    F = np.array([[1, 0, 0], [0, -1, Hh], [0, 0, 1]], dtype=np.float64) @ F
+                c = g.get('crop')
+                T = np.array([[1, 0, -float(c[0])], [0, 1, -float(c[1])], [0, 0, 1]],
+                             dtype=np.float64) if c else np.eye(3)
+                return T @ F @ H
+
+            def _layer_map_src_point(self, idx, x, y, geom=None):
+                """A layer-source pixel position in the layer's displayed pixels."""
+                M = self._layer_full_matrix(idx, geom)
+                v = M @ np.array([float(x), float(y), 1.0])
+                if abs(v[2]) < 1e-12:
+                    return float(x), float(y)
+                return float(v[0] / v[2]), float(v[1] / v[2])
+
+            # ---- Transform tab on a layer (Adjustment Target = Overlay 1 / 2) -------------
+            def _transform_layer_idx(self):
+                """1 / 2 when the Adjustment Target is an overlay that holds an image (the
+                Transform tab then works on that layer), else 0 (the main image)."""
+                idx = {"Overlay 1 (Base)": 1, "Overlay 2 (Overlay)": 2}.get(
+                    getattr(self, 'adjustment_context', "Main Image"), 0)
+                if not idx:
+                    return 0
+                cur = getattr(self, f'image{idx}_original', None)
+                if cur is None or cur.isNull():
+                    return 0
+                return idx
+
+            def _main_view_angle(self):
+                """Pending Rotation Angle preview of the MAIN image (0 while the Transform tab
+                works on a layer -- the slider then holds that layer's rotation)."""
+                sl = getattr(self, 'orientation_slider', None)
+                if sl is None or self._transform_layer_idx():
+                    return 0.0
+                return float(sl.value()) / 20.0
+
+            def _main_view_taper(self):
+                sl = getattr(self, 'taper_skew_slider', None)
+                if sl is None or self._transform_layer_idx():
+                    return 0.0
+                return float(sl.value()) / 100.0
+
+            def _layer_center_pos(self, idx):
+                img = getattr(self, f'image{idx}_original')
+                s = float(self._overlay_scale_factor(idx))
+                pos = getattr(self, f'image{idx}_position', None)
+                if pos is None:
+                    return None
+                return (pos[0] + img.width() * s / 2.0, pos[1] + img.height() * s / 2.0)
+
+            def _layer_recenter(self, idx, center):
+                if center is None or not hasattr(self, f'image{idx}_position'):
+                    return
+                img = getattr(self, f'image{idx}_original')
+                s = float(self._overlay_scale_factor(idx))
+                self._set_layer_position(idx, (center[0] - img.width() * s / 2.0,
+                                               center[1] - img.height() * s / 2.0))
+
+            def _layer_keep_on_canvas(self, idx, was_inside):
+                """After a skew / perspective change, nudge a layer that lay fully on the
+                canvas back onto it (the warp can make it a little larger)."""
+                if not was_inside:
+                    return
+                poly = self._layer_polygon_image(idx)
+                if poly is None or not self.image or self.image.isNull():
+                    return
+                b = poly.boundingRect(); W, H = float(self.image.width()), float(self.image.height())
+                if b.width() > W or b.height() > H:
+                    return
+                dx = (-b.left() if b.left() < 0 else (W - b.right() if b.right() > W else 0.0))
+                dy = (-b.top() if b.top() < 0 else (H - b.bottom() if b.bottom() > H else 0.0))
+                if dx or dy:
+                    pos = getattr(self, f'image{idx}_position')
+                    self._set_layer_position(idx, (pos[0] + math.ceil(dx) if dx > 0 else pos[0] + math.floor(dx),
+                                                   pos[1] + math.ceil(dy) if dy > 0 else pos[1] + math.floor(dy)))
+
+            def _layer_inside_canvas(self, idx):
+                poly = self._layer_polygon_image(idx)
+                if poly is None or not self.image or self.image.isNull():
+                    return False
+                b = poly.boundingRect()
+                return (b.left() >= -0.5 and b.top() >= -0.5 and b.right() <= self.image.width() + 0.5
+                        and b.bottom() <= self.image.height() + 0.5)
+
+            def _layer_warp_geom(self, idx, W, out_w, out_h):
+                """Geometry after warping the layer AS DISPLAYED by W (derived px -> new px)."""
+                return self._layer_warp_geom_from(idx, self._layer_geom(idx), W, out_w, out_h)
+
+            def _layer_preview_revert(self, idx=None):
+                """Drop an un-applied skew preview and show the layer as stored."""
+                pv = getattr(self, '_layer_taper_preview', None)
+                if not pv or (idx is not None and pv['idx'] != idx):
+                    return
+                self._layer_taper_preview = None
+                i = pv['idx']
+                try:
+                    self._layer_build(i, pv['geom'])
+                    if pv['pos'] is not None:
+                        self._set_layer_position(i, pv['pos'])
+                except Exception:
+                    log_traceback()
+                self.update_live_view()
+
+            def _layer_taper_matrix(self, w, h, taper):
+                src = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
+                dst = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
+                if taper > 0:
+                    dst[0][0] = w * taper / 2.0; dst[1][0] = w * (1 - taper / 2.0)
+                elif taper < 0:
+                    dst[3][0] = w * (-taper / 2.0); dst[2][0] = w * (1 + taper / 2.0)
+                return cv2.getPerspectiveTransform(src, dst)
+
+            def _on_taper_slider_for_layer(self, value):
+                """Tapering Skew slider while the Transform tab works on a layer: live preview
+                of the skewed layer (Apply keeps it, Reset / slider at 0 drops it)."""
+                idx = self._transform_layer_idx()
+                if not idx:
+                    return
+                taper = float(value) / 100.0
+                pv = getattr(self, '_layer_taper_preview', None)
+                if pv is None or pv['idx'] != idx:
+                    self._layer_preview_revert()
+                    if abs(taper) < 0.005:
+                        return
+                    cur = getattr(self, f'image{idx}_original')
+                    pv = {'idx': idx, 'geom': self._layer_geom(idx),
+                          'pos': getattr(self, f'image{idx}_position', None),
+                          'size': (cur.width(), cur.height()),
+                          'inside': self._layer_inside_canvas(idx)}
+                    self._layer_taper_preview = pv
+                if abs(taper) < 0.005:
+                    self._layer_preview_revert()
+                    return
+                w, h = pv['size']
+                center = None
+                if pv['pos'] is not None:
+                    s = float(self._overlay_scale_factor(idx))
+                    center = (pv['pos'][0] + w * s / 2.0, pv['pos'][1] + h * s / 2.0)
+                g_new = self._layer_warp_geom_from(idx, pv['geom'], self._layer_taper_matrix(w, h, taper), w, h)
+                self._layer_build(idx, g_new, preview=True)
+                self._layer_recenter(idx, center)
+                self._layer_keep_on_canvas(idx, pv.get('inside'))
+                self.update_live_view()
+
+            def _layer_warp_geom_from(self, idx, geom, W, out_w, out_h):
+                Hn = np.asarray(W, dtype=np.float64) @ self._layer_full_matrix(idx, geom)
+                Hn = Hn / Hn[2, 2] if abs(Hn[2, 2]) > 1e-12 else Hn
+                return {'crop': None, 'flip_h': False, 'flip_v': False,
+                        'warp': {'m': [float(v) for v in Hn.reshape(-1)],
+                                 'w': int(max(1, round(out_w))), 'h': int(max(1, round(out_h)))}}
+
+            def _apply_layer_warp(self, idx, W, out_w, out_h, what):
+                """Commit a warp of the displayed layer (one undo step). The layer stays
+                centered where it was."""
+                self._layer_preview_revert(idx)
+                center = self._layer_center_pos(idx)
+                inside = self._layer_inside_canvas(idx)
+                self.save_state()
+                g_new = self._layer_warp_geom(idx, W, out_w, out_h)
+                self._layer_build(idx, g_new)
+                self._layer_recenter(idx, center)
+                self._layer_keep_on_canvas(idx, inside)
+                self.is_modified = True
+                self.update_live_view()
+                self.show_mode_status(f"{what} applied to Image {idx} (Overlay). Undo reverts it.")
+                return True
+
+            def _sync_transform_tab_target(self):
+                """Point the Transform tab's rotation / skew controls at the current
+                Adjustment Target: a layer's own rotation, or the main image's pending
+                preview (kept aside while a layer is targeted)."""
+                idx = self._transform_layer_idx()
+                prev = getattr(self, '_transform_tab_target', 0)
+                self._layer_preview_revert()
+                if getattr(self, 'perspective_correction_active', False):
+                    try:
+                        self._deactivate_perspective_mode()
+                    except Exception:
+                        log_traceback()
+                if getattr(self, '_layer_crop_idx', 0):
+                    self._cancel_layer_crop_mode()
+                if getattr(self, 'crop_rectangle_mode', False):
+                    try:
+                        self.cancel_rectangle_crop_mode()
+                    except Exception:
+                        log_traceback()
+                o = getattr(self, 'orientation_slider', None); t = getattr(self, 'taper_skew_slider', None)
+                if o is None or t is None:
+                    self._transform_tab_target = idx
+                    return
+                if prev == 0 and idx:
+                    self._main_pending_view = (o.value(), t.value())
+                o.blockSignals(True); t.blockSignals(True)
+                try:
+                    if idx:
+                        o.setValue(int(round(self._layer_rotation_deg(idx) * 20.0)))
+                        t.setValue(0)
+                    elif prev:
+                        mo, mt = getattr(self, '_main_pending_view', (0, 0))
+                        o.setValue(mo); t.setValue(mt)
+                finally:
+                    o.blockSignals(False); t.blockSignals(False)
+                try:
+                    self._update_rotation_label(o.value())
+                except Exception:
+                    pass
+                if hasattr(self, 'taper_skew_label'):
+                    self.taper_skew_label.setText(f"Skew ({t.value() / 100.0:+0.2f})")
+                self._transform_tab_target = idx
+                lb = getattr(self, 'transform_target_label', None)
+                if lb is not None:
+                    if idx:
+                        lb.setText(f"Transforming: Image {idx} (Overlay {idx}) — set by Adjustment "
+                                   "Target on the Image and Contrast tab. Padding applies to the whole canvas.")
+                        lb.setVisible(True)
+                    else:
+                        lb.setVisible(False)
+                self.update_live_view()
+
+            def _on_orientation_slider_for_layer(self, value):
+                idx = self._transform_layer_idx()
+                if not idx:
+                    return
+                rs = getattr(self, f'image{idx}_rotation_slider', None)
+                if rs is None:
+                    return
+                v = int(round(float(value) / 2.0))
+                v = max(rs.minimum(), min(rs.maximum(), v))
+                rs.blockSignals(True); rs.setValue(v); rs.blockSignals(False)
+                lb = getattr(self, f'image{idx}_rotation_label', None)
+                if lb is not None:
+                    lb.setText(f"{v / 10.0:.1f}°")
 
             def _layer_rotation_deg(self, idx):
                 rs = getattr(self, f'image{idx}_rotation_slider', None)
@@ -29129,7 +31352,7 @@ if __name__ == "__main__":
                 g = self._layer_geom(idx)
                 cur = getattr(self, f'image{idx}_original')
                 old_c = g.get('crop') or (0, 0, cur.width(), cur.height())
-                full = (0, 0, src.width(), src.height())
+                full = (0, 0) + tuple(self._layer_base_size(idx, g))
                 if new_c is None:
                     new_c = full
                 if record_undo:
@@ -29159,7 +31382,7 @@ if __name__ == "__main__":
                     return False
                 self.save_state()
                 g = self._layer_geom(idx)
-                W, H = src.width(), src.height()
+                W, H = self._layer_base_size(idx, g)
                 c = g.get('crop')
                 if c is not None:
                     x, y, w, h = c
@@ -29167,7 +31390,15 @@ if __name__ == "__main__":
                     g['crop'] = c
                 key = 'flip_h' if horizontal else 'flip_v'
                 g[key] = not g.get(key, False)
+                _before = self._layer_polygon_image(idx)
                 self._layer_build(idx, g)
+                # Mirror in place: the VISIBLE content keeps its spot even when the layer has
+                # a transparent border on one side (the content box moves inside the frame).
+                _after = self._layer_polygon_image(idx)
+                if _before is not None and _after is not None:
+                    c0 = _before.boundingRect().center(); c1 = _after.boundingRect().center()
+                    pos = getattr(self, f'image{idx}_position')
+                    self._set_layer_position(idx, (pos[0] + (c0.x() - c1.x()), pos[1] + (c0.y() - c1.y())))
                 rs = getattr(self, f'image{idx}_rotation_slider', None)
                 if rs is not None and rs.value() != 0:
                     rs.blockSignals(True); rs.setValue(-rs.value()); rs.blockSignals(False)
@@ -29203,6 +31434,9 @@ if __name__ == "__main__":
             def _restore_layer_state(self, idx, st):
                 if not st:
                     return
+                pv = getattr(self, '_layer_taper_preview', None)
+                if pv and pv.get('idx') == idx:
+                    self._layer_taper_preview = None      # undo wins over an un-applied preview
                 try:
                     cur = getattr(self, f'image{idx}_original', None)
                     if cur is None or cur.isNull():
@@ -29239,6 +31473,13 @@ if __name__ == "__main__":
                     lb = getattr(self, f'image{idx}_rotation_label', None)
                     if rt is not None and lb is not None:
                         lb.setText(f"{rt.value() / 10.0:.1f}°")
+                    o = getattr(self, 'orientation_slider', None)
+                    if o is not None and rt is not None and self._transform_layer_idx() == idx:
+                        o.blockSignals(True); o.setValue(int(rt.value() * 2)); o.blockSignals(False)
+                        self._update_rotation_label(o.value())
+                    ts = getattr(self, 'taper_skew_slider', None)
+                    if ts is not None and self._transform_layer_idx() == idx and ts.value() != 0:
+                        ts.blockSignals(True); ts.setValue(0); ts.blockSignals(False)
                 except Exception:
                     log_traceback()
 
@@ -29325,6 +31566,9 @@ if __name__ == "__main__":
             def _cancel_layer_crop_mode(self):
                 idx = getattr(self, '_layer_crop_idx', 0)
                 self._layer_crop_idx = 0
+                _b = getattr(self, 'draw_crop_rect_button', None)
+                if _b is not None and _b.isChecked() and not getattr(self, 'crop_rectangle_mode', False):
+                    _b.blockSignals(True); _b.setChecked(False); _b.blockSignals(False)
                 self._layer_crop_start = None
                 self._layer_crop_current = None
                 for i in (1, 2):
@@ -29386,6 +31630,17 @@ if __name__ == "__main__":
                 crop rectangle (drawn by LiveViewLabel.paintEvent in unzoomed label space)."""
                 idx = getattr(self, '_layer_crop_idx', 0)
                 if not idx:
+                    # Transform-tab crop sliders while a layer is targeted: show the area kept
+                    li = self._transform_layer_idx()
+                    r = self._layer_crop_slider_rect(li) if li else None
+                    t = self._layer_label_transform(li) if r is not None else None
+                    if t is not None:
+                        z = zoom if zoom > 0 else 1.0
+                        painter.save()
+                        painter.setPen(QPen(QColor(255, 140, 0, 255), max(0.5, 2.0 / z), Qt.DashLine))
+                        painter.setBrush(QBrush(QColor(255, 160, 0, 40)))
+                        painter.drawPolygon(t.map(QPolygonF(r)))
+                        painter.restore()
                     return
                 poly = self._layer_polygon_ls(idx)
                 z = zoom if zoom > 0 else 1.0
@@ -29730,6 +31985,7 @@ if __name__ == "__main__":
                         cb.setCurrentText("Main Image")       # emits -> _on_adjustment_context_changed
                     self.adjustment_context = "Main Image"
                     self.is_in_dedicated_edit_mode = False
+                    self._sync_transform_tab_target()
                 except Exception:
                     log_traceback()
 
@@ -29837,9 +32093,7 @@ if __name__ == "__main__":
                 if not self.image or self.image.isNull():
                     return None
                 w = float(self.image.width()); h = float(self.image.height())
-                angle = 0.0
-                if hasattr(self, 'orientation_slider') and self.orientation_slider:
-                    angle = float(self.orientation_slider.value()) / 20.0
+                angle = self._main_view_angle()
                 if abs(angle) > 0.01:
                     t = QTransform()
                     t.translate(w / 2.0, h / 2.0)
@@ -29860,12 +32114,10 @@ if __name__ == "__main__":
                 """
                 did = False
                 try:
-                    if (hasattr(self, 'orientation_slider') and self.orientation_slider
-                            and abs(self.orientation_slider.value() / 20.0) > 0.01):
+                    if abs(self._main_view_angle()) > 0.01:
                         self.align_image()
                         did = True
-                    if (hasattr(self, 'taper_skew_slider') and self.taper_skew_slider
-                            and abs(self.taper_skew_slider.value() / 100.0) > 0.005):
+                    if abs(self._main_view_taper()) > 0.005:
                         self.update_skew()
                         did = True
                 except Exception:
@@ -30106,12 +32358,7 @@ if __name__ == "__main__":
                 _cx, _cy = (float(_g['crop'][0]), float(_g['crop'][1])) if _g.get('crop') else (0.0, 0.0)
 
                 def mp(x, y):
-                    u = float(x) - ox; v = float(y) - oy
-                    if _g.get('flip_h'):
-                        u = _sw - u
-                    if _g.get('flip_v'):
-                        v = _sh - v
-                    u -= _cx; v -= _cy
+                    u, v = self._layer_map_src_point(idx, float(x) - ox, float(y) - oy, _g)
                     q = tf.map(QPointF(rect.x() + u * sc, rect.y() + v * sc))
                     return q.x(), q.y()
 
@@ -30300,12 +32547,8 @@ if __name__ == "__main__":
                 if not source_image or source_image.isNull():
                     return source_image
 
-                angle = 0.0
-                if hasattr(self, 'orientation_slider') and self.orientation_slider:
-                    angle = float(self.orientation_slider.value()) / 20.0
-                taper = 0.0
-                if hasattr(self, 'taper_skew_slider') and self.taper_skew_slider:
-                    taper = float(self.taper_skew_slider.value()) / 100.0
+                angle = self._main_view_angle()
+                taper = self._main_view_taper()
 
                 if abs(angle) <= 0.01 and abs(taper) <= 0.005:
                     return source_image
@@ -30486,6 +32729,11 @@ if __name__ == "__main__":
                                    "markers and labels.\nDo you want to copy any of them with "
                                    "it? (The original keeps its own.)\n"
                                    "Ticked items move with the copy and are added as EDITABLE "
+                                   "markers when you Rasterize (never burned into the image).")
+                elif ann.get('from_file'):
+                    intro = QLabel(f"“{ann['from_file']}” was saved with markers and labels.\n"
+                                   "Do you want to paste any of them with it?\n"
+                                   "Ticked items move with the image and are added as EDITABLE "
                                    "markers when you Rasterize (never burned into the image).")
                 else:
                     intro = QLabel("This panel was copied from another image that has markers and "
@@ -31002,12 +33250,7 @@ if __name__ == "__main__":
                 cx0, cy0 = (float(g['crop'][0]), float(g['crop'][1])) if g.get('crop') else (0.0, 0.0)
 
                 def mp(x, y):
-                    u = float(x) - ox; v = float(y) - oy
-                    if g.get('flip_h'):
-                        u = sw - u
-                    if g.get('flip_v'):
-                        v = sh - v
-                    u -= cx0; v -= cy0
+                    u, v = self._layer_map_src_point(idx, float(x) - ox, float(y) - oy, g)
                     q = tf.map(QPointF(rect.x() + u * sc, rect.y() + v * sc))
                     return q.x(), q.y()
                 out = []                      # (axis, text, x, y)
@@ -31794,12 +34037,56 @@ if __name__ == "__main__":
                 self.clahe_clip_label.setText(f"{self.clahe_clip_slider.value() / 10.0:.1f}")
                 self.clahe_tile_label.setText(f"{self.clahe_tile_slider.value()}x{self.clahe_tile_slider.value()}")
 
+            def _prewarm_clahe_async(self, img=None):
+                """Get CLAHE ready in the background so its FIRST use is not slow.
+
+                The first CLAHE run of a session pays one-off costs: OpenCV builds its colour
+                (Lab) conversion tables and, with GPU acceleration on, compiles its OpenCL
+                kernels for that pixel type. Running the real adjustment pipeline once on a
+                small corner of the image in a background thread pays them while the user is
+                still looking at the newly opened picture. Once per pixel format and GPU
+                setting; the result is thrown away and nothing on screen changes."""
+                try:
+                    img = img if img is not None else self.image
+                    if img is None or img.isNull():
+                        return
+                    key = (int(img.format().value) if hasattr(img.format(), 'value') else int(img.format()),
+                           bool(getattr(self, 'use_gpu', False)))
+                    done = self.__dict__.setdefault('_clahe_warm_keys', set())
+                    if key in done:
+                        return
+                    done.add(key)
+                    # Full size: some OpenCL kernels are built for the image width, so a small
+                    # corner would leave part of the first-use cost. QImage(img) is a shallow,
+                    # copy-on-write copy (no pixels are duplicated unless one side changes).
+                    sample = QImage(img)
+                    settings = self._get_default_adjustments(for_image=sample)
+                    settings['clahe'] = {'clip_limit': 2.0, 'tile_size': 2}
+                    settings['is_inverted'] = False
+
+                    def _work():
+                        try:
+                            self._apply_all_adjustments_to_image(sample, settings)
+                        except Exception:
+                            pass
+                    import threading as _th
+                    _th.Thread(target=_work, name="gba-clahe-warmup", daemon=True).start()
+                except Exception:
+                    pass
+
             def _on_adjustment_context_changed(self, new_context):
                 # 1. Save UI state from the old context before switching
                 self._save_current_ui_adjustments()
+                if new_context in ("Overlay 1 (Base)", "Overlay 2 (Overlay)"):
+                    self._prewarm_clahe_async(getattr(
+                        self, 'image1_original' if new_context.startswith("Overlay 1") else 'image2_original', None))
 
                 # 2. Update the internal context tracker
                 self.adjustment_context = new_context
+                try:
+                    self._sync_transform_tab_target()
+                except Exception:
+                    log_traceback()
 
                 # 3. Set the flag that tells the rendering engine if we are in an isolated editor view
                 if new_context in ["Overlay 1 (Base)", "Overlay 2 (Overlay)"]:
@@ -32395,6 +34682,34 @@ if __name__ == "__main__":
                     lg_settings['white_point'],
                     lg_settings['gamma'] / 100.0
                 )
+
+            def _restore_display_adjustments(self, kept):
+                """Put Main-Image display adjustments (Levels/Gamma, channel mixer,
+                sharpening, CLAHE) back after an operation reset them, clamping the levels to
+                the current image's range, and re-render the preview."""
+                if not kept:
+                    return
+                if kept.get('channel_mixer'):
+                    self.channel_mixer_data = dict(kept['channel_mixer'])
+                if kept.get('unsharp_mask'):
+                    self.unsharp_mask_data = dict(kept['unsharp_mask'])
+                if kept.get('clahe'):
+                    self.clahe_data = dict(kept['clahe'])
+                lg = dict(kept.get('levels_gamma') or {})
+                if lg:
+                    wmax = self.white_point_slider.maximum() if hasattr(self, 'white_point_slider') else 65535
+                    bp = max(0, min(int(lg.get('black_point', 0)), wmax))
+                    wp = max(0, min(int(lg.get('white_point', wmax)), wmax))
+                    if wp <= bp:
+                        bp, wp = 0, wmax
+                    self.main_levels_gamma = {'black_point': bp, 'white_point': wp,
+                                              'gamma': int(lg.get('gamma', 100))}
+                self._load_adjustments_to_ui("Main Image")
+                if hasattr(self, 'black_point_value_label'):
+                    self.black_point_value_label.setText(str(self.black_point_slider.value()))
+                if hasattr(self, 'white_point_value_label'):
+                    self.white_point_value_label.setText(str(self.white_point_slider.value()))
+                self.apply_all_adjustments()
 
             def reset_all_adjustments(self):
                 # This now only resets the settings for the CURRENT context
@@ -33025,6 +35340,13 @@ if __name__ == "__main__":
                 left_column_layout = QVBoxLayout()
                 left_column_layout.setSpacing(10)
 
+                # Which image the tab works on (shown only while an Overlay is the target)
+                self.transform_target_label = QLabel("")
+                self.transform_target_label.setWordWrap(True)
+                self.transform_target_label.setStyleSheet("color: #4A90D9; font-style: italic;")
+                self.transform_target_label.setVisible(False)
+                left_column_layout.addWidget(self.transform_target_label)
+
                 # --- Rotation & Orientation Group ---
                 rotation_group = QGroupBox("Rotation and Orientation")
                 rotation_group.setStyleSheet("QGroupBox { font-weight: bold; }")
@@ -33035,6 +35357,7 @@ if __name__ == "__main__":
                 self.orientation_slider = QSlider(Qt.Horizontal)
                 self.orientation_slider.setRange(-3600, 3600)
                 self.orientation_slider.setValue(0)
+                self.orientation_slider.valueChanged.connect(self._on_orientation_slider_for_layer)
                 self.orientation_slider.valueChanged.connect(self._update_rotation_label)
                 self.orientation_slider.valueChanged.connect(lambda: self.update_live_view()); self.orientation_slider.valueChanged.connect(lambda: self.orientation_slider.setFocus())
                 self.align_button = QPushButton("Apply"); self.align_button.clicked.connect(self.align_image)
@@ -33086,6 +35409,7 @@ if __name__ == "__main__":
                 self.taper_skew_slider = QSlider(Qt.Horizontal)
                 self.taper_skew_slider.setRange(-100, 100); self.taper_skew_slider.setValue(0)
                 self.taper_skew_slider.valueChanged.connect(lambda value: self.taper_skew_label.setText(f"Skew ({value / 100.0:+0.2f})"))
+                self.taper_skew_slider.valueChanged.connect(self._on_taper_slider_for_layer)
                 self.taper_skew_slider.valueChanged.connect(lambda: self.update_live_view()); self.taper_skew_slider.valueChanged.connect(lambda: self.taper_skew_slider.setFocus())
                 self.skew_button = QPushButton("Apply"); self.skew_button.clicked.connect(self.update_skew)
                 self.reset_skew_button = QPushButton("Reset"); self.reset_skew_button.clicked.connect(lambda: self.taper_skew_slider.setValue(0))
@@ -33251,6 +35575,10 @@ if __name__ == "__main__":
                 """Updates crop rectangle based on slider percentages and ensures labels update."""
                 if not self.image or self.image.isNull():
                     return
+                if self._transform_layer_idx():
+                    # previewed on the layer by _paint_layer_crop_overlay
+                    self.live_view_label.update()
+                    return
             
                 # Read integer slider values
                 try:
@@ -33355,6 +35683,15 @@ if __name__ == "__main__":
                 self.update_live_view()
             
             def toggle_rectangle_crop_mode(self, checked):
+                _lidx = self._transform_layer_idx()
+                if _lidx:
+                    # Draw Crop Area on a layer = the layer's own (non-destructive) crop tool
+                    self.activate_layer_crop_mode(_lidx, checked)
+                    b = getattr(self, 'draw_crop_rect_button', None)
+                    if b is not None:
+                        b.blockSignals(True); b.setChecked(bool(getattr(self, '_layer_crop_idx', 0)))
+                        b.blockSignals(False)
+                    return
                 if checked:
                     if not self._require_image("Draw Crop Area"):
                         # Quietly pop the button back out — no warning dialog.
@@ -34734,6 +37071,21 @@ if __name__ == "__main__":
                     "Display only: saved and copied images are not changed.")
                 self.show_saturated_checkbox.toggled.connect(self._on_show_saturated_toggled)
                 dens_layout.addWidget(self.show_saturated_checkbox)
+                # v9.9.4: band polarity of a newly loaded image.
+                self.auto_invert_polarity_checkbox = QCheckBox(
+                    "Auto-invert images with light bands on a dark background")
+                self.auto_invert_polarity_checkbox.setChecked(bool(getattr(self, 'auto_invert_polarity', True)))
+                self.auto_invert_polarity_checkbox.setToolTip(
+                    "When an image is opened, pasted or dropped, its band polarity is read from the "
+                    "image itself (any bit depth, grayscale or color).\n"
+                    "On (default): images with light bands on a dark background (raw imager, "
+                    "fluorescence, chemiluminescence, ethidium-stained gels) are inverted for display "
+                    "automatically, so bands appear dark on a light background.\n"
+                    "Off: you are asked whether to invert each such image (Invert Image / Keep As Is).\n"
+                    "The pixel data are never changed, an image opened with its saved analysis keeps "
+                    "its own Invert setting, and Invert (Ctrl+I) switches the view at any time.")
+                self.auto_invert_polarity_checkbox.toggled.connect(self._on_auto_invert_polarity_toggled)
+                dens_layout.addWidget(self.auto_invert_polarity_checkbox)
                 layout.addWidget(dens_group)
 
                 # --- Saving: labels that came with a placed (Copy Current) panel ---
@@ -35150,6 +37502,9 @@ if __name__ == "__main__":
 
             
             def flip_vertical(self):
+                if self._transform_layer_idx():
+                    self.flip_layer(self._transform_layer_idx(), False)
+                    return
                 self.save_state()
                 """Flip the image vertically using the high-resolution master and OpenCV."""
                 if self.image_master and not self.image_master.isNull():
@@ -35190,6 +37545,9 @@ if __name__ == "__main__":
                     self.update_live_view()
             
             def flip_horizontal(self):
+                if self._transform_layer_idx():
+                    self.flip_layer(self._transform_layer_idx(), True)
+                    return
                 self.save_state()
                 """Flip the image horizontally using the high-resolution master and OpenCV."""
                 if self.image_master and not self.image_master.isNull():
@@ -35313,6 +37671,7 @@ if __name__ == "__main__":
                         QMessageBox.warning(self, "Invert Error", "No main image loaded to invert.")
                         return
                     self.main_image_is_inverted = not self.main_image_is_inverted
+                    self._dens_polarity_user = None   # the picture's polarity changed: decide afresh
                 
                 elif context == "Overlay 1 (Base)":
                     if not hasattr(self, 'image1_original') or not self.image1_original:
@@ -35808,6 +38167,7 @@ if __name__ == "__main__":
                     self._marquee = None; self._pending_toggle = None
                     self._smart_guides = []; self._snap_targets = None
                     self._move_resize_hover_key = None
+                    self._dens_box_mr_clicks = 0
                     # The cursor shows the mode: a cross on empty space (drag a selection
                     # rectangle), the move arrows over an item, resize arrows on a handle.
                     self.live_view_label.setCursor(Qt.CrossCursor)
@@ -37250,6 +39610,8 @@ if __name__ == "__main__":
                     # a corner handle of the selected one) picks it up to move / resize it.
                     if not toggle_mod and self._move_resize_grab_layer(event, clicked_point_ls):
                         return
+                    if not toggle_mod and self._dens_box_index_at_ls(clicked_point_ls) is not None:
+                        self._dens_box_click_in_move_resize()
                     # Empty space: start a selection rectangle (marquee). Released without
                     # dragging it simply deselects, as a click on empty space always did.
                     self.resizing_corner_index = -1
@@ -37257,6 +39619,37 @@ if __name__ == "__main__":
                     return
 
                 self.update_live_view()
+
+            def _dens_box_index_at_ls(self, point_ls):
+                """Index of the densitometry box under `point_ls` (viewer coordinates), or None."""
+                for i, d in reversed(list(enumerate(getattr(self, 'multi_lane_definitions', None) or []))):
+                    try:
+                        pts = d.get('points_label') or []
+                        if d.get('type') == 'quad' and len(pts) == 4:
+                            if QPolygonF(pts).containsPoint(point_ls, Qt.OddEvenFill):
+                                return i
+                        elif pts and isinstance(pts[0], QRectF) and pts[0].contains(point_ls):
+                            return i
+                    except Exception:
+                        continue
+                return None
+
+            def _dens_box_click_in_move_resize(self):
+                """Move/Resize does not move densitometry boxes (red in this mode). Say so in the
+                status bar; on repeated tries, explain where they are moved instead."""
+                n = getattr(self, '_dens_box_mr_clicks', 0) + 1
+                self._dens_box_mr_clicks = n
+                self.show_mode_status("Densitometry boxes (red) are not moved by Move/Resize — "
+                                      "use Analysis tab ▸ Move/Resize/Delete Area.")
+                if n < 2:
+                    return
+                self._dens_box_mr_clicks = 0
+                QMessageBox.information(
+                    self._modal_dialog_parent(), "Densitometry Boxes",
+                    "Move/Resize moves markers, labels, shapes, tables and placed images, but not "
+                    "the densitometry boxes (shown in red while Move/Resize is on).\n\n"
+                    "To move, resize, reshape or delete a densitometry box, turn Move/Resize off and "
+                    "use the Move/Resize/Delete Area button in the Analysis tab.")
 
             # ---- table: drag a divider to resize one column / row ----------------------
             TABLE_MIN_CELL_PX = 4.0     # image px a column / row can be squeezed to
@@ -38472,6 +40865,7 @@ if __name__ == "__main__":
                     "autosave_on_crash": bool(getattr(self, "autosave_on_crash", True)),
                     "densitometry_raw_data": bool(getattr(self, "densitometry_raw_data", True)),
                     "show_saturated_pixels": bool(getattr(self, "show_saturated_pixels", False)),
+                    "auto_invert_polarity": bool(getattr(self, "auto_invert_polarity", True)),
                     "convert_layer_labels_on_save": self._layer_label_save_mode(),
                     "ui_scale_preference": getattr(self, "ui_scale_preference", 1.0),
                     "ui_font_size": int(getattr(self, "ui_font_size", self.DEFAULT_UI_FONT_SIZE)),
@@ -38511,6 +40905,10 @@ if __name__ == "__main__":
                             config_data["dialog_geometries"] = _existing["dialog_geometries"]
                         if isinstance(_existing, dict) and isinstance(_existing.get(self.RESIZABLE_BOX_KEY), dict):
                             config_data[self.RESIZABLE_BOX_KEY] = _existing[self.RESIZABLE_BOX_KEY]
+                        if isinstance(_existing, dict) and isinstance(_existing.get("concentration_defaults"), dict):
+                            config_data["concentration_defaults"] = _existing["concentration_defaults"]
+                        if isinstance(_existing, dict) and _existing.get("last_folder"):
+                            config_data["last_folder"] = _existing["last_folder"]
                 except Exception:
                     pass
 
@@ -38677,6 +41075,7 @@ if __name__ == "__main__":
                         self.autosave_on_crash = bool(loaded_json.get("autosave_on_crash", True))
                         self.densitometry_raw_data = bool(loaded_json.get("densitometry_raw_data", True))
                         self.show_saturated_pixels = bool(loaded_json.get("show_saturated_pixels", False))
+                        self.auto_invert_polarity = bool(loaded_json.get("auto_invert_polarity", True))
                         self.convert_layer_labels_on_save = str(loaded_json.get("convert_layer_labels_on_save", "ask"))
                         self.ui_scale_preference = loaded_json.get("ui_scale_preference", 1.0)
                         try:
@@ -38744,6 +41143,7 @@ if __name__ == "__main__":
                     self.autosave_on_crash = True
                     self.densitometry_raw_data = True
                     self.show_saturated_pixels = False
+                    self.auto_invert_polarity = True
                     self.convert_layer_labels_on_save = "ask"
                     self.viewer_fixed_width, self.viewer_fixed_height = self._default_viewer_size()
                     self.safe_content_width = 1000
@@ -38788,8 +41188,475 @@ if __name__ == "__main__":
                 self._auto_fit_ui_to_screen()
                 self.update_settings_ui()
             
+            PASTE_POSITIONS = (
+                ('right', "Right of the current image"),
+                ('left', "Left of the current image"),
+                ('top', "Above the current image"),
+                ('bottom', "Below the current image"),
+                ('overlap', "On top of the current image (blended)"),
+            )
+
+            def _image_band_polarity(self, qimg):
+                """gba_ai_gel.band_polarity of a picture (any bit depth, grayscale or color;
+                transparent padding ignored): dict with 'polarity' = 'dark_bands' |
+                'light_bands' | 'ambiguous'. The background is the most common grey level and
+                the bands are what stands out from it."""
+                arr = self.qimage_to_numpy(qimg) if (qimg is not None and not qimg.isNull()) else None
+                if arr is None:
+                    return {'polarity': 'ambiguous', 'confidence': 0.0}
+                arr = np.asarray(arr)
+                step = int(np.ceil(np.sqrt(max(1, arr.shape[0] * arr.shape[1]) / 2_000_000.0)))
+                if step > 1:
+                    arr = arr[::step, ::step]
+                if arr.ndim == 3:
+                    g = arr[..., :3].astype(np.float64).mean(axis=2)
+                    if arr.shape[2] == 4:
+                        a = arr[..., 3]
+                        keep = a > (a.max() * 0.5 if a.max() > 0 else 0)
+                        if keep.any() and not keep.all():
+                            g = g[keep].reshape(-1, 1)   # transparent padding is not background
+                else:
+                    g = arr.astype(np.float64)
+                import gba_ai_gel as _G
+                return _G.band_polarity(g)
+
+            def _polarity_prompt_suppressed(self):
+                """No polarity question while the AI assistant is working (it decides the
+                polarity itself, see gba_ai_bridge._ensure_dark_bands) or while opening
+                without prompts."""
+                if getattr(self, '_open_without_prompts', False):
+                    return True
+                br = getattr(self, 'ai_bridge', None)
+                try:
+                    return br is not None and int(getattr(br, 'ai_depth', 0) or 0) > 0
+                except Exception:
+                    return False
+
+            def _ask_invert_polarity(self, qimg, kind='main'):
+                """Ask whether to invert a picture whose bands appear light on a dark
+                background. True = invert. A small preview of the picture is shown."""
+                box = QMessageBox(self._modal_dialog_parent() if hasattr(self, '_modal_dialog_parent') else self)
+                box.setWindowTitle("Image Polarity")
+                if kind == 'overlay':
+                    box.setText("The image being added appears to have the opposite polarity "
+                                "to the current image.")
+                    detail = ("Inverting it makes both images show dark bands on a light "
+                              "background, so they can be compared and combined directly.")
+                else:
+                    box.setText("This image appears to have light bands on a dark background.")
+                    detail = ("Densitometry in Gel Blot Analyzer is designed for dark bands on a "
+                              "light background. Inverting the image displays it in that form.")
+                inv_key = QKeySequence("Ctrl+I").toString(QKeySequence.NativeText)
+                box.setInformativeText(
+                    detail + " The original pixel data are not altered, and band measurements "
+                    "are correct with either choice. You can change this later with Invert "
+                    f"({inv_key}). To invert such images automatically, turn on Settings \u25b8 "
+                    "Densitometry \u25b8 Auto-invert images with light bands on a dark background.")
+                try:
+                    th = qimg.scaled(160, 160, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                    if th.format() not in (QImage.Format_RGB32, QImage.Format_ARGB32):
+                        th = th.convertToFormat(QImage.Format_ARGB32)
+                    box.setIconPixmap(QPixmap.fromImage(th))
+                except Exception:
+                    box.setIcon(QMessageBox.Question)
+                b_inv = box.addButton("Invert Image", QMessageBox.AcceptRole)
+                b_keep = box.addButton("Keep As Is", QMessageBox.RejectRole)
+                box.setDefaultButton(b_inv)
+                box.setEscapeButton(b_keep)
+                box.exec()
+                return box.clickedButton() is b_inv
+
+            def _auto_polarity_inverted(self, qimg, announce=False, kind='main'):
+                """Should a freshly loaded picture be shown INVERTED?
+
+                The polarity is read from the picture itself (_image_band_polarity, any bit
+                depth, grayscale or color). Dark bands on a light background are shown as they
+                are. When the bands appear LIGHT on a dark background the picture is inverted
+                automatically if Settings > Densitometry > Auto-invert is on (the default; a
+                status-bar note says so), otherwise the user is asked (Invert Image / Keep As
+                Is); while the AI assistant drives the app it is inverted without asking. A genuinely ambiguous picture
+                is shown as it is.
+
+                kind='overlay': Image 2 / an added overlay; the target is the main image's
+                current look (dark or light bands), so the two always match when accepted."""
+                try:
+                    if qimg is None or qimg.isNull():
+                        return False
+                    res = self._image_band_polarity(qimg)
+                    self._last_polarity_check = res
+                    pol = res.get('polarity')
+                    if kind == 'main':
+                        # a new main picture: the densitometry polarity is decided afresh
+                        self._dens_polarity_user = None
+                    target = 'dark_bands'
+                    if kind == 'overlay':
+                        try:
+                            m = getattr(self, 'image_master', None)
+                            if m is not None and not m.isNull():
+                                mp = self._image_band_polarity(m).get('polarity')
+                                if mp in ('dark_bands', 'light_bands'):
+                                    shown_dark = (mp == 'dark_bands') != bool(getattr(self, 'main_image_is_inverted', False))
+                                    target = 'dark_bands' if shown_dark else 'light_bands'
+                        except Exception:
+                            log_traceback()
+                    if pol not in ('dark_bands', 'light_bands') or pol == target:
+                        return False
+                    if self._polarity_prompt_suppressed():
+                        return True
+                    if bool(getattr(self, 'auto_invert_polarity', True)):
+                        # Settings > Densitometry > Auto-invert (on by default): no question.
+                        try:
+                            inv_key = QKeySequence("Ctrl+I").toString(QKeySequence.NativeText)
+                            what = ("The added image" if kind == 'overlay' else "This image")
+                            why = ("to match the current image" if kind == 'overlay'
+                                   else "so bands appear dark on a light background")
+                            self.statusBar().showMessage(
+                                f"{what} has the opposite band polarity and was inverted for display {why}. "
+                                f"The pixel data are unchanged; press {inv_key} to switch the view." if kind == 'overlay' else
+                                f"{what} has light bands on a dark background and was inverted for display {why}. "
+                                f"The pixel data are unchanged; press {inv_key} to switch the view.", 12000)
+                        except Exception:
+                            pass
+                        return True
+                    return bool(self._ask_invert_polarity(qimg, kind))
+                except Exception:
+                    log_traceback()
+                    return False
+
+            def _densitometry_polarity_inverted(self):
+                """Band polarity for the densitometry window, decided from the WHOLE image the
+                lanes are cut from (_get_fully_adjusted_image_for_analysis) -- not from the
+                lanes, which can be mostly band -- so the measurement is right whichever way
+                the gel is displayed. True = the bands are light (measure the pixel values as
+                they are), False = dark (measure max - value), None = undecided (keep the
+                window's own setting). A choice the user made in the window with "Invert
+                Profile & Image" is kept for this image."""
+                user = getattr(self, '_dens_polarity_user', None)
+                if user is not None:
+                    return bool(user)
+                try:
+                    res = self._image_band_polarity(self._get_fully_adjusted_image_for_analysis())
+                    self._last_dens_polarity = res
+                    pol = res.get('polarity')
+                    if pol == 'light_bands':
+                        return True
+                    if pol == 'dark_bands':
+                        return False
+                except Exception:
+                    log_traceback()
+                return None
+
+            def _read_image_file_qimage(self, fp):
+                """An image file as a QImage at its own bit depth (16-bit TIFFs keep their
+                recorded values), or None. Used for an image added as an overlay layer."""
+                try:
+                    img = None
+                    try:
+                        img = self._load_tiff_preserve_depth(fp)
+                    except Exception:
+                        img = None
+                    if img is None or img.isNull():
+                        img = QImage(fp)
+                    if img is None or img.isNull():
+                        img = self.numpy_to_qimage(np.array(Image.open(fp)))
+                    return img if img is not None and not img.isNull() else None
+                except Exception:
+                    log_traceback()
+                    return None
+
+            def _clipboard_qimage(self):
+                """The clipboard's picture as a QImage (an image file first, then PNG bytes,
+                then raw image data), or None. Reads only; changes nothing."""
+                md = QApplication.clipboard().mimeData()
+                if md is None:
+                    return None
+                try:
+                    if md.hasUrls() and md.urls():
+                        fp = md.urls()[0].toLocalFile()
+                        if os.path.isfile(fp) and fp.lower().endswith(
+                                ('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff')):
+                            return self._read_image_file_qimage(fp)
+                    for fmt in ("image/png", "PNG"):
+                        if md.hasFormat(fmt):
+                            img = QImage()
+                            if img.loadFromData(md.data(fmt), "PNG") and not img.isNull():
+                                return img
+                    if md.hasImage():
+                        img = QApplication.clipboard().image()
+                        if not img.isNull():
+                            return img
+                except Exception:
+                    log_traceback()
+                return None
+
+            def _ask_paste_placement(self):
+                """Pasting / dropping while an image is open: Replace it, or Place as Overlay
+                at a position picked from a drop-down (greyed out while Replace is chosen).
+                Returns 'replace', a PASTE_POSITIONS key, or None (cancel)."""
+                dlg = ManagedDialog(self._modal_dialog_parent())
+                dlg.setWindowTitle("Add Image")
+                lay = QVBoxLayout(dlg)
+                lay.setSpacing(10)
+                lay.setContentsMargins(16, 14, 16, 12)
+                lay.addWidget(QLabel("An image is already open. The new image should:"))
+                rb_replace = QRadioButton("Replace the current image")
+                rb_overlay = QRadioButton("Place as overlay:")
+                mode_group = QButtonGroup(dlg)
+                mode_group.addButton(rb_replace); mode_group.addButton(rb_overlay)
+                pos_combo = QComboBox()
+                for key, text in self.PASTE_POSITIONS:
+                    pos_combo.addItem(text, key)
+                i = pos_combo.findData(getattr(self, '_last_paste_position', 'right'))
+                pos_combo.setCurrentIndex(max(0, i))
+                pos_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+                tip = ("The new image becomes Image 2 on the Overlap Images tab: a separate layer "
+                       "you can move or resize (Move/Resize or Interactive Alignment). Beside the "
+                       "image, the padding grows so it fits. Rasterize Image merges it.")
+                rb_overlay.setToolTip(tip); pos_combo.setToolTip(tip)
+                lay.addWidget(rb_replace)
+                row = QHBoxLayout(); row.setSpacing(8)
+                row.addWidget(rb_overlay); row.addWidget(pos_combo, 1)
+                lay.addLayout(row)
+
+                bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+                bb.accepted.connect(dlg.accept); bb.rejected.connect(dlg.reject)
+                lay.addSpacing(4)
+                lay.addWidget(bb)
+
+                def _sync(_checked=None):
+                    pos_combo.setEnabled(rb_overlay.isChecked())
+                rb_overlay.toggled.connect(_sync)
+                if getattr(self, '_last_paste_mode', 'replace') == 'overlay':
+                    rb_overlay.setChecked(True)
+                else:
+                    rb_replace.setChecked(True)
+                _sync()
+                self._paste_dialog_widgets = (rb_replace, rb_overlay, pos_combo)  # for tests
+                if dlg.exec() != QDialog.Accepted:
+                    return None
+                if rb_replace.isChecked():
+                    self._last_paste_mode = 'replace'
+                    return 'replace'
+                key = pos_combo.currentData() or 'right'
+                self._last_paste_mode = 'overlay'
+                self._last_paste_position = key
+                return key
+
+            def _overlay_annotations_from_file(self, file_path, img):
+                """Markers and labels saved with an image file (its GBA _config.txt), as an
+                overlay annotation snapshot in that image's own pixel coordinates -- the same
+                form Copy Current takes (_snapshot_annotations_for_overlay), so Place as
+                overlay by paste / drag & drop can offer to bring them along. None when the
+                file has no config, the config has no markers, or the file is a *_modified*
+                export (its labels are already part of the pixels)."""
+                if not file_path or img is None or img.isNull():
+                    return None
+                bn = os.path.splitext(os.path.basename(file_path))[0]
+                if bn.endswith("_modified"):
+                    return None
+                folder = os.path.dirname(file_path)
+                cands = [os.path.join(folder, (bn[:-len("_original")] if bn.endswith("_original") else bn)
+                                      + "_config.txt")]
+                cfg_path = next((c for c in cands if os.path.isfile(c)), None)
+                if cfg_path is None:
+                    return None
+                try:
+                    with open(cfg_path, "r", encoding="utf-8") as fh:
+                        cfg = json.load(fh)
+                except Exception:
+                    log_traceback()
+                    return None
+                mp = cfg.get("marker_positions", {}) or {}
+                fo = cfg.get("font_options", {}) or {}
+                sh = cfg.get("added_shift", {}) or {}
+                pad = cfg.get("marker_padding", {}) or {}
+
+                def _num(d, k, alt):
+                    try:
+                        return float(d.get(k, alt))
+                    except (TypeError, ValueError):
+                        return float(alt or 0)
+
+                try:
+                    ref = fo.get("font_reference_size")
+                    ref = (int(ref[0]), int(ref[1])) if ref and int(ref[0]) > 0 and int(ref[1]) > 0 else None
+                except Exception:
+                    ref = None
+                col = QColor(fo.get("font_color", "#000000"))
+                temp = {
+                    'image': img, 'image_master': img,
+                    'left_markers': [(float(a), str(b)) for a, b in mp.get("left", [])],
+                    'right_markers': [(float(a), str(b)) for a, b in mp.get("right", [])],
+                    'top_markers': [(float(a), str(b)) for a, b in mp.get("top", [])],
+                    'left_marker_shift_added': _num(sh, "left", _num(pad, "left", 0)),
+                    'right_marker_shift_added': _num(sh, "right", _num(pad, "right", 0)),
+                    'top_marker_shift_added': _num(sh, "top", _num(pad, "top", 0)),
+                    'custom_markers': [list(m) for m in self._deserialize_custom_markers(
+                        cfg.get("custom_markers_config", cfg.get("custom_markers", [])) or [])],
+                    'custom_shapes': [dict(sd) for sd in (cfg.get("custom_shapes_config",
+                                      cfg.get("custom_shapes", [])) or []) if isinstance(sd, dict)],
+                    'font_family': fo.get("font_family", "Arial"),
+                    'font_size': int(fo.get("font_size", 12)),
+                    'font_rotation': int(fo.get("font_rotation", -45)),
+                    'top_rotation_axis': fo.get("top_rotation_axis", "left"),
+                    'marker_symbol': fo.get("marker_symbol", getattr(self, 'marker_symbol', '⎯')),
+                    'font_bold': bool(fo.get("font_bold", False)),
+                    'font_italic': bool(fo.get("font_italic", False)),
+                    'font_color': col if col.isValid() else QColor(0, 0, 0),
+                    'font_reference_size': ref,
+                    '_last_trim_offset': (0, 0),
+                }
+                if not (temp['left_markers'] or temp['right_markers'] or temp['top_markers']
+                        or temp['custom_markers'] or temp['custom_shapes']):
+                    return None
+                _missing = object()
+                saved = {k: getattr(self, k, _missing) for k in temp}
+                try:
+                    for k, v in temp.items():
+                        setattr(self, k, v)
+                    ann = self._snapshot_annotations_for_overlay()
+                except Exception:
+                    log_traceback()
+                    ann = None
+                finally:
+                    for k, v in saved.items():
+                        if v is _missing:
+                            try:
+                                delattr(self, k)
+                            except AttributeError:
+                                pass
+                        else:
+                            setattr(self, k, v)
+                if ann:
+                    ann['serial'] = -1                 # from another image, never the open one
+                    ann['from_file'] = os.path.basename(file_path)
+                return ann
+
+            def _paste_as_layer(self, img, placement, ann=None):
+                """Add `img` as the Image 2 layer beside (placement right/left/top/bottom) or
+                on top of ('overlap') the current image, extending the padding to fit.
+                `ann`: markers saved with the image (_overlay_annotations_from_file); the
+                user picks which of them come along, as with Copy Current + Place."""
+                if img is None or img.isNull():
+                    QMessageBox.information(self, "Add Image", "There is no image to add.")
+                    return False
+                if self._overlay_layer_placed(2):
+                    r = QMessageBox.question(
+                        self, "Add Image",
+                        "Image 2 is already placed on the canvas. Replace it with the new image?",
+                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                    if r != QMessageBox.Yes:
+                        return False
+                if ann:
+                    prev = getattr(self, 'image2_annotations', None)
+                    self.image2_annotations = ann
+                    try:
+                        ok = self._ask_overlay_annotation_choice(2)
+                    finally:
+                        self.image2_annotations = prev
+                    if not ok:
+                        return False
+                    if not ann.get('include'):
+                        ann = None
+                self.save_state()
+                # One undo step for the whole paste (layer + padding), like Rasterize.
+                self._suppress_state_save = True
+                try:
+                    done = self._paste_as_layer_impl(img, placement)
+                    if done and ann:
+                        self.image2_annotations = ann
+                    return done
+                finally:
+                    self._suppress_state_save = False
+                    self.update_live_view()
+
+            def _paste_as_layer_impl(self, img, placement):
+                # Leave Interactive Alignment / an Overlay adjustment context first: both hold
+                # on to the Image 2 that is about to be replaced (stale sliders, selection box).
+                if getattr(self, 'overlay_mode_active', False):
+                    try:
+                        self.cancel_interactive_overlay_mode()
+                    except Exception:
+                        log_traceback()
+                self._adjustment_context_to_main()
+                if self.adjustment_context == "Main Image":
+                    self._save_current_ui_adjustments()
+                self.image2_annotations = None
+                self.image2_original = img
+                self._layer2_user_filled = True
+                self.image2_adjustments = self._get_default_adjustments(for_image=img)
+                # same polarity rule as the main image and File-loaded overlays
+                if self._auto_polarity_inverted(img, kind='overlay'):
+                    self.image2_adjustments['is_inverted'] = True
+                self.reset_overlay2_transform()          # 100% size, no rotation, centred
+                # Beside: shown exactly (100%). On top: half blended so both are visible.
+                want_mix = 50 if placement == 'overlap' else 100
+                if hasattr(self, 'blend_slider'):
+                    self.blend_slider.setValue(want_mix)
+                    if hasattr(self, 'blend_value_label'):
+                        self.blend_value_label.setText(f"{want_mix}%")
+                W = self.image.width() if self.image and not self.image.isNull() else 0
+                H = self.image.height() if self.image and not self.image.isNull() else 0
+                try:
+                    cl, cr, ct, cb = (int(v) for v in self._measure_transparent_margins())
+                except Exception:
+                    cl = cr = ct = cb = 0
+                x0, y0, x1, y1 = cl, ct, W - cr, H - cb              # the current image content
+                # Place by the layer's VISIBLE box (its own transparent border is not
+                # counted): put it at 0,0, measure, then move it to where it belongs.
+                self._set_layer_position(2, (0, 0))
+                b = self._layer_polygon_image(2).boundingRect()
+                bw, bh = b.width(), b.height()
+                gap = 10
+                if placement == 'overlap':
+                    want = ((x0 + x1 - bw) / 2.0, (y0 + y1 - bh) / 2.0)
+                else:
+                    # Beyond the whole canvas, so the current image's labels (which sit in its
+                    # padding) stay clear of the pasted picture; aligned with its content.
+                    want = {'right': (W + gap, y0), 'left': (-gap - bw, y0),
+                            'top': (x0, -gap - bh), 'bottom': (x0, H + gap)}[placement]
+                self._set_layer_position(2, (want[0] - b.left(), want[1] - b.top()))
+                try:
+                    self.adjustment_context_combo.model().item(2).setEnabled(True)
+                except Exception:
+                    pass
+                self._update_overlay_size_labels()
+                self._update_overlay_preview(2)
+                self._make_room_for_layers([2])          # Transform > Padding, auto-sized
+                self.is_modified = True
+                self.update_live_view()
+                where = dict(right="to the right of", left="to the left of", top="above",
+                             bottom="below", overlap="on top of")[placement]
+                self.show_mode_status(
+                    f"New image placed {where} the current image as Image 2 (Overlap Images "
+                    f"tab): Interactive Alignment moves/resizes it; Rasterize merges it.")
+                return True
+
             def paste_image(self):
                 """Handle pasting image from clipboard."""
+                if self.image_master is not None and not self.image_master.isNull():
+                    pasted = self._clipboard_qimage()
+                    if pasted is None:
+                        # Nothing to paste: say so BEFORE touching the open image (the load
+                        # path below resets it first, so the image used to be lost).
+                        QMessageBox.information(self, "Paste", "The clipboard holds no image.")
+                        return
+                    choice = self._ask_paste_placement()
+                    if choice is None:
+                        return
+                    if choice != 'replace':
+                        ann = None
+                        try:
+                            md = QApplication.clipboard().mimeData()
+                            if md is not None and md.hasUrls() and md.urls():
+                                ann = self._overlay_annotations_from_file(md.urls()[0].toLocalFile(), pasted)
+                        except Exception:
+                            log_traceback()
+                        self._paste_as_layer(pasted, choice, ann)
+                        return
+                    # Replacing: same unsaved-changes check as Open and drag-and-drop.
+                    if not self.prompt_save_if_needed():
+                        return
                 self.is_modified = True
                 self._adjustment_context_to_main()
                 self.reset_image() # Clear previous state first
@@ -38918,10 +41785,8 @@ if __name__ == "__main__":
 
                     # --- ADDED: Auto-invert 16-bit (Only if no config loaded) ---
                     if not config_loaded_from_paste:
-                        if self.image.format() == QImage.Format_Grayscale16:
-                            self.main_image_is_inverted = True
-                        else:
-                            self.main_image_is_inverted = False
+                        # polarity from the picture itself (not just its bit depth)
+                        self.main_image_is_inverted = self._auto_polarity_inverted(self.image)
                     # -----------------------------------------------------------
 
                     # Initialize backups
@@ -39231,7 +42096,26 @@ if __name__ == "__main__":
                 # Tell the shell the drop succeeded BEFORE opening: loading a large gel
                 # can take seconds, and Explorer treats an unanswered drop as a failure.
                 event.acceptProposedAction()
+                # Finish on the next event-loop pass: the Replace / Place as Overlay window
+                # is modal, and a modal loop inside the drop handler keeps the drag source
+                # (Finder / Explorer) waiting.
+                QTimer.singleShot(0, lambda fp=file_path: self._handle_dropped_image(fp))
 
+            def _handle_dropped_image(self, file_path):
+                """A dropped image file: with an image open, ask Replace / Place as Overlay
+                (same window as Paste); otherwise open it."""
+                if self.image_master is not None and not self.image_master.isNull():
+                    choice = self._ask_paste_placement()
+                    if choice is None:
+                        return
+                    if choice != 'replace':
+                        img = self._read_image_file_qimage(file_path)
+                        if img is None:
+                            QMessageBox.warning(self, "Drop Image", self._file_read_error_text(file_path))
+                            return
+                        self._paste_as_layer(img, choice,
+                                             self._overlay_annotations_from_file(file_path, img))
+                        return
                 # Check for unsaved changes before loading the new file
                 if not self.prompt_save_if_needed():
                     return
@@ -39246,7 +42130,7 @@ if __name__ == "__main__":
 
                 options = QFileDialog.Options()
                 file_path, _ = QFileDialog.getOpenFileName(
-                    self, "Open Image File", "",
+                    self, "Open Image File", gba_last_dir(),
                     "Image Files (*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.PNG *.JPG *.JPEG *.BMP *.TIF *.TIFF)",
                     options=options
                 )
@@ -39335,6 +42219,11 @@ if __name__ == "__main__":
 
                 self._clear_font_reference()   # content changed: fonts follow the new canvas
                 self.image_path = file_path
+                if file_path and os.path.isfile(file_path):
+                    gba_remember_dir(file_path)    # drag & drop / recent / Open all count
+                # Per-image concentration setup: the new picture's own analysis file (if
+                # any) brings its settings back; otherwise the last-used values apply.
+                self.concentration_settings = None
                 loaded_image = QImage(self.image_path)
 
                 # For 16-bit TIFFs, re-read the pixels with tifffile so the TRUE bit depth and
@@ -39368,15 +42257,25 @@ if __name__ == "__main__":
                 # --- Keep the loaded image format ---
                 self.image = loaded_image
                 self._update_overlay_slider_ranges()
+                self._prewarm_clahe_async(loaded_image)   # CLAHE ready before it is first used
 
                 # --- Initialize backups with the loaded format ---
                 if not self.image.isNull():
-                    # --- ADDED: Auto-invert 16-bit grayscale ---
-                    # 16-bit gel images often have inverted intensities (0=white, 65535=black data).
-                    if self.image.format() == QImage.Format_Grayscale16:
-                        self.main_image_is_inverted = True
+                    # --- Polarity ---
+                    # Read from the picture itself: dark bands on a light background are shown
+                    # as they are; for light bands on a dark background (raw imager /
+                    # fluorescence data, any bit depth) the user is asked whether to invert.
+                    # A saved analysis (its _config.txt) restores the user's own Invert state,
+                    # so the question is only asked for a picture without one.
+                    _bn = os.path.splitext(os.path.basename(file_path))[0]
+                    _cfg = os.path.join(os.path.dirname(file_path),
+                                        (_bn.replace("_original", "_config.txt") if _bn.endswith("_original")
+                                         else _bn + "_config.txt"))
+                    if os.path.exists(_cfg):
+                        self._dens_polarity_user = None
+                        self.main_image_is_inverted = self.image.format() == QImage.Format_Grayscale16
                     else:
-                        self.main_image_is_inverted = False
+                        self.main_image_is_inverted = self._auto_polarity_inverted(self.image)
                     # -------------------------------------------
 
                     self.original_image = self.image.copy() # Keep a pristine copy of the initially loaded image
@@ -39582,6 +42481,7 @@ if __name__ == "__main__":
                     # the saved label coords and derive an anchor from them.
                     serialized_defs = config_data.get("multi_lane_definitions", [])
                     self.multi_lane_definitions = []
+                    self._lane_definitions_replaced()
                     geom = self._multilane_current_geometry()
                     for d in serialized_defs:
                         restored_def = {'type': d['type'], 'id': d['id']}
@@ -40010,6 +42910,11 @@ if __name__ == "__main__":
                     "multi_lane_processing_finished": bool(
                         getattr(self, 'multi_lane_processing_finished', False)),
                     "standard_curve_model": str(getattr(self, 'latest_standard_curve_model', 'Linear')),
+                    # Band Analysis > Advanced Options (Concentration column); None = not set
+                    # for this image (the user's last-used loading values apply).
+                    "concentration_settings": (normalize_concentration_settings(self.concentration_settings)
+                                               if isinstance(getattr(self, 'concentration_settings', None), dict)
+                                               else None),
                     # Hand-adjusted band boundaries and the per-lane settings they were made
                     # under. Saving these is what lets a reopened image resume with the
                     # user's own integration spans instead of re-detecting them, and lets the
@@ -40483,6 +43388,21 @@ if __name__ == "__main__":
                          pass # print(f"Warning: Skipping malformed custom shape during padding adjustment: {shape_data_orig}")
                          new_custom_shapes.append(shape_data_orig)
                 self.custom_shapes = new_custom_shapes
+
+                # The Predict Molecular Weight point and the remembered callout label
+                # positions are image points too: they move with the gel (v9.9.4).
+                loc = getattr(self, 'protein_location', None)
+                if loc is not None:
+                    try:
+                        self.protein_location = QPointF(float(loc.x()) + padding_left, float(loc.y()) + padding_top)
+                    except Exception:
+                        log_traceback()
+                for mem in (getattr(self, '_oligo_layout_memory', None) or {}).values():
+                    try:
+                        mem['label'][0] = float(mem['label'][0]) + padding_left
+                        mem['label'][1] = float(mem['label'][1]) + padding_top
+                    except Exception:
+                        pass
 
                 # Adjust multi-lane (densitometry) definitions. Their on-screen boxes are
                 # stored in label space, but the underlying content lives in image space.
@@ -40985,17 +43905,17 @@ if __name__ == "__main__":
                     image_for_view = self._with_saturation_overlay(image_for_view)
                 image_to_transform = image_for_view
 
-                orientation = 0.0
+                orientation = self._main_view_angle()
                 if hasattr(self, 'orientation_slider') and self.orientation_slider:
-                    orientation = float(self.orientation_slider.value() / 20)
                     if hasattr(self, 'orientation_label') and self.orientation_label:
-                        self.orientation_label.setText(f"Rotation Angle ({orientation:.2f}°)")
+                        self.orientation_label.setText(
+                            f"Rotation Angle ({self.orientation_slider.value() / 20.0:.2f}°)")
 
-                taper_value = 0.0
+                taper_value = self._main_view_taper()
                 if hasattr(self, 'taper_skew_slider') and self.taper_skew_slider:
-                    taper_value = self.taper_skew_slider.value() / 100.0
                     if hasattr(self, 'taper_skew_label') and self.taper_skew_label:
-                        self.taper_skew_label.setText(f"Tapering Skew ({taper_value:.2f}) ")
+                        self.taper_skew_label.setText(
+                            f"Tapering Skew ({self.taper_skew_slider.value() / 100.0:.2f}) ")
 
                 # ---------------------------------------------------------------- #
                 # Base-render cache                                                 #
@@ -41513,6 +44433,13 @@ if __name__ == "__main__":
                     sg.blockSignals(True); sg.setChecked(want); sg.blockSignals(False)
 
             def reset_align_image(self):
+                idx = self._transform_layer_idx()
+                if idx:
+                    if abs(self._layer_rotation_deg(idx)) > 0.001:
+                        self.save_state()
+                    self.orientation_slider.setValue(0)     # forwards 0 to the layer
+                    self.update_live_view()
+                    return
                 self.orientation_slider.setValue(0)
                 self.update_live_view() # Final update with corrected markers and image
 
@@ -41566,7 +44493,9 @@ if __name__ == "__main__":
                 """Transform ▸ Rotation and Orientation ▸ Auto: preview the straightening angle."""
                 if not self._require_image("Auto rotation"):
                     return
-                arr = self.qimage_to_numpy(self.image_master)
+                _lidx = self._transform_layer_idx()
+                arr = self.qimage_to_numpy(getattr(self, f'image{_lidx}_original') if _lidx
+                                           else self.image_master)
                 if arr is None:
                     return
                 if arr.ndim == 3 and arr.shape[2] == 4:
@@ -41577,7 +44506,15 @@ if __name__ == "__main__":
                 ang, conf = self._estimate_tilt_deg(arr)
                 if ang is None:
                     return
+                if _lidx:
+                    # a layer's rotation is live: add the correction to its current angle
+                    ang = self._layer_rotation_deg(_lidx) + ang
+                    self.save_state()
                 self.orientation_slider.setValue(int(round(ang * 20.0)))
+                if _lidx:
+                    self.statusBar().showMessage(
+                        "Auto rotation: Image %d rotated to %+.2f°." % (_lidx, ang), 6000)
+                    return
                 if abs(ang) < 0.05:
                     self.statusBar().showMessage("Auto rotation: the gel is already level.", 6000)
                     return
@@ -41588,6 +44525,15 @@ if __name__ == "__main__":
                     pass
 
             def align_image(self):
+                _lidx = self._transform_layer_idx()
+                if _lidx:
+                    # A layer's rotation is shown live (it is the layer's own rotation, as on
+                    # the Overlap Images tab); Apply just records it as one undo step.
+                    self.save_state()
+                    self.show_mode_status(f"Image {_lidx} (Overlay) rotated to "
+                                          f"{self._layer_rotation_deg(_lidx):+.1f}°.")
+                    self.update_live_view()
+                    return
                 # ... (omitted checks)
                 angle = float(self.orientation_slider.value() / 20.0)
                 if abs(angle) < 0.01:
@@ -41839,7 +44785,45 @@ if __name__ == "__main__":
                     
                 
                     
+            def _layer_crop_slider_rect(self, idx):
+                """Crop sliders as a rectangle in the layer's displayed pixels, or None when
+                they are at their defaults."""
+                try:
+                    f = float(self.crop_slider_precision_factor)
+                    xs = self.crop_x_start_slider.value() / f; xe = self.crop_x_end_slider.value() / f
+                    ys = self.crop_y_start_slider.value() / f; ye = self.crop_y_end_slider.value() / f
+                except Exception:
+                    return None
+                if xs <= 0.0001 and ys <= 0.0001 and xe >= 99.9999 and ye >= 99.9999:
+                    return None
+                li = getattr(self, f'image{idx}_original')
+                W, H = li.width(), li.height()
+                x0, x1 = sorted((W * xs / 100.0, W * xe / 100.0)); y0, y1 = sorted((H * ys / 100.0, H * ye / 100.0))
+                return QRectF(x0, y0, x1 - x0, y1 - y0)
+
+            def _reset_crop_sliders_quiet(self):
+                for sl, v in ((getattr(self, 'crop_x_start_slider', None), self.crop_slider_min),
+                              (getattr(self, 'crop_x_end_slider', None), self.crop_slider_max),
+                              (getattr(self, 'crop_y_start_slider', None), self.crop_slider_min),
+                              (getattr(self, 'crop_y_end_slider', None), self.crop_slider_max)):
+                    if sl is not None:
+                        sl.setValue(v)       # labels follow; the layer preview just repaints
+
             def update_crop(self):
+                _lidx = self._transform_layer_idx()
+                if _lidx:
+                    r = self._layer_crop_slider_rect(_lidx)
+                    if r is None:
+                        self.show_mode_status(f"Set the crop sliders, or use Draw Crop Area and drag a "
+                                              f"rectangle over Image {_lidx}.")
+                        return
+                    done = self.crop_layer_to_rect(_lidx, r.x(), r.y(), r.width(), r.height())
+                    self._reset_crop_sliders_quiet()
+                    if done:
+                        self.show_mode_status(f"Image {_lidx} (Overlay) cropped. The hidden part is kept: "
+                                              "Uncrop on the Overlap Images tab shows it again.")
+                    self.update_live_view()
+                    return
                 if not self.image_master or self.image_master.isNull() or not self.crop_rectangle_coords:
                     self.show_mode_status("Draw a crop area first (Draw Crop Area), then press "
                                           "Apply Crop.")
@@ -42003,6 +44987,20 @@ if __name__ == "__main__":
                     if self.undo_stack: self.undo_action_m()
                 
             def update_skew(self):
+                _lidx = self._transform_layer_idx()
+                if _lidx:
+                    taper = self.taper_skew_slider.value() / 100.0
+                    if abs(taper) < 0.01:
+                        self.taper_skew_slider.setValue(0)
+                        return
+                    self._layer_preview_revert(_lidx)
+                    cur = getattr(self, f'image{_lidx}_original')
+                    w, h = cur.width(), cur.height()
+                    self._apply_layer_warp(_lidx, self._layer_taper_matrix(w, h, taper), w, h, "Tapering skew")
+                    self.taper_skew_slider.blockSignals(True); self.taper_skew_slider.setValue(0)
+                    self.taper_skew_slider.blockSignals(False)
+                    self.taper_skew_label.setText("Skew (+0.00)")
+                    return
                 if not self.image_master or self.image_master.isNull():
                     QMessageBox.warning(self, "Skew Error", "No master image loaded to apply skew.")
                     return
@@ -42167,6 +45165,14 @@ if __name__ == "__main__":
                     if hasattr(self, 'perspective_edit_button'):
                         self.perspective_edit_button.setChecked(False)
                     return
+                _lidx = self._transform_layer_idx()
+                if _lidx and not self._overlay_layer_placed(_lidx):
+                    if hasattr(self, 'perspective_edit_button'):
+                        self.perspective_edit_button.setChecked(False)
+                    QMessageBox.information(self._modal_dialog_parent(), "Edit Corners",
+                                            f"Place Image {_lidx} on the canvas first (Overlap Images tab), "
+                                            "then edit its corners.")
+                    return
 
                 self._cancel_all_interaction_modes()
                 self.marker_mode = None  # Deactivate other modes
@@ -42220,6 +45226,18 @@ if __name__ == "__main__":
                 """Initialize the 4 perspective corner points at the image edges, mapped to label-space."""
                 if not self.image or self.image.isNull():
                     return
+                _lidx = self._transform_layer_idx()
+                if _lidx:
+                    # corners of the targeted layer as it is drawn
+                    t = self._layer_label_transform(_lidx)
+                    if t is not None:
+                        li = getattr(self, f'image{_lidx}_original')
+                        lw, lh = float(li.width()), float(li.height())
+                        self.live_view_label.perspective_corners = [
+                            t.map(QPointF(0, 0)), t.map(QPointF(lw, 0)),
+                            t.map(QPointF(lw, lh)), t.map(QPointF(0, lh))]
+                        self.perspective_src_points_img = [[0.0, 0.0], [lw, 0.0], [lw, lh], [0.0, lh]]
+                        return
 
                 img_w = float(self.image.width())
                 img_h = float(self.image.height())
@@ -42347,6 +45365,35 @@ if __name__ == "__main__":
 
             def apply_perspective_correction(self):
                 """Permanently apply the 4-point perspective warp to the image."""
+                _lidx = self._transform_layer_idx()
+                if _lidx:
+                    corners = getattr(self.live_view_label, 'perspective_corners', None)
+                    t = self._layer_label_transform(_lidx)
+                    inv, ok = t.inverted() if t is not None else (None, False)
+                    if not corners or len(corners) != 4 or not ok:
+                        QMessageBox.information(self._modal_dialog_parent(), "Perspective",
+                                                "Press Edit Corners and drag the layer's corners first.")
+                        return
+                    pts = [inv.map(QPointF(c)) for c in corners]
+                    li = getattr(self, f'image{_lidx}_original')
+                    lw, lh = float(li.width()), float(li.height())
+                    dflt = [(0, 0), (lw, 0), (lw, lh), (0, lh)]
+                    if all(abs(p.x() - d[0]) <= 2.0 and abs(p.y() - d[1]) <= 2.0 for p, d in zip(pts, dflt)):
+                        QMessageBox.information(self._modal_dialog_parent(), "Info",
+                                                "Corners are at default positions. No correction to apply.")
+                        return
+                    P = [(p.x(), p.y()) for p in pts]
+                    dist = lambda a, b: math.hypot(a[0] - b[0], a[1] - b[1])
+                    avg_w = (dist(P[0], P[1]) + dist(P[3], P[2])) / 2.0
+                    ratio = float(getattr(self, 'perspective_target_ratio', 0.0) or 0.0)
+                    new_w = max(1, int(round(avg_w)))
+                    new_h = max(1, int(round(avg_w * ratio if ratio > 0
+                                             else (dist(P[0], P[3]) + dist(P[1], P[2])) / 2.0)))
+                    M = cv2.getPerspectiveTransform(np.float32(P), np.float32(
+                        [[0, 0], [new_w, 0], [new_w, new_h], [0, new_h]]))
+                    self._deactivate_perspective_mode()
+                    self._apply_layer_warp(_lidx, M, new_w, new_h, "Perspective correction")
+                    return
                 if not self.image_master or self.image_master.isNull():
                     QMessageBox.warning(self, "Perspective Error", "No master image loaded.")
                     return
@@ -43069,7 +46116,10 @@ if __name__ == "__main__":
                 # --- 1. Generate name and Open Dialog (Unchanged) ---
                 suggested_name = os.path.splitext(os.path.basename(self.image_path))[0] if self.image_path else "untitled_image"
                 base_name_clean_for_dialog = suggested_name.replace("_original", "").replace("_modified", "")
-                save_dir = os.path.dirname(self.image_path) if self.image_path else ""
+                # The last folder an image was opened from or saved to (not always the
+                # current image's folder: a pasted image has none, and after "Save as" into
+                # another folder the next save should go there too).
+                save_dir = gba_last_dir()
 
                 # Remember the loaded image's format: pre-select the matching filter and default
                 # the suggested filename to that extension, so a loaded .tif saves as .tif rather
@@ -43100,6 +46150,7 @@ if __name__ == "__main__":
                     options=options
                 )
                 if not base_save_path: return False
+                gba_remember_dir(base_save_path)
 
                 user_selected_base_name = os.path.splitext(base_save_path)[0]
                 final_clean_base = user_selected_base_name.replace("_original", "").replace("_modified", "")
@@ -44234,6 +47285,39 @@ if __name__ == "__main__":
                 x = cx + (cw - total_w) / 2.0
                 return max(2.0, min(x, max(2.0, iw - total_w - 2.0))), y
 
+            def _analysis_box_spans(self):
+                """Horizontal extent (x0, x1) in IMAGE pixels of every densitometry lane box,
+                left to right. Maps the box's current viewer coordinates (always up to date;
+                the image anchor is not refreshed after a box is dragged) and falls back to
+                the image anchor."""
+                out = []
+                for d in (getattr(self, 'multi_lane_definitions', None) or []):
+                    try:
+                        xs = None
+                        pts = []
+                        for e in (d.get('points_label') or []):
+                            if isinstance(e, QRectF):
+                                pts += [e.topLeft(), e.bottomRight()]
+                            elif isinstance(e, QPointF):
+                                pts.append(e)
+                            elif isinstance(e, (list, tuple)) and len(e) >= 2:
+                                pts.append(QPointF(float(e[0]), float(e[1])))
+                        ip = self._map_label_points_to_image_points(pts) if pts else None
+                        if ip:
+                            xs = [q.x() for q in ip]
+                        if xs is None:
+                            pim = d.get('points_image')
+                            if pim and pim[0] == 'rectangle':
+                                xs = [float(pim[1]), float(pim[3])]
+                            elif pim and pim[0] == 'quad':
+                                xs = [float(pt[0]) for pt in pim[1]]
+                        if xs:
+                            out.append((min(xs), max(xs)))
+                    except Exception:
+                        continue
+                out.sort(key=lambda ab: (ab[0] + ab[1]) / 2.0)
+                return out
+
             def _table_build_shape(self, st, base_shape=None):
                 """The table shape for dialog settings `st`. `base_shape` (when editing)
                 supplies the position to keep -- and, in 'keep' mode, the size too."""
@@ -44303,6 +47387,33 @@ if __name__ == "__main__":
                     grown = [max(w, f) for w, f in zip(widths, fit)]
                     if any(g > w + 0.5 for g, w in zip(grown, widths)):
                         widths = grown; kept = False
+                elif mode == 'boxes':
+                    # Columns over the densitometry lane boxes: each lane column spans its
+                    # box, neighboring columns meet halfway across the gap between boxes.
+                    spans = self._analysis_box_spans()
+                    label_col = bool(st.get('label_col', True)) and nc >= 2
+                    nd = nc - (1 if label_col else 0)
+                    if spans and nd >= 1:
+                        first = max(1, int(st.get('first_lane', 1))) - 1
+                        if first >= len(spans):
+                            first = max(0, len(spans) - 1)
+                        use = list(spans[first:first + nd])
+                        if len(spans) >= 2:
+                            pitch = ((spans[-1][0] + spans[-1][1]) - (spans[-2][0] + spans[-2][1])) / 2.0
+                        else:
+                            pitch = spans[-1][1] - spans[-1][0]
+                        while len(use) < nd:          # more columns than boxes: continue the spacing
+                            a, b = use[-1]
+                            use.append((a + pitch, b + pitch))
+                        bounds = [use[0][0]]
+                        for i in range(nd - 1):
+                            bounds.append((use[i][1] + use[i + 1][0]) / 2.0)
+                        bounds.append(use[-1][1])
+                        widths = [max(1.0, bounds[i + 1] - bounds[i]) for i in range(nd)]
+                        x = bounds[0]; lane_x_fixed = True
+                        if label_col:
+                            widths = [fit[0]] + widths
+                            x -= fit[0]
                 elif mode == 'lanes':
                     lanes = sorted(float(xx) for xx, _t in (getattr(self, 'top_markers', []) or []))
                     label_col = bool(st.get('label_col', True)) and nc >= 2
@@ -44332,6 +47443,11 @@ if __name__ == "__main__":
                 manual = False
                 for lst, key in ((widths, 'col_w'), (heights, 'row_h')):
                     for i, v in enumerate((st.get(key) or [])[:len(lst)]):
+                        # Snap to lanes owns the lane columns: a width typed (or left over
+                        # from Fit / Show Current Sizes) for them used to override the snap,
+                        # so the table stayed where it had been moved / resized.
+                        if lane_x_fixed and key == 'col_w' and i >= n_lead:
+                            continue
                         try:
                             if v is not None and float(v) > 0:
                                 lst[i] = float(v); manual = True
@@ -44351,7 +47467,9 @@ if __name__ == "__main__":
                 # "Move right / Move down" from the dialog (relative to the automatic place
                 # of a new table, or to where an existing one sits).
                 try:
-                    x += float(st.get('dx', 0) or 0); y += float(st.get('dy', 0) or 0)
+                    if not lane_x_fixed:          # snapped columns stay on their lanes
+                        x += float(st.get('dx', 0) or 0)
+                    y += float(st.get('dy', 0) or 0)
                 except (TypeError, ValueError):
                     pass
                 table = {
@@ -44726,7 +47844,7 @@ if __name__ == "__main__":
                 if origin is not None:
                     ox = x if origin[0] is None else float(origin[0])
                     oy = y if origin[1] is None else float(origin[1])
-                    if st.get('width_mode') == 'lanes' and origin[0] is None:
+                    if st.get('width_mode') in ('lanes', 'boxes') and origin[0] is None:
                         ox = x
                     wanted['rect'] = (ox, oy, w, h); x, y = ox, oy
                 if origin is None or origin[1] is None:
@@ -45143,6 +48261,7 @@ if __name__ == "__main__":
                 self.multi_lane_mode_active = False
                 self.multi_lane_definition_type = None
                 self.multi_lane_definitions = []
+                self._lane_definitions_replaced()
                 self.current_multi_lane_points = []      # Clears app's buffer for current multi-lane quad
                 self.current_multi_lane_rect_start = None # Clears app's buffer for current multi-lane rect
                 self.latest_multi_lane_peak_areas = {}
@@ -45389,7 +48508,9 @@ if __name__ == "__main__":
                 # Centroid Refinement
                 if self.image and not self.image.isNull():
                     try:
-                        np_img = self.qimage_to_numpy(self.image)
+                        # The canvas as shown, so a click on a placed (not rasterized) image
+                        # snaps to ITS band, not to the padding underneath it.
+                        np_img = self.qimage_to_numpy(self._display_canvas_image())
                         if np_img is not None:
                             h, w = np_img.shape[:2]
                             search_radius = 15
@@ -45601,6 +48722,13 @@ if __name__ == "__main__":
                     self.cancel_rectangle_crop_mode()
                     self.crop_rectangle_coords = None
                     self.live_view_label.clear_crop_preview()
+                    # A new / reset image ends Move/Resize: its selection, hover keys and
+                    # handlers belonged to the old image's markers, so left on it would not
+                    # move the new image's markers (only double-click still worked).
+                    try:
+                        self.cancel_custom_item_interaction_mode()
+                    except Exception:
+                        log_traceback()
 
                     slider_info = [
                         (getattr(self, 'crop_x_start_slider', None), self.crop_slider_min),
@@ -45660,6 +48788,7 @@ if __name__ == "__main__":
                         self.perspective_ratio_input.blockSignals(False)
                     if hasattr(self, 'custom_shapes'): self.custom_shapes.clear()
                     if hasattr(self, 'multi_lane_definitions'): self.multi_lane_definitions.clear()
+                    self._lane_definitions_replaced()
                     self.cancel_drawing_mode()
                     self.clear_predict_molecular_weight()
 
@@ -46264,10 +49393,14 @@ if __name__ == "__main__":
 
                 options = QFileDialog.Options()
                 file_path, _ = QFileDialog.getSaveFileName(
-                    self, "Save Editable PowerPoint (.pptx)", "", "PowerPoint Files (*.pptx)", options=options
+                    self, "Save Editable PowerPoint (.pptx)",
+                    gba_dialog_path((os.path.splitext(os.path.basename(self.image_path))[0] + ".pptx")
+                                    if getattr(self, 'image_path', None) else ""),
+                    "PowerPoint Files (*.pptx)", options=options
                 )
                 if not file_path:
                     return
+                gba_remember_dir(file_path)
                 if not file_path.lower().endswith(".pptx"):
                     file_path += ".pptx"
                 # From here on the placed panels' labels are part of what is exported.

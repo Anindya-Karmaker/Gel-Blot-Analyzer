@@ -2391,15 +2391,19 @@ class AIBridge(QObject):
         if mode is None:
             mode = (base.get("width_mode") if base is not None else None) or \
                 ("lanes" if n_lanes >= 2 else "fit")
-        if mode not in ("fit", "equal", "lanes") and not (mode == "keep" and base is not None
+        if mode not in ("fit", "equal", "lanes", "boxes") and not (mode == "keep" and base is not None
                                                           and a.get("column_widths_mode") is None):
-            raise ToolError("column_widths_mode must be fit, equal or lanes.")
+            raise ToolError("column_widths_mode must be fit, equal, lanes or boxes.")
         note = None
         if mode == "lanes" and n_lanes < 2:
             mode = "fit"
             note = ("No top (lane) labels are placed, so the columns fit their text instead of "
                     "snapping to lanes. Place top labels first (place_markers side='top', or "
                     "auto_analyze_gel) to line the table up with the lanes.")
+        if mode == "boxes" and not win._analysis_box_spans():
+            mode = "fit"
+            note = ("No densitometry lane boxes are on the image, so the columns fit their text "
+                    "instead of snapping to the analysis boxes.")
         st["width_mode"] = mode
 
         def _sizes(key):
@@ -4165,6 +4169,8 @@ class AIBridge(QObject):
                 rows.pop()
             out["sheets"][ws.title] = rows
             if ws.title == "Summary":
+                has_conc = any(vals and vals[0] == "Lane ID" and len(vals) > 6
+                               and str(vals[6] or "").startswith("Concentration") for vals in rows)
                 for vals in rows:
                     if len(vals) < 3 or vals[0] in (None, "Lane ID"):
                         continue
@@ -4175,9 +4181,12 @@ class AIBridge(QObject):
                     label = str(vals[1] or "")
                     v = (vals + [None] * 6)[:6]
                     if label.startswith("Band "):
-                        out["bands"].append({"lane": lane, "band": int(label.split()[1]),
-                                             "intensity": num(v[2]), "band_pct": pct(v[3]),
-                                             "lane_pct": pct(v[4]), "quantity": num(v[5])})
+                        rec = {"lane": lane, "band": int(label.split()[1]),
+                               "intensity": num(v[2]), "band_pct": pct(v[3]),
+                               "lane_pct": pct(v[4]), "quantity": num(v[5])}
+                        if has_conc:
+                            rec["concentration"] = num(vals[6]) if len(vals) > 6 else None
+                        out["bands"].append(rec)
                     elif label in ("All bands", "Whole lane"):
                         out["lane_totals"].append({"lane": lane, "row": label, "intensity": num(v[2]),
                                                    "band_pct": pct(v[3]), "lane_pct": pct(v[4]),

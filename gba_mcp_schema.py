@@ -18,7 +18,7 @@ import os
 import re
 
 SERVER_NAME = "gel-blot-analyzer"
-SERVER_VERSION = "9.9.3"           # reported in serverInfo (keep in step with APP_VERSION)
+SERVER_VERSION = "9.9.4"           # reported in serverInfo (keep in step with APP_VERSION)
 SERVER_TITLE = "Gel Blot Analyzer"
 DEFAULT_PORT = 47615
 # Windows Store (MSIX) builds: App Execution Alias declared in the package manifest, so AI apps
@@ -826,8 +826,9 @@ TOOLS = [
                 "cells": {"type": "array", "items": {"type": "array", "items": {"type": "string"}},
                           "description": "Rows of cell texts, e.g. [[\"IL-2\",\"-\",\"+\"],[\"AAT\",\"+\",\"-\"]]. "
                                          "Empty string = empty cell."},
-                "column_widths_mode": {"type": "string", "enum": ["lanes", "fit", "equal"],
+                "column_widths_mode": {"type": "string", "enum": ["lanes", "boxes", "fit", "equal"],
                                        "description": "lanes = one column per lane (needs top labels); "
+                                                      "boxes = one column per densitometry lane box; "
                                                       "fit = fit the text; equal = all as wide as the "
                                                       "widest. Default: lanes if top labels exist, else fit."},
                 "first_column_is_labels": {"type": "boolean", "default": True,
@@ -1054,7 +1055,7 @@ TOOLS = [
             "align": {"type": "string", "enum": ["left", "center", "right"]},
             "outline": {"type": "boolean"}, "inner_lines": {"type": "boolean"},
             "first_column_is_labels": {"type": "boolean"},
-            "column_widths_mode": {"type": "string", "enum": ["fit", "equal", "lanes"]},
+            "column_widths_mode": {"type": "string", "enum": ["fit", "equal", "lanes", "boxes"]},
             "column_widths": {"type": "array", "items": {"type": ["number", "null"]}},
             "row_heights": {"type": "array", "items": {"type": ["number", "null"]}},
             "thickness": {"type": "number"},
