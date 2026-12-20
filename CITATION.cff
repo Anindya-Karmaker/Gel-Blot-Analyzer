@@ -1,0 +1,44 @@
+cff-version: 1.2.0
+message: "If you use this software in a poster or publication, please cite it using the metadata below."
+type: software
+title: "Gel Blot Analyzer"
+abstract: >-
+  Gel Blot Analyzer (GBA) is a free, open-source desktop application for the
+  annotation and quantitative analysis of gel electrophoresis and western blot
+  images. It combines image adjustment and transformation, standard and custom
+  markers, automatic lane and band detection, densitometry with background
+  subtraction, molecular-weight prediction, standard-curve quantification and
+  glycoform/oligomer prediction, and can be operated by AI assistants through a
+  local Model Context Protocol interface.
+authors:
+  - given-names: Anindya
+    family-names: Karmaker
+    affiliation: "Department of Chemical Engineering, University of California, Davis"
+  - given-names: Karen
+    family-names: McDonald
+    affiliation: "Department of Chemical Engineering, University of California, Davis"
+  - given-names: Somen
+    family-names: Nandi
+    affiliation: "Department of Chemical Engineering, University of California, Davis"
+version: "9.9.5"
+date-released: "2026-12-19"
+doi: "10.5281/zenodo.21963676"
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.21963676"
+    description: "Concept DOI: all versions (resolves to the latest release)"
+  - type: doi
+    value: "10.5281/zenodo.25439373"
+    description: "Version DOI: Gel Blot Analyzer v9.9.5"
+repository-code: "https://github.com/Anindya-Karmaker/Gel-Blot-Analyzer"
+url: "https://github.com/Anindya-Karmaker/Gel-Blot-Analyzer"
+license: MIT
+keywords:
+  - gel electrophoresis
+  - western blot
+  - densitometry
+  - image analysis
+  - SDS-PAGE
+  - molecular weight
+  - bioinformatics
+  - Model Context Protocol

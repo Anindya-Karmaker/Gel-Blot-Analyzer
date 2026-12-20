@@ -260,10 +260,27 @@ If you are using this software for poster/paper publication, please cite it usin
 
 [![DOI](https://zenodo.org/badge/908003915.svg)](https://doi.org/10.5281/zenodo.21963676)
 
+The citation metadata are in [`CITATION.cff`](CITATION.cff): use **Cite this repository** in the sidebar of this page for APA or BibTeX.
 
-OR (APA Style)
+**APA style**
 
-Karmaker, A., McDonald, K., & Nandi, S. (2026). Gel-Blot-Analyzer [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.21963676
+Karmaker, A., McDonald, K., & Nandi, S. (2026). *Gel Blot Analyzer* (Version 9.9.5) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.21963676
+
+**BibTeX**
+
+```bibtex
+@software{Karmaker_Gel_Blot_Analyzer_2026,
+  author    = {Karmaker, Anindya and McDonald, Karen and Nandi, Somen},
+  title     = {Gel Blot Analyzer},
+  version   = {9.9.5},
+  year      = {2026},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.21963676},
+  url       = {https://github.com/Anindya-Karmaker/Gel-Blot-Analyzer}
+}
+```
+
+The DOI above always resolves to the latest version. To cite exactly v9.9.5, use its version DOI [10.5281/zenodo.25439373](https://doi.org/10.5281/zenodo.25439373).
 
 ---
 
