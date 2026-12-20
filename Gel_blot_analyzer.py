@@ -86,7 +86,7 @@ else:
 
 # Application metadata used by the splash screen.
 APP_NAME = "Gel Blot Analyzer"
-APP_VERSION = "9.9.4"
+APP_VERSION = "9.9.5"
 APP_DEVELOPER = "Anindya Karmaker"
 
 APP_GLOBAL_WINDOW_HEIGHT = 1000
@@ -21625,6 +21625,7 @@ if __name__ == "__main__":
                 # i.e. it was produced by 'Copy Current' / 'Set Current as Base' and no
                 # different image has been loaded since. See _overlay_base_layer_active().
                 self._image1_shadows_master = False
+                self._main_is_composite = False
                 self.channel_mixer_data = {'r': 100, 'g': 100, 'b': 100, 'mono': False}
                 self.unsharp_mask_data = {'amount': 0, 'radius': 1.0, 'threshold': 0}
                 self.clahe_data = {'clip_limit': 1.0, 'tile_size': 2}
@@ -22519,7 +22520,10 @@ if __name__ == "__main__":
                 settings_dict = {}
             
                 if self.adjustment_context == "Main Image":
-                    source_image = self.image_master
+                    if self._composite_mode() and getattr(self, '_levels_source_busy', False):
+                        return
+                    source_image = (self._composite_levels_source() if self._composite_mode()
+                                    else self.image_master)
                     settings_dict = {
                         'is_inverted': self.main_image_is_inverted,
                     }
@@ -25423,6 +25427,13 @@ if __name__ == "__main__":
                    the gel is the longest run of columns and rows that are mostly NOT.
                 3. Otherwise a plain uniform border, as measured by
                    _measure_transparent_margins; failing that, the whole image."""
+                if self._composite_mode():
+                    # v9.9.5: the main image IS the composite of the placed images, so "the
+                    # gel" is the box around what they show (the stored main image underneath
+                    # is hidden and may no longer be where the images are).
+                    u = self._layers_union_box()
+                    if u is not None:
+                        return (u[0], u[1], u[2] - u[0], u[3] - u[1])
                 img = self.image_master if (self.image_master and not self.image_master.isNull()) else self.image
                 if img is None or img.isNull():
                     return None
@@ -25491,6 +25502,40 @@ if __name__ == "__main__":
                     log_traceback()
                 return whole
 
+            def _layer_visible_box(self, idx):
+                """(l, t, r, b) in image px around what layer `idx` shows on the canvas
+                (rotation included, its own transparent border not). None if not placed."""
+                if not self._overlay_layer_placed(idx):
+                    return None
+                if abs(self._layer_rotation_deg(idx)) < 0.01:
+                    return self._layer_box_native(idx)
+                poly = self._layer_polygon_image(idx)
+                if poly is None:
+                    return self._layer_box_native(idx)
+                b = poly.boundingRect()
+                return (b.left(), b.top(), b.right(), b.bottom())
+
+            def _layers_union_box(self):
+                boxes = [b for b in (self._layer_visible_box(1), self._layer_visible_box(2)) if b]
+                if not boxes:
+                    return None
+                return (min(b[0] for b in boxes), min(b[1] for b in boxes),
+                        max(b[2] for b in boxes), max(b[3] for b in boxes))
+
+            def _border_rect_target(self):
+                """What the rectangle tool's double-click draws around: the overlay being
+                adjusted (Adjustment Target) or selected with Move/Resize, else the gel (the
+                composite of the placed images when the main image is their composite).
+                Returns ((x, y, w, h), description)."""
+                idx = self._transform_layer_idx()
+                if not idx and self._layer_selection_visible():
+                    idx = getattr(self, 'selected_overlay_index', 0)
+                if idx and self._overlay_layer_placed(idx):
+                    b = self._layer_visible_box(idx)
+                    if b:
+                        return (b[0], b[1], b[2] - b[0], b[3] - b[1]), f"Image {idx}"
+                return self._gel_content_rect(), "the gel"
+
             def add_gel_border_rectangle(self):
                 """Draw a rectangle exactly around the gel/blot picture (not the padding or
                 the label area). Triggered by DOUBLE-CLICKING the rectangle tool; uses the
@@ -25500,7 +25545,7 @@ if __name__ == "__main__":
                 try:
                     # The double-click's first click armed the Draw Rectangle tool: leave it.
                     self._cancel_all_interaction_modes()
-                    rect = self._gel_content_rect()
+                    rect, what = self._border_rect_target()
                     if rect is None:
                         return False
                     x, y, w, h = rect
@@ -25508,8 +25553,9 @@ if __name__ == "__main__":
                         if sd.get('type') == 'rectangle' and not sd.get('table'):
                             try:
                                 if all(abs(float(a) - float(b)) <= 1.0 for a, b in zip(sd['rect'], rect)):
-                                    self.show_mode_status("The gel already has a border rectangle — use "
-                                                          "Move/Resize to change it (double-click it to edit).")
+                                    self.show_mode_status(f"{what[0].upper() + what[1:]} already has a border "
+                                                          "rectangle — use Move/Resize to change it "
+                                                          "(double-click it to edit).")
                                     self.update_live_view()
                                     return False
                             except Exception:
@@ -25522,7 +25568,7 @@ if __name__ == "__main__":
                     self.is_modified = True
                     self.update_live_view()
                     self.show_mode_status(
-                        f"Border rectangle drawn around the gel ({int(round(w))} × {int(round(h))} px) — "
+                        f"Border rectangle drawn around {what} ({int(round(w))} × {int(round(h))} px) — "
                         "Ctrl+Z to undo. Use Move/Resize to adjust it, or double-click it there to "
                         "change its color and thickness.")
                     return True
@@ -27613,6 +27659,8 @@ if __name__ == "__main__":
                     # Layer geometry (crop / flip / resize / rotation) -- pixel-free, see
                     # _layer_state_for_undo -- so Crop Image, Uncrop and Flip are undoable.
                     "image1_layer": self._layer_state_for_undo(1),
+                    "main_is_composite": bool(getattr(self, '_main_is_composite', False)),
+                    "image1_shadows_master": bool(getattr(self, '_image1_shadows_master', False)),
                     "image2_layer": self._layer_state_for_undo(2),
 
                     # --- ANALYSIS REGIONS (THE FIX) ---
@@ -27749,7 +27797,7 @@ if __name__ == "__main__":
                             _sl = getattr(self, _name, None)
                             if _sl is not None:
                                 _sl.blockSignals(True)
-                                _sl.setValue(int(_val))
+                                _sl.setValue(int(round(float(_val))))
                                 _sl.blockSignals(False)
                     
                     self.font_family = state_dict['font_family']
@@ -27782,6 +27830,16 @@ if __name__ == "__main__":
                     for _idx in (1, 2):
                         if state_dict.get(f'image{_idx}_layer'):
                             self._restore_layer_state(_idx, state_dict.get(f'image{_idx}_layer'))
+                    if "main_is_composite" in state_dict:
+                        self._main_is_composite = bool(state_dict.get("main_is_composite"))
+                        self._image1_shadows_master = bool(state_dict.get("image1_shadows_master",
+                                                                          self._image1_shadows_master))
+                        for _idx in (1, 2):
+                            if self._overlay_layer_placed(_idx):
+                                try:
+                                    self._update_overlay_preview(_idx)
+                                except Exception:
+                                    log_traceback()
                     try:
                         self._overlay_content_cache = {}
                     except Exception:
@@ -27814,6 +27872,9 @@ if __name__ == "__main__":
                     self.live_view_label.bounding_box_preview = state_dict.get("single_bounding_box", None)
 
                     # 2. Restore UI - Adjustment Sliders (Safe to do early)
+                    if self.adjustment_context == "Main Image":
+                        # the Levels range follows the main image / composite (v9.9.5)
+                        self._update_level_slider_ranges_and_defaults()
                     self._load_adjustments_to_ui("Main Image")
                     lg_settings = state_dict['levels_gamma']
                     self.black_point_slider.setValue(lg_settings.get('black_point', 0))
@@ -30033,7 +30094,13 @@ if __name__ == "__main__":
                 _flipv1 = QPushButton("Flip V")
                 _flipv1.setToolTip("Mirror Image 1 top-bottom (this layer only).")
                 _flipv1.clicked.connect(lambda _=False, _i=1: self.flip_layer(_i, False))
-                for _b in (self.image1_crop_button, _uncrop1, _fliph1, _flipv1):
+                _applyrot1 = QPushButton("Apply Rotation")
+                _applyrot1.setToolTip("Apply Image 1's Rotation so it becomes upright on the canvas, "
+                                        "as Apply Rotation does for the main image (undoable).\n"
+                                        "Crops after this are upright rectangles on the canvas.")
+                _applyrot1.clicked.connect(lambda _=False, _i=1: (self.bake_layer_rotation(_i)
+                                                                    or self.show_mode_status(f"Image {_i}: set a Rotation first.")))
+                for _b in (self.image1_crop_button, _uncrop1, _fliph1, _flipv1, _applyrot1):
                     _edit_row1.addWidget(_b)
                 _img1_vbox.addWidget(_edit_row1_box)
 
@@ -30127,7 +30194,13 @@ if __name__ == "__main__":
                 _flipv2 = QPushButton("Flip V")
                 _flipv2.setToolTip("Mirror Image 2 top-bottom (this layer only).")
                 _flipv2.clicked.connect(lambda _=False, _i=2: self.flip_layer(_i, False))
-                for _b in (self.image2_crop_button, _uncrop2, _fliph2, _flipv2):
+                _applyrot2 = QPushButton("Apply Rotation")
+                _applyrot2.setToolTip("Apply Image 2's Rotation so it becomes upright on the canvas, "
+                                        "as Apply Rotation does for the main image (undoable).\n"
+                                        "Crops after this are upright rectangles on the canvas.")
+                _applyrot2.clicked.connect(lambda _=False, _i=2: (self.bake_layer_rotation(_i)
+                                                                    or self.show_mode_status(f"Image {_i}: set a Rotation first.")))
+                for _b in (self.image2_crop_button, _uncrop2, _fliph2, _flipv2, _applyrot2):
                     _edit_row2.addWidget(_b)
                 _img2_vbox.addWidget(_edit_row2_box)
 
@@ -30643,8 +30716,11 @@ if __name__ == "__main__":
                         continue
                     try:
                         px, py = getattr(self, f'image{idx}_position')
-                        new = (int(round(px + dx)), int(round(py + dy)))
+                        new = (px + dx, py + dy)
+                        if all(abs(v - round(v)) < 1e-3 for v in new):
+                            new = (int(round(new[0])), int(round(new[1])))
                         setattr(self, f'image{idx}_position', new)
+                        new = (int(round(new[0])), int(round(new[1])))     # slider values
                         # Move the sliders WITHOUT re-emitting: _update_overlay_position_from_sliders
                         # would clamp the position back to the slider's current (pre-resize)
                         # range and undo the shift. _update_overlay_slider_ranges() re-syncs
@@ -30685,6 +30761,268 @@ if __name__ == "__main__":
                     if sl is not None:
                         sl.setValue(max(sl.minimum(), min(val, sl.maximum())))
 
+            # ---- v9.9.5 composite model --------------------------------------------------
+            # When an image is dropped / pasted ON or BESIDE the open one, the open image
+            # becomes Image 1 and the new one Image 2. "Main Image" is then the COMPOSITE of
+            # the two: Image and Contrast settings for Main Image apply over both images
+            # (Overlay 1 / Overlay 2 adjust one alone), and Rotation, Skew, Edit Corners,
+            # Flip and Crop for Main Image transform the whole picture, both images together.
+            # The stored main image is only the stage underneath and is never painted.
+
+            def _composite_mode(self):
+                return bool(getattr(self, '_main_is_composite', False)) and self._overlay_layers_live()
+
+            def _adopt_main_as_image1(self):
+                """Make the open image Image 1, placed exactly where it is, with its own
+                adjustments; the main image's adjustments return to neutral (they now act on
+                the composite). Returns True if done."""
+                master = getattr(self, 'image_master', None)
+                if master is None or master.isNull() or self._overlay_layer_placed(1):
+                    return False
+                cur1 = getattr(self, 'image1_original', None)
+                if (cur1 is not None and not cur1.isNull()
+                        and not getattr(self, '_image1_shadows_master', False)):
+                    return False          # Image 1 holds another picture: leave it alone
+                if self.adjustment_context == "Main Image":
+                    self._save_current_ui_adjustments()
+                lg = dict(getattr(self, 'main_levels_gamma', None) or
+                          self._get_default_adjustments(for_image=master)['levels_gamma'])
+                self.image1_adjustments = {
+                    'is_inverted': bool(self.main_image_is_inverted),
+                    'levels_gamma': lg,
+                    'channel_mixer': dict(self.channel_mixer_data),
+                    'unsharp_mask': dict(self.unsharp_mask_data),
+                    'clahe': dict(self.clahe_data)}
+                self.image1_original = master.copy()
+                self.image1_annotations = None
+                self._layer1_built_key = None
+                self._layer_sync_source(1)
+                self._layer1_user_filled = True
+                for name, val in (('image1_rotation_slider', 0),
+                                  ('image1_resize_slider', 100 * self.OVERLAY_RESIZE_STEPS_PER_PERCENT),
+                                  ('image1_blend_slider', 100)):
+                    sl = getattr(self, name, None)
+                    if sl is not None:
+                        sl.blockSignals(True); sl.setValue(val); sl.blockSignals(False)
+                for name, txt in (('image1_rotation_label', "0.0°"), ('image1_blend_label', "100%")):
+                    lb = getattr(self, name, None)
+                    if lb is not None:
+                        lb.setText(txt)
+                lb = getattr(self, 'image1_resize_label', None)
+                if lb is not None:
+                    try:
+                        lb.setText(self._fmt_resize_percent(100 * self.OVERLAY_RESIZE_STEPS_PER_PERCENT))
+                    except Exception:
+                        pass
+                self._set_layer_position(1, (0, 0), exact=True)
+                self._image1_shadows_master = True
+                self._main_is_composite = True
+                _ref8 = QImage(1, 1, QImage.Format_ARGB32)
+                d = self._get_default_adjustments(for_image=_ref8)
+                self.main_image_is_inverted = False
+                self.main_levels_gamma = dict(d['levels_gamma'])
+                self.main_levels_gamma['white_point'] = 255
+                self.main_levels_gamma['black_point'] = 0
+                self.channel_mixer_data = dict(d['channel_mixer'])
+                self.unsharp_mask_data = dict(d['unsharp_mask'])
+                self.clahe_data = dict(d['clahe'])
+                if self.adjustment_context == "Main Image":
+                    self._update_level_slider_ranges_and_defaults()
+                    self._load_adjustments_to_ui("Main Image")
+                try:
+                    self.adjustment_context_combo.model().item(1).setEnabled(True)
+                except Exception:
+                    pass
+                self._update_overlay_preview(1)
+                return True
+
+            def _composite_main_settings_for(self, img):
+                """The main image's adjustments, to apply over layer pixels `img` when the main
+                image is the composite. Levels are raw-valued for the stored main image, so
+                they are carried over as FRACTIONS of its range into `img`'s range. None when
+                the main settings are all neutral."""
+                m = self._main_layer_settings()
+                d = self._get_default_adjustments()
+                mx_m = 255.0                     # Main Image levels are 8-bit display values here
+                mx_i = 65535.0 if self._qimage_is_16bit(img) else 255.0
+                lg = dict(m['levels_gamma'])
+                neutral = (not m.get('is_inverted')
+                           and int(lg.get('black_point', 0)) <= 0
+                           and int(lg.get('white_point', mx_m)) >= int(mx_m)
+                           and int(lg.get('gamma', 100)) == 100
+                           and m['channel_mixer'] == d['channel_mixer']
+                           and float(m['unsharp_mask'].get('amount', 0)) <= 0
+                           and float(m['clahe'].get('clip_limit', 1.0)) <= 1.0)
+                if neutral:
+                    return None
+                lg['black_point'] = int(round(float(lg.get('black_point', 0)) / mx_m * mx_i))
+                lg['white_point'] = int(round(float(lg.get('white_point', mx_m)) / mx_m * mx_i))
+                out = dict(m); out['levels_gamma'] = lg
+                return out
+
+            def _composite_levels_source(self):
+                """What Main Image's Levels act on while it is the composite: the placed images
+                with their OWN adjustments (not the main ones), composited, 8-bit."""
+                try:
+                    key = [self.image_master.width(), self.image_master.height(),
+                           tuple(self._overlay_effective_opacities())]
+                    for i in (1, 2):
+                        if self._overlay_layer_placed(i):
+                            src = getattr(self, f'image{i}_original')
+                            key.append((i, src.cacheKey(), repr(getattr(self, f'image{i}_adjustments', None)),
+                                        tuple(getattr(self, f'image{i}_position')),
+                                        self._overlay_scale_factor(i), self._layer_rotation_deg(i)))
+                    key = tuple(key)
+                except Exception:
+                    return None
+                c = getattr(self, '_levels_source_cache', None)
+                if c is not None and c[0] == key:
+                    return c[1]
+                if getattr(self, '_levels_source_busy', False):
+                    return None          # the adjustment pipeline refreshes the histogram itself
+                self._levels_source_busy = True
+                try:
+                    px = {}
+                    for i in (1, 2):
+                        if self._overlay_layer_placed(i):
+                            px[i] = self._apply_all_adjustments_to_image(
+                                getattr(self, f'image{i}_original'),
+                                getattr(self, f'image{i}_adjustments', None) or {})
+                    img = self._render_layer_composite(raw=False, pixels_override=px)
+                finally:
+                    self._levels_source_busy = False
+                if img is not None and not img.isNull():
+                    img = img.convertToFormat(QImage.Format_ARGB32)
+                self._levels_source_cache = (key, img)
+                return img
+
+            def _cached_display_composite(self):
+                """The displayed composite of the placed images (display adjustments), cached
+                while nothing about the layers changes."""
+                try:
+                    key = [self.image_master.cacheKey(), self.image_master.width(), self.image_master.height(),
+                           tuple(self._overlay_effective_opacities())]
+                    for i in (1, 2):
+                        if self._overlay_layer_placed(i):
+                            pv = getattr(self, f'image{i}_adjusted_preview', None)
+                            key.append((i, pv.cacheKey() if pv is not None else None,
+                                        tuple(getattr(self, f'image{i}_position')),
+                                        self._overlay_scale_factor(i), self._layer_rotation_deg(i)))
+                    key = tuple(key)
+                except Exception:
+                    return None
+                c = getattr(self, '_display_composite_cache', None)
+                if c is not None and c[0] == key:
+                    return c[1]
+                img = self._render_layer_composite(raw=False)
+                self._display_composite_cache = (key, img)
+                return img
+
+            def _layer_canvas_matrix(self, idx):
+                """3x3 matrix: layer `idx`'s displayed pixels -> canvas (image) px, as drawn
+                (position, Resize %, rotation about its centre)."""
+                img = getattr(self, f'image{idx}_original')
+                w, h = float(img.width()), float(img.height())
+                s = float(self._overlay_scale_factor(idx))
+                px, py = getattr(self, f'image{idx}_position')
+                a = math.radians(self._layer_rotation_deg(idx))
+                c, sn = math.cos(a), math.sin(a)
+                T = lambda x, y: np.array([[1, 0, x], [0, 1, y], [0, 0, 1]], dtype=np.float64)
+                R = np.array([[c, -sn, 0], [sn, c, 0], [0, 0, 1]], dtype=np.float64)
+                S = np.array([[s, 0, 0], [0, s, 0], [0, 0, 1]], dtype=np.float64)
+                return T(px + w * s / 2.0, py + h * s / 2.0) @ R @ T(-w * s / 2.0, -h * s / 2.0) @ S
+
+            def _layer_apply_canvas_matrix(self, idx, G):
+                """Transform layer `idx` by the canvas matrix G (old canvas px -> new canvas px),
+                the same way the main image was just transformed: the layer becomes an upright
+                image (non-destructive warp geometry) at its new place. A pure move needs no
+                resampling and only changes the position."""
+                if not self._overlay_layer_placed(idx) or self._layer_sync_source(idx) is None:
+                    return False
+                self._layer_preview_revert(idx)
+                G = np.asarray(G, dtype=np.float64)
+                if G.shape == (2, 3):
+                    G = np.vstack([G, [0.0, 0.0, 1.0]])
+                img = getattr(self, f'image{idx}_original')
+                w, h = float(img.width()), float(img.height())
+                s = float(self._overlay_scale_factor(idx))
+                Hm = G @ self._layer_canvas_matrix(idx)
+                Hm = Hm / Hm[2, 2]
+                if (abs(Hm[2, 0]) < 1e-12 and abs(Hm[2, 1]) < 1e-12 and abs(Hm[0, 1]) < 1e-9
+                        and abs(Hm[1, 0]) < 1e-9 and abs(Hm[0, 0] - s) < 1e-9 and abs(Hm[1, 1] - s) < 1e-9):
+                    self._set_layer_position(idx, (Hm[0, 2], Hm[1, 2]), exact=True)
+                    return True
+                pts = np.array([[0, 0, 1], [w, 0, 1], [w, h, 1], [0, h, 1]], dtype=np.float64).T
+                q = Hm @ pts
+                q = q[:2] / q[2]
+                x0, y0 = float(q[0].min()), float(q[1].min())
+                x1, y1 = float(q[0].max()), float(q[1].max())
+                ow = max(1, int(math.ceil((x1 - x0) / s - 1e-6)))
+                oh = max(1, int(math.ceil((y1 - y0) / s - 1e-6)))
+                T = np.array([[1, 0, -x0], [0, 1, -y0], [0, 0, 1]], dtype=np.float64)
+                Si = np.array([[1.0 / s, 0, 0], [0, 1.0 / s, 0], [0, 0, 1]], dtype=np.float64)
+                W = Si @ T @ Hm
+                g_new = self._layer_warp_geom(idx, W, ow, oh)
+                rs = getattr(self, f'image{idx}_rotation_slider', None)
+                if rs is not None:
+                    rs.blockSignals(True); rs.setValue(0); rs.blockSignals(False)
+                lb = getattr(self, f'image{idx}_rotation_label', None)
+                if lb is not None:
+                    lb.setText("0.0°")
+                self._layer_build(idx, g_new)
+                self._set_layer_position(idx, (x0, y0), exact=True)
+                return True
+
+            def _layer_crop_to_canvas(self, idx, W, H):
+                """Crop layer `idx` to the canvas rectangle (0, 0, W, H) -- what the main image
+                was just cropped to. A layer left wholly outside is taken off the canvas."""
+                if not self._overlay_layer_placed(idx):
+                    return
+                if abs(self._layer_rotation_deg(idx)) >= 0.01:
+                    self._layer_apply_canvas_matrix(idx, np.eye(3))
+                img = getattr(self, f'image{idx}_original')
+                s = float(self._overlay_scale_factor(idx))
+                px, py = getattr(self, f'image{idx}_position')
+                x0 = max(0.0, (0.0 - px) / s); y0 = max(0.0, (0.0 - py) / s)
+                x1 = min(float(img.width()), (W - px) / s); y1 = min(float(img.height()), (H - py) / s)
+                if x1 - x0 < 1 or y1 - y0 < 1:
+                    (self.remove_image1 if idx == 1 else self.remove_image2)()
+                    return
+                if x0 > 1e-6 or y0 > 1e-6 or x1 < img.width() - 1e-6 or y1 < img.height() - 1e-6:
+                    self.crop_layer_to_rect(idx, x0, y0, x1 - x0, y1 - y0, record_undo=False)
+
+            def _flip_layers_in_place(self, horizontal):
+                """Pre-9.9.5 behaviour of the main Flip for overlays that are NOT part of a
+                composite: every loaded overlay is mirrored where it is."""
+                prev = getattr(self, '_suppress_state_save', False)
+                self._suppress_state_save = True        # one undo step with the main flip
+                try:
+                    for i in (1, 2):
+                        src = getattr(self, f'image{i}_original', None)
+                        if src is not None and not src.isNull():
+                            try:
+                                self.flip_layer(i, horizontal)
+                            except Exception:
+                                log_traceback()
+                finally:
+                    self._suppress_state_save = prev
+
+            def _composite_apply_matrix(self, G, crop_to=None):
+                """Main Image transformed while it is the composite: every placed image gets
+                the same transform (and, for a crop / perspective, the same crop)."""
+                for i in (1, 2):
+                    if self._overlay_layer_placed(i):
+                        try:
+                            self._layer_apply_canvas_matrix(i, G)
+                            if crop_to is not None:
+                                self._layer_crop_to_canvas(i, *crop_to)
+                        except Exception:
+                            log_traceback()
+                self._overlay_content_cache = {}
+                for i in (1, 2):
+                    if self._overlay_layer_placed(i):
+                        self._update_overlay_preview(i)
+
             def _overlay_base_layer_active(self):
                 """True when Image 1 (Base) is placed, so IT is the bottom layer of the
                 composite and the main image must NOT also be painted underneath.
@@ -30716,6 +31054,8 @@ if __name__ == "__main__":
                 still applies to the case it was written for, while an Image 1 that came
                 from some OTHER picture now composites on top of the current image instead
                 of replacing it."""
+                if self._composite_mode():
+                    return True           # v9.9.5: the main image is the composite itself
                 img1 = getattr(self, 'image1_original', None)
                 if not (hasattr(self, 'image1_position')
                         and img1 is not None and not img1.isNull()):
@@ -30819,7 +31159,8 @@ if __name__ == "__main__":
                         return None
                     out = QImage(src)
                     adj = getattr(self, f'image{idx}_adjustments', None) or {}
-                    if adj.get('is_inverted', False):
+                    if bool(adj.get('is_inverted', False)) != bool(
+                            self._composite_mode() and self.main_image_is_inverted):
                         out = out.copy()
                         out.invertPixels()
                     return out
@@ -30832,7 +31173,7 @@ if __name__ == "__main__":
                     prev = getattr(self, f'image{idx}_adjusted_preview', None)
                 return prev if (prev is not None and not prev.isNull()) else None
 
-            def _render_layer_composite(self, raw=False, for_analysis=False):
+            def _render_layer_composite(self, raw=False, for_analysis=False, pixels_override=None):
                 """Composite of the main image and the placed layers at the master's native
                 size -- the single source every pixel consumer uses while layers are live
                 (Rasterize, densitometry, lane / gel analysis). Mirrors the live preview:
@@ -30848,7 +31189,8 @@ if __name__ == "__main__":
                 layers = {}
                 for i in (1, 2):
                     if self._overlay_layer_placed(i):
-                        px = self._layer_pixels_for_composite(i, raw)
+                        px = (pixels_override.get(i) if pixels_override is not None
+                              else self._layer_pixels_for_composite(i, raw))
                         if px is not None:
                             layers[i] = px
                 base_active = self._overlay_base_layer_active()
@@ -31106,13 +31448,13 @@ if __name__ == "__main__":
                     return None
                 return (pos[0] + img.width() * s / 2.0, pos[1] + img.height() * s / 2.0)
 
-            def _layer_recenter(self, idx, center):
+            def _layer_recenter(self, idx, center, exact=False):
                 if center is None or not hasattr(self, f'image{idx}_position'):
                     return
                 img = getattr(self, f'image{idx}_original')
                 s = float(self._overlay_scale_factor(idx))
                 self._set_layer_position(idx, (center[0] - img.width() * s / 2.0,
-                                               center[1] - img.height() * s / 2.0))
+                                               center[1] - img.height() * s / 2.0), exact=exact)
 
             def _layer_keep_on_canvas(self, idx, was_inside):
                 """After a skew / perspective change, nudge a layer that lay fully on the
@@ -31180,6 +31522,9 @@ if __name__ == "__main__":
                     self._layer_preview_revert()
                     if abs(taper) < 0.005:
                         return
+                    if abs(self._layer_rotation_deg(idx)) >= 0.01:
+                        # v9.9.5: skew the upright layer (pending rotation applied first).
+                        self.bake_layer_rotation(idx, record_undo=True, quiet=True)
                     cur = getattr(self, f'image{idx}_original')
                     pv = {'idx': idx, 'geom': self._layer_geom(idx),
                           'pos': getattr(self, f'image{idx}_position', None),
@@ -31242,6 +31587,19 @@ if __name__ == "__main__":
                         self.cancel_rectangle_crop_mode()
                     except Exception:
                         log_traceback()
+                if idx != prev and hasattr(self, 'crop_x_start_slider'):
+                    # v9.9.5: the crop sliders follow the target. On an overlay they work at
+                    # once (as on the main image after drawing an area); back on the main
+                    # image they wait for a drawn area again.
+                    try:
+                        self.crop_rectangle_coords = None
+                        self.live_view_label.clear_crop_preview()
+                        self._set_crop_sliders_percent(0.0, 100.0, 0.0, 100.0, enable=False)
+                        for _sl in (self.crop_x_start_slider, self.crop_x_end_slider,
+                                    self.crop_y_start_slider, self.crop_y_end_slider):
+                            _sl.setEnabled(bool(idx))
+                    except Exception:
+                        log_traceback()
                 o = getattr(self, 'orientation_slider', None); t = getattr(self, 'taper_skew_slider', None)
                 if o is None or t is None:
                     self._transform_tab_target = idx
@@ -31265,14 +31623,6 @@ if __name__ == "__main__":
                 if hasattr(self, 'taper_skew_label'):
                     self.taper_skew_label.setText(f"Skew ({t.value() / 100.0:+0.2f})")
                 self._transform_tab_target = idx
-                lb = getattr(self, 'transform_target_label', None)
-                if lb is not None:
-                    if idx:
-                        lb.setText(f"Transforming: Image {idx} (Overlay {idx}) — set by Adjustment "
-                                   "Target on the Image and Contrast tab. Padding applies to the whole canvas.")
-                        lb.setVisible(True)
-                    else:
-                        lb.setVisible(False)
                 self.update_live_view()
 
             def _on_orientation_slider_for_layer(self, value):
@@ -31288,6 +31638,59 @@ if __name__ == "__main__":
                 lb = getattr(self, f'image{idx}_rotation_label', None)
                 if lb is not None:
                     lb.setText(f"{v / 10.0:.1f}°")
+
+            def _layer_rotation_bake(self, idx, deg=None):
+                """(W, out_w, out_h): the matrix that rotates layer `idx` AS DISPLAYED by `deg`
+                about its centre into an upright image just large enough to hold it -- the
+                same thing Apply Rotation does to the main image."""
+                img = getattr(self, f'image{idx}_original')
+                w, h = float(img.width()), float(img.height())
+                a = math.radians(self._layer_rotation_deg(idx) if deg is None else deg)
+                c, sn = math.cos(a), math.sin(a)
+                nw = abs(w * c) + abs(h * sn); nh = abs(w * sn) + abs(h * c)
+                out_w, out_h = int(math.ceil(nw - 1e-6)), int(math.ceil(nh - 1e-6))
+                T1 = np.array([[1, 0, -w / 2.0], [0, 1, -h / 2.0], [0, 0, 1]], dtype=np.float64)
+                R = np.array([[c, -sn, 0], [sn, c, 0], [0, 0, 1]], dtype=np.float64)
+                T2 = np.array([[1, 0, out_w / 2.0], [0, 1, out_h / 2.0], [0, 0, 1]], dtype=np.float64)
+                return T2 @ R @ T1, out_w, out_h
+
+            def bake_layer_rotation(self, idx, record_undo=True, quiet=False):
+                """Apply Rotation for a layer (v9.9.5), exactly like the main image: the
+                rotation is written into the layer's (non-destructive) geometry, the layer
+                becomes an upright image with transparent corners, it stays exactly where it
+                was on the canvas, and the rotation slider goes back to 0. Crops after this are
+                upright on the canvas. Returns True if a rotation was applied."""
+                deg = self._layer_rotation_deg(idx)
+                if abs(deg) < 0.01 or self._layer_sync_source(idx) is None:
+                    return False
+                self._layer_preview_revert(idx)
+                center = self._layer_center_pos(idx)
+                if record_undo:
+                    self.save_state()
+                W, ow, oh = self._layer_rotation_bake(idx, deg)
+                g_new = self._layer_warp_geom(idx, W, ow, oh)
+                rs = getattr(self, f'image{idx}_rotation_slider', None)
+                if rs is not None:
+                    rs.blockSignals(True); rs.setValue(0); rs.blockSignals(False)
+                lb = getattr(self, f'image{idx}_rotation_label', None)
+                if lb is not None:
+                    lb.setText("0.0°")
+                o = getattr(self, 'orientation_slider', None)
+                if o is not None and self._transform_layer_idx() == idx:
+                    o.blockSignals(True); o.setValue(0); o.blockSignals(False)
+                    try:
+                        self._update_rotation_label(0)
+                    except Exception:
+                        pass
+                self._layer_build(idx, g_new)
+                if center is not None:
+                    self._layer_recenter(idx, center, exact=True)
+                self.is_modified = True
+                self.update_live_view()
+                if not quiet:
+                    self.show_mode_status(f"Rotation {deg:+.1f}° applied to Image {idx} (Overlay); "
+                                          "it is now upright on the canvas. Undo reverts it.")
+                return True
 
             def _layer_rotation_deg(self, idx):
                 rs = getattr(self, f'image{idx}_rotation_slider', None)
@@ -31310,10 +31713,19 @@ if __name__ == "__main__":
                 ny = pos[1] + s * (hAy - hBy) + (sn * vx + cs * vy)
                 return (nx, ny)
 
-            def _set_layer_position(self, idx, xy):
-                new = (int(round(xy[0])), int(round(xy[1])))
+            def _set_layer_position(self, idx, xy, exact=False):
+                """Place layer `idx` with its top-left at `xy` (image px). exact=True keeps a
+                fractional position (v9.9.5: baking a rotation and Align Ladder must not move
+                the layer by up to half a pixel); the sliders show the nearest whole pixel."""
+                if exact:
+                    new = (round(float(xy[0]), 3), round(float(xy[1]), 3))
+                    if abs(new[0] - round(new[0])) < 1e-3 and abs(new[1] - round(new[1])) < 1e-3:
+                        new = (int(round(new[0])), int(round(new[1])))
+                else:
+                    new = (int(round(xy[0])), int(round(xy[1])))
                 setattr(self, f'image{idx}_position', new)
-                for name, val in ((f'image{idx}_left_slider', new[0]), (f'image{idx}_top_slider', new[1])):
+                shown = (int(round(new[0])), int(round(new[1])))
+                for name, val in ((f'image{idx}_left_slider', shown[0]), (f'image{idx}_top_slider', shown[1])):
                     sl = getattr(self, name, None)
                     if sl is not None:
                         sl.blockSignals(True)
@@ -31321,7 +31733,7 @@ if __name__ == "__main__":
                             sl.setRange(min(sl.minimum(), val), max(sl.maximum(), val))
                         sl.setValue(val)
                         sl.blockSignals(False)
-                for name, val in ((f'image{idx}_pos_x_label', new[0]), (f'image{idx}_pos_y_label', new[1])):
+                for name, val in ((f'image{idx}_pos_x_label', shown[0]), (f'image{idx}_pos_y_label', shown[1])):
                     lb = getattr(self, name, None)
                     if lb is not None:
                         lb.setText(str(val))
@@ -31363,7 +31775,7 @@ if __name__ == "__main__":
                 g['crop'] = None if tuple(new_c) == full else tuple(int(v) for v in new_c)
                 self._layer_build(idx, g)
                 if placed:
-                    self._set_layer_position(idx, new_pos)
+                    self._set_layer_position(idx, new_pos, exact=True)
                 self.is_modified = True
                 self.update_live_view()
                 return True
@@ -31447,6 +31859,24 @@ if __name__ == "__main__":
                     # the old picture on the canvas instead of the one just copied.
                     self._layer_sync_source(idx)
                     src = getattr(self, f'_layer{idx}_source', None)
+                    # v9.9.5: grayscale / 8-bit of a placed image changed its own pixels; undo and
+                    # redo swap between exactly those two versions (nothing else is restored).
+                    alt = getattr(self, f'_layer{idx}_src_alt', None) or {}
+                    if (src is not None and st.get('src_key') is not None and st.get('src_key') != src.cacheKey()
+                            and src.cacheKey() in alt and st.get('src_key') in alt):
+                        _img, _adj = alt[st['src_key']]
+                        src = QImage(_img)
+                        alt[src.cacheKey()] = (QImage(src), copy.deepcopy(_adj))
+                        setattr(self, f'_layer{idx}_source', src)
+                        if _adj is not None:
+                            setattr(self, f'image{idx}_adjustments', copy.deepcopy(_adj))
+                            if getattr(self, 'adjustment_context', '').startswith(f"Overlay {idx}"):
+                                self._update_level_slider_ranges_and_defaults()
+                                self._load_adjustments_to_ui(self.adjustment_context)
+                        st = dict(st); st['src_key'] = src.cacheKey()
+                        self._layer_build(idx, dict(st.get('geom') or self._layer_geom_default()))
+                        cur = getattr(self, f'image{idx}_original', None)
+                        self._update_overlay_preview(idx)
                     # Only when the buffer still holds the SAME source the snapshot described.
                     if src is not None and st.get('src_key') == src.cacheKey() and 'annotations' in st:
                         # Labels that came with the panel (pending until converted / rasterized).
@@ -31611,9 +32041,13 @@ if __name__ == "__main__":
                 # Stay armed so the crop can be refined; Esc / the button ends it.
 
             def crop_layer_from_label_rect(self, idx, rect_ls):
-                """Crop layer `idx` to a rectangle drawn in (unzoomed) label space. For a
-                rotated layer the rectangle is taken in the layer's own axes (the bounding box
-                of the drawn rectangle's corners in layer pixels)."""
+                """Crop layer `idx` to a rectangle drawn in (unzoomed) label space. v9.9.5: as
+                for the main image, a pending rotation is applied first, so the crop is the
+                upright rectangle that was drawn (it used to be taken in the tilted layer's
+                own axes). Rotation + crop are one undo step."""
+                baked = False
+                if abs(self._layer_rotation_deg(idx)) >= 0.01:
+                    baked = self.bake_layer_rotation(idx, record_undo=True, quiet=True)
                 t = self._layer_label_transform(idx)
                 if t is None:
                     return False
@@ -31623,7 +32057,8 @@ if __name__ == "__main__":
                 pts = [inv.map(c) for c in (rect_ls.topLeft(), rect_ls.topRight(),
                                              rect_ls.bottomRight(), rect_ls.bottomLeft())]
                 xs = [q.x() for q in pts]; ys = [q.y() for q in pts]
-                return self.crop_layer_to_rect(idx, min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+                return self.crop_layer_to_rect(idx, min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys),
+                                               record_undo=not baked) or baked
 
             def _paint_layer_crop_overlay(self, painter, zoom):
                 """Viewer feedback for the Crop Image tool: the layer outline and the live
@@ -31633,7 +32068,7 @@ if __name__ == "__main__":
                     # Transform-tab crop sliders while a layer is targeted: show the area kept
                     li = self._transform_layer_idx()
                     r = self._layer_crop_slider_rect(li) if li else None
-                    t = self._layer_label_transform(li) if r is not None else None
+                    t = self._layer_upright_label_transform(li) if r is not None else None
                     if t is not None:
                         z = zoom if zoom > 0 else 1.0
                         painter.save()
@@ -31778,6 +32213,7 @@ if __name__ == "__main__":
                         'adjustments': dict(getattr(self, f'image{n}_adjustments', None) or {}),
                         'geom': self._layer_geom(n),
                         'shadows_master': bool(n == 1 and getattr(self, '_image1_shadows_master', False)),
+                        'composite': bool(getattr(self, '_main_is_composite', False)),
                         'annotations': ann_out,
                     })
                 if not layers:
@@ -31914,11 +32350,13 @@ if __name__ == "__main__":
                             if w is not None:
                                 w.setText(txt)
                         if rec.get('placed'):
-                            self._set_layer_position(n, rec.get('position', (0, 0)))
+                            self._set_layer_position(n, rec.get('position', (0, 0)), exact=True)
                         elif hasattr(self, f'image{n}_position'):
                             delattr(self, f'image{n}_position')
                         if n == 1:
                             self._image1_shadows_master = bool(rec.get('shadows_master', False))
+                        if rec.get('composite'):
+                            self._main_is_composite = True
                         ann = rec.get('annotations')
                         if ann:
                             ann = dict(ann)
@@ -32004,6 +32442,7 @@ if __name__ == "__main__":
                     except Exception:
                         log_traceback()
                 self._image1_shadows_master = False
+                self._main_is_composite = False
 
             def remove_image1(self):
                 """UNPLACE Image 1: take it off the canvas but KEEP it loaded in the buffer.
@@ -32039,6 +32478,7 @@ if __name__ == "__main__":
                 self.image1_adjusted_preview = None
                 self.image1_adjustments = {}
                 self._image1_shadows_master = False
+                self._main_is_composite = False
                 self._update_overlay_size_labels()
 
                 if hasattr(self, 'load_overlay_button'):
@@ -32875,8 +33315,10 @@ if __name__ == "__main__":
             
             
             
-            def finalize_combined_image(self):
-                """ Rasterizes placed overlays onto a new canvas, baking in their individual adjustments. """
+            def finalize_combined_image(self, quiet=False):
+                """ Rasterizes placed overlays onto a new canvas, baking in their individual adjustments.
+                quiet: report in the status bar instead of a message box (used when adding an
+                image to a figure that already holds two). """
                 has_img1 = hasattr(self, 'image1_original') and self.image1_original and not self.image1_original.isNull() and hasattr(self, 'image1_position')
                 has_img2 = hasattr(self, 'image2_original') and self.image2_original and not self.image2_original.isNull() and hasattr(self, 'image2_position')
                 
@@ -32963,6 +33405,7 @@ if __name__ == "__main__":
                 # The master now CONTAINS Image 1's pixels, so Image 1 is no longer a
                 # duplicate of it and must not suppress it if it is placed again.
                 self._image1_shadows_master = False
+                self._main_is_composite = False
                 # Leave a slot's adjustment context selectable while it still holds an image;
                 # disabling it would strand a retained layer with no way to adjust it.
                 _img1_kept = bool(getattr(self, 'image1_original', None)
@@ -32993,7 +33436,10 @@ if __name__ == "__main__":
                 self.reset_all_adjustments()
                 self._suppress_state_save = False
                 self.update_live_view()
-                
+                if quiet:
+                    self.show_mode_status("The two images were merged (rasterized) into one image.")
+                    return True
+
                 QMessageBox.information(
                     self, "Success", "The overlay(s) have been rasterized onto the image."
                     + (f"\n\n{_imported} label(s)/shape(s) from the copied panel(s) were added as "
@@ -33191,7 +33637,7 @@ if __name__ == "__main__":
                     W, H = float(img.width()), float(img.height())
                     boxes.append((0.0, 0.0, W, H))
                     try:
-                        g = self._gel_content_rect()
+                        g = None if self._composite_mode() else self._gel_content_rect()
                         if g:
                             boxes.append((float(g[0]), float(g[1]), float(g[0] + g[2]), float(g[1] + g[3])))
                     except Exception:
@@ -33429,7 +33875,24 @@ if __name__ == "__main__":
                     idx = self.selected_overlay_index
                     self._smart_guides = []
                     st = self.drag_start_overlay_state
-                    if self._layer_guides_off(event):
+                    # v9.9.5: Shift = move in a straight line (as for markers and shapes). The
+                    # axis is chosen once the mouse has travelled a few screen pixels, and the
+                    # alignment snapping then only works along that axis.
+                    _shift = bool((event.modifiers() | QApplication.keyboardModifiers()) & Qt.ShiftModifier)
+                    _lock_x = _lock_y = False
+                    if _shift:
+                        _zoom = float(self.live_view_label.zoom_level or 1.0)
+                        if delta_ls.manhattanLength() * _zoom < self.DRAG_START_THRESHOLD_PX:
+                            _lock_x = _lock_y = True
+                        elif abs(delta_ls.x()) > abs(delta_ls.y()):
+                            _lock_y = True
+                        else:
+                            _lock_x = True
+                        if _lock_x:
+                            new_native_x = start_native[0]
+                        if _lock_y:
+                            new_native_y = start_native[1]
+                    if self._layer_guides_off(event) or (_lock_x and _lock_y):
                         st['snap_x'] = st['snap_y'] = None
                     else:
                         try:
@@ -33487,6 +33950,10 @@ if __name__ == "__main__":
                                 xsrc = [('L', l), ('C', (l + r) / 2.0), ('R', r)] + \
                                        [(k_[0] + '#', new_native_x) for k_ in st['label_tgt_x']]
                                 dx, cx_ = self._layer_snap_axis(xsrc, txs + st['label_tgt_x'], tol, st.get('snap_x'))
+                                if _lock_x:
+                                    dx, cx_ = 0.0, None
+                                if _lock_y:
+                                    dy, cy_ = 0.0, None
                                 st['snap_x'], st['snap_y'] = cx_, cy_
                                 new_native_x += dx; new_native_y += dy
                                 guides = []
@@ -33512,6 +33979,16 @@ if __name__ == "__main__":
 
                     getattr(self, f'image{idx}_left_slider').setValue(int(round(new_native_x)))
                     getattr(self, f'image{idx}_top_slider').setValue(int(round(new_native_y)))
+                    # v9.9.5: on a snapped axis the layer goes EXACTLY onto the target (e.g. its
+                    # 250 label on the image's 250 label); the sliders only hold whole pixels, so
+                    # the snap used to land up to half a pixel off.
+                    _sx = (st.get('snap_x') is not None and not self._layer_guides_off(event)) or _lock_x
+                    _sy = (st.get('snap_y') is not None and not self._layer_guides_off(event)) or _lock_y
+                    if _sx or _sy:
+                        _p = getattr(self, f'image{idx}_position', (new_native_x, new_native_y))
+                        self._set_layer_position(idx, (new_native_x if _sx else _p[0],
+                                                       new_native_y if _sy else _p[1]), exact=True)
+                        self.update_live_view()
                     self.live_view_label.update()
 
                 elif self.overlay_interaction_mode == 'resizing':
@@ -33847,7 +34324,13 @@ if __name__ == "__main__":
                 """
                 if not self._require_image("8-bit conversion"):
                     return
+                if self._convert_layers_for_target('8bit'):
+                    return
                 self.save_state()
+                if self._composite_mode():
+                    for _i in (1, 2):           # v9.9.5: every image of the composite
+                        if self._overlay_layer_placed(_i):
+                            self._layer_gray_or_8bit(_i, '8bit')
 
                 fmt = self.image.format()
                 new_image = None
@@ -34131,6 +34614,11 @@ if __name__ == "__main__":
                 if source_image and not source_image.isNull() and adjustments:
                     # Perform the full adjustment pipeline on the high-fidelity original
                     adjusted_image = self._apply_all_adjustments_to_image(source_image, adjustments)
+                    if self._composite_mode() and adjusted_image is not None and not adjusted_image.isNull():
+                        # v9.9.5: Main Image settings act on the composite, i.e. over each image
+                        ms = self._composite_main_settings_for(adjusted_image)
+                        if ms is not None:
+                            adjusted_image = self._apply_all_adjustments_to_image(adjusted_image, ms)
                     # Store the 8-bit result in the preview cache attribute
                     setattr(self, f'image{overlay_index}_adjusted_preview', adjusted_image)
                 else:
@@ -34224,7 +34712,11 @@ if __name__ == "__main__":
                     })
 
                 # Then refresh whichever overlay preview the sliders are currently editing.
-                if self.adjustment_context == "Overlay 1 (Base)":
+                if self.adjustment_context == "Main Image" and self._composite_mode():
+                    for _i in (1, 2):           # the main settings act over every image
+                        if self._overlay_layer_placed(_i):
+                            self._update_overlay_preview(_i)
+                elif self.adjustment_context == "Overlay 1 (Base)":
                     self._update_overlay_preview(1)
                 elif self.adjustment_context == "Overlay 2 (Overlay)":
                     self._update_overlay_preview(2)
@@ -35180,7 +35672,8 @@ if __name__ == "__main__":
                         source = getattr(self, 'image2_original', None)
                         inv = bool(self.image2_adjustments.get('is_inverted', False))
                     else:
-                        source = self.image_master
+                        source = (self._composite_levels_source() if self._composite_mode()
+                                  else self.image_master)
                         inv = bool(getattr(self, 'main_image_is_inverted', False))
                     if source is None or source.isNull():
                         return
@@ -35276,6 +35769,10 @@ if __name__ == "__main__":
 
                 # 2. Check bit depth of that specific image
                 is_16bit = False
+                if self.adjustment_context == "Main Image" and self._composite_mode():
+                    # v9.9.5: Main Image is the composite of the placed images, which is shown
+                    # (and adjusted) in 8-bit display values.
+                    target_img = None
                 if target_img and not target_img.isNull():
                     fmt = target_img.format()
                     # Check for 16-bit Grayscale or 64-bit RGBA (16-bit per channel)
@@ -35341,11 +35838,6 @@ if __name__ == "__main__":
                 left_column_layout.setSpacing(10)
 
                 # Which image the tab works on (shown only while an Overlay is the target)
-                self.transform_target_label = QLabel("")
-                self.transform_target_label.setWordWrap(True)
-                self.transform_target_label.setStyleSheet("color: #4A90D9; font-style: italic;")
-                self.transform_target_label.setVisible(False)
-                left_column_layout.addWidget(self.transform_target_label)
 
                 # --- Rotation & Orientation Group ---
                 rotation_group = QGroupBox("Rotation and Orientation")
@@ -35684,14 +36176,15 @@ if __name__ == "__main__":
             
             def toggle_rectangle_crop_mode(self, checked):
                 _lidx = self._transform_layer_idx()
-                if _lidx:
-                    # Draw Crop Area on a layer = the layer's own (non-destructive) crop tool
-                    self.activate_layer_crop_mode(_lidx, checked)
+                if _lidx and checked and not self._overlay_layer_placed(_lidx):
                     b = getattr(self, 'draw_crop_rect_button', None)
                     if b is not None:
-                        b.blockSignals(True); b.setChecked(bool(getattr(self, '_layer_crop_idx', 0)))
-                        b.blockSignals(False)
+                        b.blockSignals(True); b.setChecked(False); b.blockSignals(False)
+                    self.show_mode_status(f"Place Image {_lidx} on the canvas first (Overlap Images tab), "
+                                          "then crop it.")
                     return
+                # v9.9.5: an overlay is cropped exactly like the main image -- draw the area
+                # (it sets the four crop sliders, which then fine-tune it) and Apply Crop.
                 if checked:
                     if not self._require_image("Draw Crop Area"):
                         # Quietly pop the button back out — no warning dialog.
@@ -35775,6 +36268,12 @@ if __name__ == "__main__":
                 if event.button() == Qt.LeftButton:
                     end_point_view = self.live_view_label.transform_point(event.position())
                     start_point_view = self.crop_rect_start_view
+
+                    _lidx = self._transform_layer_idx()
+                    if _lidx:
+                        self._layer_crop_rect_to_sliders(_lidx, start_point_view, end_point_view)
+                        self.crop_rect_start_view = None
+                        return
 
                     # Finalize the visual preview in LiveViewLabel
                     self.live_view_label.finalize_crop_preview(start_point_view, end_point_view)
@@ -37515,6 +38014,7 @@ if __name__ == "__main__":
                     # Scale by -1 in Y, then translate back because scaling is around (0,0)
                     transform.scale(1, -1)
                     transform.translate(0, -self.image_master.height())
+                    _w0, _h0 = float(self.image_master.width()), float(self.image_master.height())
                     # Flip the MASTER (raw pixels), not `self.image`: `self.image` is the DISPLAY
                     # buffer with inversion and levels already applied. Copying it into the master
                     # baked the inversion in while main_image_is_inverted stayed True, so the next
@@ -37524,20 +38024,17 @@ if __name__ == "__main__":
                     self.image_contrasted = self.image_master.copy()
                     self.apply_all_adjustments()
                     
-                    # Sync to overlays
-                    for i in [1, 2]:
-                        img_orig_attr = f'image{i}_original'
-                        if hasattr(self, img_orig_attr):
-                            img_orig = getattr(self, img_orig_attr)
-                            if img_orig and not img_orig.isNull():
-                                # Try OpenCV flip for overlay too, fallback to transform if fails
-                                try:
-                                    transform = QTransform().scale(1, -1).translate(0, -img_orig.height())
-                                    setattr(self, img_orig_attr, img_orig.transformed(transform))
-                                    self._update_overlay_preview(i)
-                                except:
-                                    print("ERROR HERE")
-                                    pass
+                    # Placed images: v9.9.5 -- while the main image is their composite they
+                    # are mirrored with it (each one flipped AND moved to its mirrored place).
+                    # Otherwise they are independent panels and are left alone, as for a
+                    # rotation. (Flipping their pixels in place used to leave them where they
+                    # were and threw away their crop.)
+                    if self._composite_mode():
+                        self._composite_apply_matrix([[1, 0, 0], [0, -1, _h0], [0, 0, 1]])
+                    else:
+                        # as before 9.9.5, each placed image is flipped in place -- now through
+                        # its own non-destructive flip, so its crop is kept
+                        self._flip_layers_in_place(horizontal=False)
 
                     self.image_before_padding = None
                     self.image_padded = False
@@ -37557,31 +38054,91 @@ if __name__ == "__main__":
                     # Scale by -1 in X, then translate back
                     transform.scale(-1, 1)
                     transform.translate(-self.image_master.width(), 0)
+                    _w0, _h0 = float(self.image_master.width()), float(self.image_master.height())
                     # Flip the MASTER (raw pixels) and re-render -- see flip_vertical.
                     self.image_master = self.image_master.transformed(transform)
                     self.image_before_contrast = self.image_master.copy()
                     self.image_contrasted = self.image_master.copy()
                     self.apply_all_adjustments()
                     
-                    # Sync to overlays
-                    for i in [1, 2]:
-                        img_orig_attr = f'image{i}_original'
-                        if hasattr(self, img_orig_attr):
-                            img_orig = getattr(self, img_orig_attr)
-                            if img_orig and not img_orig.isNull():
-                                try:
-                                    transform = QTransform().scale(-1, 1).translate(-img_orig.width(), 0)
-                                    setattr(self, img_orig_attr, img_orig.transformed(transform))
-                                    self._update_overlay_preview(i)
-                                except:
-                                    print("ERROR HERE")
-                                    pass
+                    # Placed images: mirrored with the composite (see flip_vertical).
+                    if self._composite_mode():
+                        self._composite_apply_matrix([[-1, 0, _w0], [0, 1, 0], [0, 0, 1]])
+                    else:
+                        self._flip_layers_in_place(horizontal=True)
 
                     self.image_before_padding = None
                     self.image_padded = False
                     self.is_modified = True
                     self.update_live_view()
             
+            def _layer_gray_or_8bit(self, idx, kind):
+                """Convert placed image `idx`'s own pixels to grayscale ('gray') or to 8 bits per
+                channel ('8bit', what it shows baked in, as for the main image). The image's
+                crop / warp are kept. Returns a short description, or None if nothing to do."""
+                src = self._layer_sync_source(idx)
+                if src is None or src.isNull():
+                    return None
+                new = None
+                old_adj = copy.deepcopy(getattr(self, f'image{idx}_adjustments', None))
+                if kind == 'gray':
+                    if src.format() in (QImage.Format_Grayscale8, QImage.Format_Grayscale16):
+                        return None
+                    arr = self.qimage_to_numpy(src)
+                    if arr is None or arr.ndim != 3:
+                        return None
+                    if arr.shape[2] == 4:
+                        g = cv2.cvtColor(np.ascontiguousarray(arr[..., :3]), cv2.COLOR_RGB2GRAY)
+                        new = self.numpy_to_qimage(np.dstack((g, g, g, arr[..., 3])))
+                    else:
+                        new = self.numpy_to_qimage(cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY))
+                else:
+                    if not self._qimage_is_16bit(src):
+                        return None
+                    adj = getattr(self, f'image{idx}_adjustments', None) or {}
+                    shown = self._apply_all_adjustments_to_image(src, adj)
+                    if self._composite_mode():
+                        ms = self._composite_main_settings_for(shown)
+                        if ms is not None:
+                            shown = self._apply_all_adjustments_to_image(shown, ms)
+                    new = shown.convertToFormat(QImage.Format_Grayscale8 if src.format() == QImage.Format_Grayscale16
+                                                else QImage.Format_ARGB32)
+                    setattr(self, f'image{idx}_adjustments', self._get_default_adjustments(for_image=new))
+                if new is None or new.isNull():
+                    setattr(self, f'image{idx}_adjustments', old_adj)
+                    return None
+                alt = self.__dict__.setdefault(f'_layer{idx}_src_alt', {})
+                alt[src.cacheKey()] = (QImage(src), copy.deepcopy(old_adj))
+                alt[new.cacheKey()] = (QImage(new), copy.deepcopy(getattr(self, f'image{idx}_adjustments', None)))
+                g = self._layer_geom(idx)
+                setattr(self, f'_layer{idx}_source', new)
+                self._layer_build(idx, g)
+                self._update_overlay_preview(idx)
+                return "grayscale" if kind == 'gray' else "8-bit"
+
+            def _convert_layers_for_target(self, kind):
+                """Grayscale / 8-bit on the Adjustment Target: an overlay converts only that
+                image. Returns True when it handled the request (an overlay target)."""
+                idx = self._transform_layer_idx()
+                if not idx:
+                    return False
+                if not self._overlay_layer_placed(idx) and getattr(self, f'image{idx}_original', None) is None:
+                    return True
+                self.save_state()
+                done = self._layer_gray_or_8bit(idx, kind)
+                if done:
+                    self.save_state()
+                    if self.adjustment_context.startswith(f"Overlay {idx}"):
+                        self._update_level_slider_ranges_and_defaults()
+                        self._load_adjustments_to_ui(self.adjustment_context)
+                    self.is_modified = True
+                    self.update_live_view(); self._update_levels_histogram()
+                    self.show_mode_status(f"Image {idx} (Overlay) converted to {done}. Undo reverts it.")
+                else:
+                    self.show_mode_status(f"Image {idx} is already "
+                                          f"{'grayscale' if kind == 'gray' else '8-bit'}.")
+                return True
+
             def convert_to_black_and_white(self):
                 """
                 Converts the image to grayscale.
@@ -37591,7 +38148,14 @@ if __name__ == "__main__":
                 """
                 if not self._require_image("grayscale conversion"):
                     return
+                if self._convert_layers_for_target('gray'):
+                    return
                 self.save_state()
+                if self._composite_mode():
+                    # v9.9.5: the main image is the composite -- convert every image in it
+                    for _i in (1, 2):
+                        if self._overlay_layer_placed(_i):
+                            self._layer_gray_or_8bit(_i, 'gray')
 
                 original_format = self.image_master.format() if self.image_master else self.image.format()
                 
@@ -37715,6 +38279,30 @@ if __name__ == "__main__":
                     pass
                 return False
 
+            def _move_resize_arrow_target(self, obj):
+                """True when an arrow key pressed in `obj` should nudge the Move/Resize selection:
+                this window is active, the tool has something selected, and the focus is not a
+                place where arrows edit text or a number (line/text edits, spin boxes, combo
+                boxes, item views)."""
+                if QApplication.activeWindow() is not self:
+                    return False
+                in_mr = getattr(self, 'current_selection_mode', None) in ('select_custom_item', 'dragging_custom_item')
+                if not ((in_mr and (getattr(self, 'moving_custom_item_info', None)
+                                    or len(self._move_resize_selection()) > 1))
+                        or self._layer_selection_visible()):
+                    return False
+                w = obj if isinstance(obj, QWidget) else None
+                fw = QApplication.focusWidget()
+                for cand in (w, fw):
+                    if cand is None:
+                        continue
+                    if isinstance(cand, (QLineEdit, QTextEdit, QAbstractSpinBox,
+                                         QComboBox, QAbstractItemView)):
+                        return False
+                    if cand.window() is not self:
+                        return False
+                return True
+
             _APP_FILTER_EVENT_TYPES = frozenset((
                 QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.MouseButtonDblClick,
                 QEvent.KeyPress, QEvent.ShortcutOverride, QEvent.Wheel, QEvent.Leave))
@@ -37766,6 +38354,19 @@ if __name__ == "__main__":
                             # Claim the key so it arrives as a normal KeyPress we handle below.
                             event.accept()
                             return True
+                        self.keyPressEvent(event)
+                        if event.isAccepted():
+                            return True
+                except Exception:
+                    pass
+                try:
+                    # v9.9.5: arrow keys nudge the Move/Resize selection even when a control kept
+                    # keyboard focus (a horizontal slider turns Up/Down into Left/Right and ate
+                    # them, so Up/Down moved the item sideways or not at all).
+                    if (event.type() == QEvent.KeyPress
+                            and event.key() in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down)
+                            and obj is not self
+                            and self._move_resize_arrow_target(obj)):
                         self.keyPressEvent(event)
                         if event.isAccepted():
                             return True
@@ -39608,7 +40209,15 @@ if __name__ == "__main__":
                 else:
                     # A placed Image 1 / Image 2 layer is an object too: pressing on it (or on
                     # a corner handle of the selected one) picks it up to move / resize it.
-                    if not toggle_mod and self._move_resize_grab_layer(event, clicked_point_ls):
+                    # Shift alone also grabs it (Shift = move in a straight line), unless other
+                    # items are selected and the press only meant to extend that selection
+                    # with a marquee -- an already selected layer is always grabbed.
+                    _shift_only = bool(event.modifiers() & Qt.ShiftModifier) and not (
+                        event.modifiers() & (Qt.ControlModifier | Qt.MetaModifier))
+                    _lay_hit = self._layer_at_ls(clicked_point_ls) if _shift_only else 0
+                    _grab_ok = (not toggle_mod) or (_shift_only and _lay_hit and (
+                        not group_before or _lay_hit == getattr(self, 'selected_overlay_index', 0)))
+                    if _grab_ok and self._move_resize_grab_layer(event, clicked_point_ls):
                         return
                     if not toggle_mod and self._dens_box_index_at_ls(clicked_point_ls) is not None:
                         self._dens_box_click_in_move_resize()
@@ -41541,12 +42150,22 @@ if __name__ == "__main__":
                     QMessageBox.information(self, "Add Image", "There is no image to add.")
                     return False
                 if self._overlay_layer_placed(2):
+                    # v9.9.5: a figure holds two images at a time. The two already on the
+                    # canvas are merged first (Rasterize); the result then becomes Image 1 and
+                    # the new image Image 2, as for any paste / drop.
                     r = QMessageBox.question(
                         self, "Add Image",
-                        "Image 2 is already placed on the canvas. Replace it with the new image?",
-                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                        "Two images are already on the canvas. To add another one, they are first "
+                        "merged into a single image (Rasterize Image).\n\nMerge them and add the "
+                        "new image?",
+                        QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
                     if r != QMessageBox.Yes:
                         return False
+                    self.finalize_combined_image(quiet=True)
+                    if self._overlay_layers_live():
+                        return False          # could not merge: leave everything as it was
+                    # the Image 1 buffer only holds a picture that is now merged into the image
+                    self._image1_shadows_master = True
                 if ann:
                     prev = getattr(self, 'image2_annotations', None)
                     self.image2_annotations = ann
@@ -41581,6 +42200,10 @@ if __name__ == "__main__":
                 self._adjustment_context_to_main()
                 if self.adjustment_context == "Main Image":
                     self._save_current_ui_adjustments()
+                # v9.9.5: the open image becomes Image 1 and the main image their composite
+                adopted = self._adopt_main_as_image1()
+                if adopted:
+                    self.apply_all_adjustments(save_history=False)
                 self.image2_annotations = None
                 self.image2_original = img
                 self._layer2_user_filled = True
@@ -41627,9 +42250,15 @@ if __name__ == "__main__":
                 self.update_live_view()
                 where = dict(right="to the right of", left="to the left of", top="above",
                              bottom="below", overlap="on top of")[placement]
-                self.show_mode_status(
-                    f"New image placed {where} the current image as Image 2 (Overlap Images "
-                    f"tab): Interactive Alignment moves/resizes it; Rasterize merges it.")
+                if self._composite_mode():
+                    self.show_mode_status(
+                        f"New image placed {where} the current image. The current image is now Image 1 "
+                        f"and the new one Image 2; Main Image is both together (Adjustment Target: "
+                        f"Overlay 1 / Overlay 2 change one image only).")
+                else:
+                    self.show_mode_status(
+                        f"New image placed {where} the current image as Image 2 (Overlap Images "
+                        f"tab): Interactive Alignment moves/resizes it; Rasterize merges it.")
                 return True
 
             def paste_image(self):
@@ -41796,6 +42425,7 @@ if __name__ == "__main__":
                     # A DIFFERENT picture is now the master, so any Image 1 still sitting in
                     # the buffer is no longer a duplicate of it and must not suppress it.
                     self._image1_shadows_master = False
+                    self._main_is_composite = False
                     self._master_has_rotation_wedges = False
                     self._oligo_layout_memory = {}   # remembered callout labels belong to the old image
                     self._image_load_serial = getattr(self, '_image_load_serial', 0) + 1
@@ -42283,6 +42913,7 @@ if __name__ == "__main__":
                     # A DIFFERENT picture is now the master, so any Image 1 still sitting in
                     # the buffer is no longer a duplicate of it and must not suppress it.
                     self._image1_shadows_master = False
+                    self._main_is_composite = False
                     self._master_has_rotation_wedges = False
                     self._oligo_layout_memory = {}   # remembered callout labels belong to the old image
                     self._image_load_serial = getattr(self, '_image_load_serial', 0) + 1
@@ -43749,15 +44380,20 @@ if __name__ == "__main__":
                 the viewer shows the whole composition. Loading an overlay switches the
                 adjustment context to it, which used to leave every tab showing the overlay
                 alone, as if the base image had vanished until something was rasterized."""
+                # v9.9.5: the viewer no longer changes with the tab or the Adjustment Target.
+                # A PLACED layer is always shown in the whole composition (only the selected
+                # image changes when you adjust it). Only an overlay that is not placed yet is
+                # shown on its own while it is the target -- otherwise it could not be seen.
                 if not getattr(self, 'is_in_dedicated_edit_mode', False):
                     return False
-                tw = getattr(self, 'tab_widget', None)
-                if tw is None:
-                    return True
+                idx = {"Overlay 1 (Base)": 1, "Overlay 2 (Overlay)": 2}.get(
+                    getattr(self, 'adjustment_context', "Main Image"), 0)
+                if not idx:
+                    return False
                 try:
-                    return tw.tabText(tw.currentIndex()) == "Image and Contrast"
+                    return not self._overlay_layer_placed(idx)
                 except Exception:
-                    return True
+                    return False
 
             def _compose_overlay_edit_view(self, overlay_index):
                 """Isolated-editor view of one overlay: the layer's adjusted preview painted
@@ -43829,6 +44465,15 @@ if __name__ == "__main__":
                 else:
                     # In the main view mode, use the main self.image (which is the 8-bit display cache for the base image)
                     image_for_view = self.image
+                # v9.9.5: while the main image is the composite and its Rotation / Skew is being
+                # previewed, the preview turns the WHOLE composite (both images), as Apply will.
+                self._view_base_is_composite = False
+                if (not self._isolated_layer_view_active() and self._composite_mode()
+                        and (abs(self._main_view_angle()) > 0.01 or abs(self._main_view_taper()) > 0.005)):
+                    comp = self._cached_display_composite()
+                    if comp is not None and not comp.isNull():
+                        image_for_view = comp
+                        self._view_base_is_composite = True
                 # --- END FIX ---
 
                 # Keep the "regions hidden" status-bar warning in step with the region count
@@ -44207,8 +44852,8 @@ if __name__ == "__main__":
                         slider.blockSignals(True)
                         slider.setRange(min_val, max_val)
                         # Try to set the slider to the current stored native position, clamped by new range
-                        clamped_val = max(min_val, min(current_pos_val, max_val))
-                        slider.setValue(clamped_val)
+                        clamped_val = max(min_val, min(int(round(float(current_pos_val))), max_val))
+                        slider.setValue(int(clamped_val))
                         slider.blockSignals(False)
 
                 # Keep the Image 1 / Image 2 size readouts in step with the buffers. This
@@ -44298,6 +44943,15 @@ if __name__ == "__main__":
                     # image underneath it would composite the same picture twice and hide
                     # the effect of any region clip applied to Image 1. Its geometry is
                     # still used above for the layout/offsets and for the region span.
+                    if getattr(self, '_view_base_is_composite', False):
+                        # the base already IS the composite of the placed images (v9.9.5)
+                        painter.drawImage(x_offset, y_offset, scaled_image)
+                        if draw_guides and hasattr(self, 'show_guides_checkbox') and self.show_guides_checkbox.isChecked():
+                            painter.setPen(QPen(Qt.red, 2 * render_scale))
+                            painter.drawLine(canvas.width() // 2, 0, canvas.width() // 2, canvas.height())
+                            painter.drawLine(0, canvas.height() // 2, canvas.width(), canvas.height() // 2)
+                        painter.end()
+                        return
                     if not self._overlay_base_layer_active():
                         painter.drawImage(x_offset, y_offset, scaled_image)
 
@@ -44527,12 +45181,11 @@ if __name__ == "__main__":
             def align_image(self):
                 _lidx = self._transform_layer_idx()
                 if _lidx:
-                    # A layer's rotation is shown live (it is the layer's own rotation, as on
-                    # the Overlap Images tab); Apply just records it as one undo step.
-                    self.save_state()
-                    self.show_mode_status(f"Image {_lidx} (Overlay) rotated to "
-                                          f"{self._layer_rotation_deg(_lidx):+.1f}°.")
-                    self.update_live_view()
+                    # v9.9.5: same as the main image -- the slider is a preview and Apply bakes
+                    # the rotation in (before, Apply only recorded an undo step and the layer
+                    # stayed tilted, so a later crop came out tilted too).
+                    if not self.bake_layer_rotation(_lidx):
+                        self.show_mode_status(f"Image {_lidx}: set a Rotation Angle first.")
                     return
                 # ... (omitted checks)
                 angle = float(self.orientation_slider.value() / 20.0)
@@ -44703,7 +45356,12 @@ if __name__ == "__main__":
                     # The canvas grows to the rotated bounding box, symmetrically about the
                     # centre; keep placed layers where they were relative to the picture.
                     try:
-                        self._shift_overlay_positions((new_w - w) / 2.0, (new_h - h) / 2.0)
+                        if self._composite_mode():
+                            # v9.9.5: the main image is the composite -- turn every image
+                            # with it, exactly as the pixels above were turned.
+                            self._composite_apply_matrix(rot_mat)
+                        else:
+                            self._shift_overlay_positions((new_w - w) / 2.0, (new_h - h) / 2.0)
                     except Exception:
                         log_traceback()
 
@@ -44798,8 +45456,80 @@ if __name__ == "__main__":
                     return None
                 li = getattr(self, f'image{idx}_original')
                 W, H = li.width(), li.height()
+                if abs(self._layer_rotation_deg(idx)) >= 0.01:
+                    _, W, H = self._layer_rotation_bake(idx)    # the upright (applied) frame
                 x0, x1 = sorted((W * xs / 100.0, W * xe / 100.0)); y0, y1 = sorted((H * ys / 100.0, H * ye / 100.0))
                 return QRectF(x0, y0, x1 - x0, y1 - y0)
+
+            def _layer_upright_label_transform(self, idx):
+                """Like _layer_label_transform, but for the layer as it will be once its
+                pending rotation is applied (upright, same centre)."""
+                t = self._layer_label_transform(idx)
+                if t is None or abs(self._layer_rotation_deg(idx)) < 0.01:
+                    return t
+                img = self.image if (self.image and not self.image.isNull()) else self.image_master
+                lw, lh = float(self.live_view_label.width()), float(self.live_view_label.height())
+                k = min(lw / img.width(), lh / img.height())
+                ox, oy = (lw - img.width() * k) / 2.0, (lh - img.height() * k) / 2.0
+                c = self._layer_center_pos(idx)
+                _, bw, bh = self._layer_rotation_bake(idx)
+                s = float(self._overlay_scale_factor(idx))
+                u = QTransform()
+                u.translate(ox, oy); u.scale(k, k)
+                u.translate(c[0] - bw * s / 2.0, c[1] - bh * s / 2.0); u.scale(s, s)
+                return u
+
+            def _layer_upright_size(self, idx):
+                """Size (layer px) of layer `idx` as it is once a pending rotation is applied --
+                the frame the crop sliders refer to while the layer is targeted."""
+                li = getattr(self, f'image{idx}_original')
+                if abs(self._layer_rotation_deg(idx)) >= 0.01:
+                    _, W, H = self._layer_rotation_bake(idx)
+                    return float(W), float(H)
+                return float(li.width()), float(li.height())
+
+            def _set_crop_sliders_percent(self, xs, xe, ys, ye, enable=True):
+                f = float(self.crop_slider_precision_factor)
+                for sl, lb, v in ((self.crop_x_start_slider, self.crop_x_start_value_label, xs),
+                                  (self.crop_x_end_slider, self.crop_x_end_value_label, xe),
+                                  (self.crop_y_start_slider, self.crop_y_start_value_label, ys),
+                                  (self.crop_y_end_slider, self.crop_y_end_value_label, ye)):
+                    v = max(0.0, min(100.0, float(v)))
+                    sl.blockSignals(True); sl.setValue(int(round(v * f))); sl.blockSignals(False)
+                    lb.setText(f"{sl.value() / f:.2f}%")
+                    if enable:
+                        sl.setEnabled(True)
+
+            def _layer_crop_rect_to_sliders(self, idx, a_ls, b_ls):
+                """Draw Crop Area on a layer: the rectangle drawn on the canvas (unzoomed label
+                space) becomes the four crop sliders, in the layer's upright frame, exactly as
+                a drawn crop does for the main image. Apply Crop then crops the layer."""
+                try:
+                    self.live_view_label.clear_crop_preview()
+                except Exception:
+                    pass
+                t = self._layer_upright_label_transform(idx)
+                if t is None:
+                    return False
+                inv, ok = t.inverted()
+                if not ok:
+                    return False
+                r = QRectF(a_ls, b_ls).normalized()
+                pts = [inv.map(c) for c in (r.topLeft(), r.topRight(), r.bottomRight(), r.bottomLeft())]
+                W, H = self._layer_upright_size(idx)
+                x0 = max(0.0, min(q.x() for q in pts)); x1 = min(W, max(q.x() for q in pts))
+                y0 = max(0.0, min(q.y() for q in pts)); y1 = min(H, max(q.y() for q in pts))
+                if x1 - x0 < 1 or y1 - y0 < 1:
+                    self.show_mode_status(f"The area drawn does not cover Image {idx}. Draw it over the image.")
+                    self.update_live_view()
+                    return False
+                self._set_crop_sliders_percent(100.0 * x0 / W, 100.0 * x1 / W, 100.0 * y0 / H, 100.0 * y1 / H)
+                self.crop_rectangle_coords = None
+                self.show_mode_status(f"Crop area set on Image {idx} — adjust it with the sliders, then press "
+                                      "Apply Crop. Draw again to replace it; Esc to stop drawing.",
+                                      active_button=getattr(self, 'draw_crop_rect_button', None))
+                self.update_live_view()
+                return True
 
             def _reset_crop_sliders_quiet(self):
                 for sl, v in ((getattr(self, 'crop_x_start_slider', None), self.crop_slider_min),
@@ -44817,7 +45547,14 @@ if __name__ == "__main__":
                         self.show_mode_status(f"Set the crop sliders, or use Draw Crop Area and drag a "
                                               f"rectangle over Image {_lidx}.")
                         return
-                    done = self.crop_layer_to_rect(_lidx, r.x(), r.y(), r.width(), r.height())
+                    # v9.9.5: a pending rotation is applied first (as Apply Crop does for the
+                    # main image); the slider fractions then refer to the upright layer.
+                    baked = False
+                    if abs(self._layer_rotation_deg(_lidx)) >= 0.01:
+                        baked = self.bake_layer_rotation(_lidx, record_undo=True, quiet=True)
+                        r = self._layer_crop_slider_rect(_lidx) or r
+                    done = self.crop_layer_to_rect(_lidx, r.x(), r.y(), r.width(), r.height(),
+                                                   record_undo=not baked)
                     self._reset_crop_sliders_quiet()
                     if done:
                         self.show_mode_status(f"Image {_lidx} (Overlay) cropped. The hidden part is kept: "
@@ -44915,6 +45652,14 @@ if __name__ == "__main__":
                     # Overlay layers are in the same image-pixel space — move them with the
                     # content, exactly like the markers and custom shapes above.
                     self._shift_overlay_positions(-crop_x_start, -crop_y_start)
+                    if self._composite_mode():
+                        # v9.9.5: the main image is the composite -- crop every image with it.
+                        for _i in (1, 2):
+                            try:
+                                self._layer_crop_to_canvas(_i, crop_width, crop_height)
+                            except Exception:
+                                log_traceback()
+                        self._overlay_content_cache = {}
 
                     # --- Perform Image Crop ---
                     cropped_qimage = self.image_master.copy(crop_x_start, crop_y_start, crop_width, crop_height)
@@ -45125,6 +45870,8 @@ if __name__ == "__main__":
                     
                     skewed_image = self.numpy_to_qimage(skewed_np_image)
                     self.taper_skew_slider.setValue(0)
+                    if self._composite_mode():
+                        self._composite_apply_matrix(matrix)     # v9.9.5: skew every image
 
                     # --- BUG FIX: Replace call to _finalize_permanent_transformation ---
                     self.image_master = skewed_image.copy()
@@ -45173,6 +45920,10 @@ if __name__ == "__main__":
                                             f"Place Image {_lidx} on the canvas first (Overlap Images tab), "
                                             "then edit its corners.")
                     return
+                if _lidx and abs(self._layer_rotation_deg(_lidx)) >= 0.01:
+                    # v9.9.5: corners are edited on the upright layer (pending rotation applied
+                    # first, as for the main image), never along the tilted layer's own edges.
+                    self.bake_layer_rotation(_lidx, record_undo=True, quiet=True)
 
                 self._cancel_all_interaction_modes()
                 self.marker_mode = None  # Deactivate other modes
@@ -45536,6 +46287,10 @@ if __name__ == "__main__":
                     warped_image = self.numpy_to_qimage(warped_np)
                     if warped_image.isNull():
                         raise ValueError("Perspective correction resulted in an invalid image.")
+
+                    if self._composite_mode():
+                        # v9.9.5: correct every image with the same corners, cut to the result
+                        self._composite_apply_matrix(matrix, crop_to=(new_w, new_h))
 
                     # 6. Update image state
                     self._clear_font_reference()   # content changed: fonts follow the new canvas

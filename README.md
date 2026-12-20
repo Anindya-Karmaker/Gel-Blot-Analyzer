@@ -29,7 +29,9 @@ From precise labeling and molecular weight prediction to powerful densitometric 
 [![Download from SourceForge](https://img.shields.io/badge/Download%20from-SourceForge-FF6600?logo=sourceforge&logoColor=white)](https://sourceforge.net/projects/gel-blot-analyzer/)
 </div>
 
-<img src="https://github.com/user-attachments/assets/2d9501fc-91f8-481f-a8b2-956a1f11cd45" width="1148" height="1128" alt="Gel Blot Analyzer main interface showing an annotated gel image">
+<p align="center">
+  <img src="docs/images/main_window.png" width="900" alt="Gel Blot Analyzer main window with an annotated gel and the Markers tab">
+</p>
 
 
 ## Key Features
@@ -47,6 +49,7 @@ From precise labeling and molecular weight prediction to powerful densitometric 
 | **Glycan/Oligomer Analysis**| Visualize and predict different protein bands based on glycosylation sites and dimer, trimer, tetramer or other oligomer configuration.         |
 | **Presets & Workflow**   | Save your favorite molecular weight marker layouts as presets. Undo/Redo support for a non-destructive workflow.                          |
 | **Professional Output**  | Export your final annotated image with a transparent background, perfect for posters and publications.                                    |
+| **Overlap Images** *(Updated in v9.9.5)* | Paste or drop a second gel or blot onto an open image to build a two-image figure. Adjust, rotate, crop or flip each image alone, or both together as one picture. |
 | **Robust & Stable**      | Includes a built-in exception logger to help diagnose any issues and ensure a stable user experience.                                       |
 
 ---
@@ -54,24 +57,36 @@ From precise labeling and molecular weight prediction to powerful densitometric 
 ## Gallery
 
 <p align="center">
-  <em>Easily Edit Custom markers.</em><br>
-  <img src="https://github.com/user-attachments/assets/c0db8d20-4424-44c4-ba23-f75fd1f64e20" width="700" alt="Auto Lane Detection">
+  <em>Publication-ready annotation: an on-image table, custom labels and smart alignment guides.</em><br>
+  <img src="docs/images/annotation_table.png" width="600" alt="Annotated gel with a sample table and aligned labels">
 </p>
 <p align="center">
-  <em>Automatic lane and band detection for densitometry.</em><br>
-  <img src="https://github.com/user-attachments/assets/0f565b93-16b4-4682-abf0-185e4bc631e2" width="700" alt="Auto Lane Detection">
+  <em>Auto Analyze Gel: lanes detected and numbered in one click.</em><br>
+  <img src="docs/images/auto_analyze_gel.png" width="700" alt="Auto Analyze Gel lane detection">
 </p>
 <p align="center">
-  <em>Predicting the molecular weight of an unknown band using a standard curve.</em><br>
-  <img src="https://github.com/user-attachments/assets/16d40371-c6ac-4436-a272-f583e27f7628" width="700" alt="Molecular Weight Prediction">
+  <em>Densitometry: lane profile, detected peaks and Rolling Ball background, with saturated bands flagged.</em><br>
+  <img src="docs/images/densitometry_profile.png" width="700" alt="Densitometry profile and peak detection">
 </p>
 <p align="center">
-  <em>Densitometric analysis plot for quantifying protein bands.</em><br>
-  <img src="https://github.com/user-attachments/assets/a2976c98-b447-40e6-9e14-e5d0fbb1ab37" width="700" alt="Densitometry Plot">
+  <em>Quantification with a standard curve and per-lane band tables.</em><br>
+  <img src="docs/images/standard_curve.png" width="700" alt="Standard curve and band analysis results">
 </p>
 <p align="center">
-  <em>Proteoform/Oligoform Analysis.</em><br>
-  <img src="https://github.com/user-attachments/assets/9acf7d94-95fb-4933-a8e8-ff00f9112edc" width="700" alt="Densitometry Plot">
+  <em>Overlap Images: combine two gels or blots, then align, adjust and transform each one or both together.</em><br>
+  <img src="docs/images/overlap_images.png" width="700" alt="Overlap Images tab with two placed images">
+</p>
+<p align="center">
+  <em>Transform: rotation with guide grid, crop, padding, tapering skew and perspective correction.</em><br>
+  <img src="docs/images/transform_perspective.png" width="700" alt="Transform tab with the alignment grid">
+</p>
+<p align="center">
+  <em>Protein Analysis: sequence properties, glycosylation sites and oligomer/glycoform predictions.</em><br>
+  <img src="docs/images/protein_analysis.png" width="700" alt="Protein Analysis window">
+</p>
+<p align="center">
+  <em>AI Assistant Control: let Claude, Cursor, LM Studio or Ollama operate the app.</em><br>
+  <img src="docs/images/ai_control.png" width="700" alt="AI Assistant Control settings">
 </p>
 
 ---
