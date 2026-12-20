@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use this software in a poster or publication, please cite it using the metadata below."
 type: software
-title: "Gel Blot Analyzer"
+title: "Gel-Blot-Analyzer (GBA)"
 abstract: >-
   Gel Blot Analyzer (GBA) is a free, open-source desktop application for the
   annotation and quantitative analysis of gel electrophoresis and western blot
@@ -13,15 +13,16 @@ abstract: >-
 authors:
   - given-names: Anindya
     family-names: Karmaker
-    affiliation: "Department of Chemical Engineering, University of California, Davis"
-  - given-names: Karen
-    family-names: McDonald
-    affiliation: "Department of Chemical Engineering, University of California, Davis"
+    orcid: "https://orcid.org/0000-0002-9374-7327"
   - given-names: Somen
     family-names: Nandi
-    affiliation: "Department of Chemical Engineering, University of California, Davis"
+    affiliation: "University of California, Davis"
+    orcid: "https://orcid.org/0000-0001-5240-198X"
+  - given-names: Karen
+    family-names: McDonald
+    orcid: "https://orcid.org/0000-0002-5145-9968"
 version: "9.9.5"
-date-released: "2026-12-19"
+date-released: "2026-12-20"
 doi: "10.5281/zenodo.21963676"
 identifiers:
   - type: doi
@@ -29,7 +30,7 @@ identifiers:
     description: "Concept DOI: all versions (resolves to the latest release)"
   - type: doi
     value: "10.5281/zenodo.25439373"
-    description: "Version DOI: Gel Blot Analyzer v9.9.5"
+    description: "Version DOI: Gel-Blot-Analyzer (GBA) v9.9.5"
 repository-code: "https://github.com/Anindya-Karmaker/Gel-Blot-Analyzer"
 url: "https://github.com/Anindya-Karmaker/Gel-Blot-Analyzer"
 license: MIT

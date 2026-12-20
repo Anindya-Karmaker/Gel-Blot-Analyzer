@@ -57,14 +57,6 @@ From precise labeling and molecular weight prediction to powerful densitometric 
 ## Gallery
 
 <p align="center">
-  <em>Publication-ready annotation: an on-image table, custom labels and smart alignment guides.</em><br>
-  <img src="docs/images/annotation_table.png" width="600" alt="Annotated gel with a sample table and aligned labels">
-</p>
-<p align="center">
-  <em>Auto Analyze Gel: lanes detected and numbered in one click.</em><br>
-  <img src="docs/images/auto_analyze_gel.png" width="700" alt="Auto Analyze Gel lane detection">
-</p>
-<p align="center">
   <em>Densitometry: lane profile, detected peaks and Rolling Ball background, with saturated bands flagged.</em><br>
   <img src="docs/images/densitometry_profile.png" width="700" alt="Densitometry profile and peak detection">
 </p>
@@ -264,14 +256,14 @@ The citation metadata are in [`CITATION.cff`](CITATION.cff): use **Cite this rep
 
 **APA style**
 
-Karmaker, A., McDonald, K., & Nandi, S. (2026). *Gel Blot Analyzer* (Version 9.9.5) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.21963676
+Karmaker, A., Nandi, S., & McDonald, K. (2026). *Gel-Blot-Analyzer (GBA)* (Version 9.9.5) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.21963676
 
 **BibTeX**
 
 ```bibtex
 @software{Karmaker_Gel_Blot_Analyzer_2026,
-  author    = {Karmaker, Anindya and McDonald, Karen and Nandi, Somen},
-  title     = {Gel Blot Analyzer},
+  author    = {Karmaker, Anindya and Nandi, Somen and McDonald, Karen},
+  title     = {Gel-Blot-Analyzer (GBA)},
   version   = {9.9.5},
   year      = {2026},
   publisher = {Zenodo},
