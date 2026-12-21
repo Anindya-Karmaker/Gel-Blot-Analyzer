@@ -272,7 +272,7 @@ Karmaker, A., Nandi, S., & McDonald, K. (2026). *Gel-Blot-Analyzer (GBA)* (Versi
 }
 ```
 
-The DOI above always resolves to the latest version. To cite exactly v9.9.5, use its version DOI [10.5281/zenodo.25439373](https://doi.org/10.5281/zenodo.25439373).
+The DOI above always resolves to the latest version. To cite exactly v9.9.5.1, use its version DOI [10.5281/zenodo.25501149](https://doi.org/10.5281/zenodo.25501149).
 
 ---
 
