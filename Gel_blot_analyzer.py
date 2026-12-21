@@ -86,7 +86,7 @@ else:
 
 # Application metadata used by the splash screen.
 APP_NAME = "Gel Blot Analyzer"
-APP_VERSION = "9.9.5"
+APP_VERSION = "9.9.5.1"
 APP_DEVELOPER = "Anindya Karmaker"
 
 APP_GLOBAL_WINDOW_HEIGHT = 1000
@@ -22694,12 +22694,19 @@ if __name__ == "__main__":
                     return
 
                 try:
-                    # Determine range based on current image type (default to 8-bit if unsure)
-                    is_16bit = False
-                    if self.image_master and not self.image_master.isNull():
-                        is_16bit = self.image_master.format() in [QImage.Format_Grayscale16, QImage.Format_RGBA64]
-                    
-                    hist_max = 65535.0 if is_16bit else 255.0
+                    # The histogram's own x range (0..255 or 0..65535, from the image it shows)
+                    # -- NOT the main image's bit depth: after a paste/drop Main Image levels are
+                    # 8-bit over a 16-bit master, and an Overlay target has its own range, so
+                    # the markers used to be drawn far off the chart while a slider moved
+                    # (until a full redraw, e.g. a theme switch, put them back).
+                    try:
+                        hist_max = float(self.hist_ax.get_xlim()[1])
+                    except Exception:
+                        hist_max = 0.0
+                    if hist_max <= 1.0:
+                        is_16bit = bool(self.image_master and not self.image_master.isNull() and
+                                        self.image_master.format() in [QImage.Format_Grayscale16, QImage.Format_RGBA64])
+                        hist_max = 65535.0 if is_16bit else 255.0
                     slider_max = float(self.black_point_slider.maximum())
                     if slider_max == 0: slider_max = 1.0
                     
@@ -22730,10 +22737,13 @@ if __name__ == "__main__":
                 """Helper to draw just the lines on the histogram."""
                 black_val = self.black_point_slider.value()
                 white_val = self.white_point_slider.value()
-                
-                
-                b_pos = black_val
-                w_pos = white_val
+                # slider units -> histogram x (the same mapping as _update_histogram_markers_only)
+                try:
+                    k = float(self.hist_ax.get_xlim()[1]) / max(1.0, float(self.black_point_slider.maximum()))
+                except Exception:
+                    k = 1.0
+                b_pos = black_val * k
+                w_pos = white_val * k
                 
                 txt = '#E0E0E0' if self.current_theme == 'dark' else '#333333'
                 
@@ -23902,7 +23912,7 @@ if __name__ == "__main__":
                 for marker_data in src_markers:
                     try:
                         # marker_data is a list: [x, y, text, qcolor, font_family, font_size, is_bold, is_italic]
-                        m_copy = list(marker_data)
+                        m_copy = self._marker_set_layer_link(list(marker_data), None)
                         if isinstance(m_copy[3], QColor):
                             m_copy[3] = m_copy[3].name() # Convert QColor to hex string
                         serializable_markers.append(m_copy)
@@ -23911,7 +23921,8 @@ if __name__ == "__main__":
                 
                 items_to_copy = {
                     "custom_markers": serializable_markers,
-                    "custom_shapes": [copy.deepcopy(sd) for sd in src_shapes]
+                    "custom_shapes": [{k: v for k, v in copy.deepcopy(sd).items() if k != '_layer_link'}
+                                      for sd in src_shapes]
                 }
 
                 try:
@@ -27481,6 +27492,10 @@ if __name__ == "__main__":
                 Saves a complete snapshot of the application's visual and logical state to the undo stack.
                 This is the new, robust state management core.
                 """
+                try:
+                    self._sync_layer_links()
+                except Exception:
+                    log_traceback()
                 if not self.image_master or self.image_master.isNull():
                     return
 
@@ -27679,6 +27694,7 @@ if __name__ == "__main__":
                                 [(d['points_label'][0].x(), d['points_label'][0].y(), d['points_label'][0].width(), d['points_label'][0].height())]
                             ),
                             'points_image': d.get('points_image'),
+                            'layer_link': copy.deepcopy(d.get('layer_link')),
                         } for d in self.multi_lane_definitions
                     ],
                     "single_quad_points": [(p.x(), p.y()) for p in self.live_view_label.quad_points],
@@ -27860,6 +27876,8 @@ if __name__ == "__main__":
                         pi = d.get('points_image')
                         if pi:
                             restored_def['points_image'] = pi
+                        if isinstance(d.get('layer_link'), dict):
+                            restored_def['layer_link'] = copy.deepcopy(d['layer_link'])
                         self.multi_lane_definitions.append(restored_def)
                     # Reproject boxes from their image anchors onto the CURRENT geometry so the
                     # displayed boxes and the "Analyze as Sample" region stay in lock-step after
@@ -30016,12 +30034,12 @@ if __name__ == "__main__":
                 remove_image1_button = QPushButton("Remove")
                 remove_image1_button.setToolTip("Take Image 1 off the canvas but keep it loaded, so Place puts it back.\n"
                                                 "Use Reset to clear the slot entirely.")
-                remove_image1_button.clicked.connect(lambda: (self.remove_image1(), self.update_live_view()))
+                remove_image1_button.clicked.connect(lambda: self._user_remove_layer(1))
                 # Reset is the ONLY control that empties the slot; Remove merely unplaces.
                 reset_overlay1_button = QPushButton("Reset")
                 reset_overlay1_button.setToolTip("Clear Image 1 completely (removes the loaded/copied image itself).\n"
                                                  "Use Remove to just take it off the canvas and keep it for re-Placing.")
-                reset_overlay1_button.clicked.connect(lambda: (self.clear_image1(), self.update_live_view()))
+                reset_overlay1_button.clicked.connect(lambda: self._user_remove_layer(1, reset=True))
 
                 _btns1_box, _btns1 = self._make_flow_row()
                 for _b in (copy_image1_button, place_image1_button, remove_image1_button, reset_overlay1_button):
@@ -30122,12 +30140,12 @@ if __name__ == "__main__":
                 remove_image2_button = QPushButton("Remove")
                 remove_image2_button.setToolTip("Take Image 2 off the canvas but keep it loaded, so Place puts it back.\n"
                                                 "Use Reset to clear the slot entirely.")
-                remove_image2_button.clicked.connect(lambda: (self.remove_image2(), self.update_live_view()))
+                remove_image2_button.clicked.connect(lambda: self._user_remove_layer(2))
                 # Reset is the ONLY control that empties the slot; Remove merely unplaces.
                 reset_overlay2_button = QPushButton("Reset")
                 reset_overlay2_button.setToolTip("Clear Image 2 completely (removes the loaded/copied image itself).\n"
                                                  "Use Remove to just take it off the canvas and keep it for re-Placing.")
-                reset_overlay2_button.clicked.connect(lambda: (self.clear_image2(), self.update_live_view()))
+                reset_overlay2_button.clicked.connect(lambda: self._user_remove_layer(2, reset=True))
 
                 _btns2_box, _btns2 = self._make_flow_row()
                 for _b in (copy_image2_button, place_image2_button, remove_image2_button, reset_overlay2_button):
@@ -32403,6 +32421,16 @@ if __name__ == "__main__":
                 # restored layer (and only for those), with the main image selected.
                 self._sync_adjustment_targets()
                 self._update_overlay_size_labels()
+                for _n in (1, 2):
+                    try:
+                        if _n in self._layers_with_pending_annotations():
+                            self._materialize_layer_annotations(_n)
+                    except Exception:
+                        log_traceback()
+                try:
+                    self._layer_links_rebase()
+                except Exception:
+                    log_traceback()
                 if missing:
                     self.show_mode_status("Placed image file(s) not found next to the project, so "
                                           "they were not restored: " + ", ".join(missing))
@@ -32622,6 +32650,10 @@ if __name__ == "__main__":
                     'top_shift': float(getattr(self, 'top_marker_shift_added', 0) or 0),
                     'font_rotation': getattr(self, 'font_rotation', -45),
                     'top_rotation_axis': getattr(self, 'top_rotation_axis', 'left'),
+                    # v9.9.5.1: densitometry boxes (image-space anchors)
+                    'lanes': [copy.deepcopy(d['points_image'])
+                              for d in (getattr(self, 'multi_lane_definitions', []) or [])
+                              if d.get('points_image')],
                 }
 
             def _join_imported_lr_labels(self, ann, mp):
@@ -32766,6 +32798,553 @@ if __name__ == "__main__":
 
             def _ann_preview_active(self):
                 return int(getattr(self, '_ann_preview_depth', 0) or 0) > 0
+
+            # ---- v9.9.5.1: items that came with a placed image follow it -------------------
+            # Markers, shapes, left/right MW labels, top labels and densitometry boxes that
+            # come with a pasted / dropped / placed image are added at once as ORDINARY items
+            # (editable, removable, saved like any other) carrying a link to their image:
+            #   custom marker  -> 10th element {'layer': n, ...}  (9th = text anchor or None)
+            #   custom shape   -> key '_layer_link'
+            #   densitometry   -> key 'layer_link'
+            #   joined top label -> listed in image{n}_annotations['linked_tops']
+            # Whenever the image is moved, resized, rotated, flipped or warped ON ITS OWN, its
+            # items are moved by the same transform (_sync_layer_links). Operations on the
+            # whole figure (padding, main crop / rotation / flip, undo, open) move every item
+            # themselves, so links are only re-baselined afterwards (see _gba_freeze_links).
+            # Rasterize drops the links: the items then simply belong to the image.
+            @staticmethod
+            def _marker_layer_link(m):
+                try:
+                    lk = m[9] if len(m) > 9 else None
+                except Exception:
+                    return None
+                return lk if isinstance(lk, dict) else None
+
+            @staticmethod
+            def _marker_set_layer_link(m, link):
+                m = list(m)
+                if link is None:
+                    del m[9:]
+                    if len(m) == 9 and m[8] not in ('left', 'right'):
+                        del m[8:]
+                    return m
+                while len(m) < 9:
+                    m.append(None)
+                m[9:] = [dict(link)]
+                return m
+
+            def _layer_src_mapper(self, idx, ox=0.0, oy=0.0):
+                """Maps a point of layer `idx`'s SOURCE picture (the coordinates its labels were
+                snapshotted in, minus (ox, oy)) to image px on the canvas now, or None."""
+                if not self._overlay_layer_placed(idx):
+                    return None
+                src = getattr(self, f'image{idx}_original', None)
+                pos = getattr(self, f'image{idx}_position', None)
+                if src is None or src.isNull() or pos is None:
+                    return None
+                sc = float(self._overlay_scale_factor(idx))
+                rot = float(self._layer_rotation_deg(idx))
+                rect = QRectF(QPointF(float(pos[0]), float(pos[1])),
+                              QSizeF(src.width() * sc, src.height() * sc))
+                tf = QTransform()
+                if abs(rot) > 0.01:
+                    c = rect.center(); tf.translate(c.x(), c.y()); tf.rotate(rot); tf.translate(-c.x(), -c.y())
+                g = self._layer_geom(idx)
+
+                def mp(x, y):
+                    u, v = self._layer_map_src_point(idx, float(x) - ox, float(y) - oy, g)
+                    q = tf.map(QPointF(rect.x() + u * sc, rect.y() + v * sc))
+                    return q.x(), q.y()
+                return mp
+
+            def _layer_link_frame(self, idx):
+                mp = self._layer_src_mapper(idx)
+                if mp is None:
+                    return None
+                lsrc = getattr(self, f'_layer{idx}_source', None)
+                if lsrc is None or lsrc.isNull():
+                    lsrc = getattr(self, f'image{idx}_original', None)
+                if lsrc is None or lsrc.isNull():
+                    return None
+                w, h = float(lsrc.width()), float(lsrc.height())
+                try:
+                    return np.array([mp(0.0, 0.0), mp(w, 0.0), mp(0.0, h)], dtype=np.float64)
+                except Exception:
+                    return None
+
+            def _layer_linked_layers(self):
+                out = set()
+                for m in getattr(self, 'custom_markers', []) or []:
+                    lk = self._marker_layer_link(m)
+                    if lk:
+                        out.add(int(lk.get('layer', 0)))
+                for sd in getattr(self, 'custom_shapes', []) or []:
+                    lk = sd.get('_layer_link') if isinstance(sd, dict) else None
+                    if isinstance(lk, dict):
+                        out.add(int(lk.get('layer', 0)))
+                for d in getattr(self, 'multi_lane_definitions', []) or []:
+                    lk = d.get('layer_link')
+                    if isinstance(lk, dict):
+                        out.add(int(lk.get('layer', 0)))
+                for i in (1, 2):
+                    ann = getattr(self, f'image{i}_annotations', None)
+                    if ann and ann.get('linked_tops'):
+                        out.add(i)
+                return out & {1, 2}
+
+            @staticmethod
+            def _shape_link_points(sd):
+                t = sd.get('type')
+                if t in ('line', 'arrow', 'leader'):
+                    return [tuple(map(float, sd['start'])), tuple(map(float, sd['end']))]
+                if t == 'rectangle':
+                    x, y, w, h = [float(v) for v in sd['rect']]
+                    return [(x, y), (x + w, y + h)]
+                return None
+
+            @staticmethod
+            def _shape_set_link_points(sd, pts):
+                t = sd.get('type')
+                if t in ('line', 'arrow', 'leader'):
+                    sd['start'] = (pts[0][0], pts[0][1]); sd['end'] = (pts[1][0], pts[1][1])
+                elif t == 'rectangle':
+                    (ax, ay), (bx, by) = pts
+                    sd['rect'] = (min(ax, bx), min(ay, by), abs(bx - ax), abs(by - ay))
+
+            @staticmethod
+            def _lane_link_points(d):
+                pi = d.get('points_image')
+                if not pi:
+                    return None
+                if pi[0] == 'rectangle':
+                    _, x0, y0, x1, y1 = pi
+                    return [(float(x0), float(y0)), (float(x1), float(y0)),
+                            (float(x1), float(y1)), (float(x0), float(y1))]
+                return [(float(x), float(y)) for x, y in pi[1]]
+
+            def _lane_set_link_points(self, d, pts, axis_aligned):
+                if axis_aligned and d.get('type') == 'rectangle':
+                    xs = [p[0] for p in pts]; ys = [p[1] for p in pts]
+                    d['points_image'] = ('rectangle', min(xs), min(ys), max(xs), max(ys))
+                else:
+                    d['type'] = 'quad'
+                    d['points_image'] = ('quad', [(float(x), float(y)) for x, y in pts])
+                geom = self._multilane_current_geometry()
+                if geom:
+                    try:
+                        self._reproject_lane_def_to_label(d, *geom)
+                    except Exception:
+                        log_traceback()
+                else:
+                    self._multilane_reproject_pending = True
+
+            def _sync_layer_links(self, only=None):
+                """Move the items linked to a placed image by however that image moved (see
+                above). Cheap when nothing is linked; does nothing while frozen."""
+                if getattr(self, '_links_freeze_depth', 0) or getattr(self, '_links_syncing', False):
+                    return
+                if self._ann_preview_active():
+                    return
+                layers = self._layer_linked_layers()
+                if only is not None:
+                    layers &= {only}
+                if not layers:
+                    return
+                self._links_syncing = True
+                try:
+                    frames = self.__dict__.setdefault('_layer_link_frames', {})
+                    for idx in sorted(layers):
+                        F = self._layer_link_frame(idx)
+                        if F is None:
+                            continue
+                        F0 = frames.get(idx)
+                        frames[idx] = F
+                        if F0 is None:
+                            self._layer_links_record(idx)
+                            continue
+                        if np.allclose(F0, F, atol=1e-6):
+                            self._layer_links_record(idx)      # keep 'last' up to date
+                            continue
+                        A = np.column_stack([F0, np.ones(3)])
+                        if abs(np.linalg.det(A)) < 1e-9:
+                            continue
+                        X = np.linalg.solve(A, F)              # 3x2: [x y 1] @ X
+                        L = X[:2, :].T; t = X[2, :]
+                        self._layer_links_apply(idx, L, t)
+                except Exception:
+                    log_traceback()
+                finally:
+                    self._links_syncing = False
+
+            def _layer_links_apply(self, idx, L, t):
+                ap = lambda p: (float(L[0, 0] * p[0] + L[0, 1] * p[1] + t[0]),
+                                float(L[1, 0] * p[0] + L[1, 1] * p[1] + t[1]))
+                s = math.sqrt(abs(float(np.linalg.det(L)))) or 1.0
+                axis_aligned = abs(L[0, 1]) < 1e-6 and abs(L[1, 0]) < 1e-6
+
+                def follow(cur, last):
+                    # Already moved WITH the image by something else (e.g. padding) -> keep;
+                    # otherwise apply the image's motion to where the item is now (so an item
+                    # the user moved keeps its own offset from the image).
+                    if last is not None:
+                        px, py = ap(last)
+                        if math.hypot(cur[0] - px, cur[1] - py) < 0.5:
+                            return (float(cur[0]), float(cur[1]))
+                    return ap(cur)
+
+                lo, hi = getattr(self, 'CUSTOM_TEXT_FONT_RANGE', (2, 400))
+                for i, m in enumerate(list(getattr(self, 'custom_markers', []) or [])):
+                    lk = self._marker_layer_link(m)
+                    if not lk or int(lk.get('layer', 0)) != idx:
+                        continue
+                    nx, ny = follow((float(m[0]), float(m[1])), lk.get('last'))
+                    fs = float(lk.get('fs', m[5]) or m[5])
+                    if int(round(fs)) != int(m[5]):
+                        fs = float(m[5])                       # the user changed the size
+                    fs *= s
+                    m2 = list(m); m2[0], m2[1] = nx, ny
+                    m2[5] = int(round(max(lo, min(hi, fs))))
+                    self.custom_markers[i] = self._marker_set_layer_link(
+                        m2, dict(lk, last=[nx, ny], fs=fs))
+                for sd in getattr(self, 'custom_shapes', []) or []:
+                    lk = sd.get('_layer_link') if isinstance(sd, dict) else None
+                    if not isinstance(lk, dict) or int(lk.get('layer', 0)) != idx:
+                        continue
+                    pts = self._shape_link_points(sd)
+                    if not pts:
+                        continue
+                    last = lk.get('last') or [None] * len(pts)
+                    new = [follow(p, (tuple(l) if l else None)) for p, l in zip(pts, last)]
+                    self._shape_set_link_points(sd, new)
+                    th = float(lk.get('th', sd.get('thickness', 1.0)) or 1.0)
+                    if abs(th - float(sd.get('thickness', 1.0) or 1.0)) > 1e-6:
+                        th = float(sd.get('thickness', 1.0) or 1.0)
+                    th = max(0.5, th * s)
+                    sd['thickness'] = th
+                    sd['_layer_link'] = dict(lk, last=[list(p) for p in (self._shape_link_points(sd) or [])], th=th)
+                for d in getattr(self, 'multi_lane_definitions', []) or []:
+                    lk = d.get('layer_link')
+                    if not isinstance(lk, dict) or int(lk.get('layer', 0)) != idx:
+                        continue
+                    pts = self._lane_link_points(d)
+                    if not pts:
+                        continue
+                    last = lk.get('last') or [None] * len(pts)
+                    if len(last) != len(pts):
+                        last = [None] * len(pts)
+                    new = [follow(p, (tuple(l) if l else None)) for p, l in zip(pts, last)]
+                    self._lane_set_link_points(d, new, axis_aligned)
+                    d['layer_link'] = dict(lk, last=[list(p) for p in (self._lane_link_points(d) or [])])
+                ann = getattr(self, f'image{idx}_annotations', None)
+                if ann and ann.get('linked_tops'):
+                    row = float(getattr(self, 'top_marker_shift_added', 0) or 0)
+                    tops = list(getattr(self, 'top_markers', []) or [])
+                    reg = []
+                    for x0, txt in ann['linked_tops']:
+                        j = next((k for k, (x, t2) in enumerate(tops)
+                                  if abs(float(x) - float(x0)) < 1e-3 and str(t2) == str(txt)), None)
+                        if j is None:
+                            continue                          # edited or removed: no longer linked
+                        nx = ap((float(x0), row))[0]
+                        tops[j] = (nx, tops[j][1])
+                        reg.append([nx, txt])
+                    self.top_markers = tops
+                    ann['linked_tops'] = reg
+
+            def _layer_links_record(self, idx):
+                """Remember where every item linked to `idx` is now (the 'last' position)."""
+                for i, m in enumerate(list(getattr(self, 'custom_markers', []) or [])):
+                    lk = self._marker_layer_link(m)
+                    if lk and int(lk.get('layer', 0)) == idx:
+                        if lk.get('last') != [float(m[0]), float(m[1])] or 'fs' not in lk:
+                            self.custom_markers[i] = self._marker_set_layer_link(
+                                m, dict(lk, last=[float(m[0]), float(m[1])], fs=float(lk.get('fs', m[5]) or m[5])))
+                for sd in getattr(self, 'custom_shapes', []) or []:
+                    lk = sd.get('_layer_link') if isinstance(sd, dict) else None
+                    if isinstance(lk, dict) and int(lk.get('layer', 0)) == idx:
+                        pts = [list(p) for p in (self._shape_link_points(sd) or [])]
+                        if lk.get('last') != pts or 'th' not in lk:
+                            sd['_layer_link'] = dict(lk, last=pts, th=float(lk.get('th', sd.get('thickness', 1.0)) or 1.0))
+                for d in getattr(self, 'multi_lane_definitions', []) or []:
+                    lk = d.get('layer_link')
+                    if isinstance(lk, dict) and int(lk.get('layer', 0)) == idx:
+                        pts = [list(p) for p in (self._lane_link_points(d) or [])]
+                        if lk.get('last') != pts:
+                            d['layer_link'] = dict(lk, last=pts)
+
+            def _layer_links_rebase(self, only=None):
+                """After an operation that moved items and images together: take the images'
+                current placement and the items' current positions as the new reference."""
+                frames = self.__dict__.setdefault('_layer_link_frames', {})
+                for idx in (1, 2):
+                    if only is not None and idx != only:
+                        continue
+                    F = self._layer_link_frame(idx)
+                    if F is None:
+                        frames.pop(idx, None)
+                    else:
+                        frames[idx] = F
+                    try:
+                        self._layer_links_record(idx)
+                    except Exception:
+                        log_traceback()
+
+            def _layer_unlink_items(self, idx):
+                """Rasterize: the items stay where they are as ordinary items of the image."""
+                self.custom_markers = [self._marker_set_layer_link(m, None)
+                                       if (self._marker_layer_link(m) or {}).get('layer') == idx else m
+                                       for m in (getattr(self, 'custom_markers', []) or [])]
+                for sd in getattr(self, 'custom_shapes', []) or []:
+                    if isinstance(sd, dict) and (sd.get('_layer_link') or {}).get('layer') == idx:
+                        sd.pop('_layer_link', None)
+                for d in getattr(self, 'multi_lane_definitions', []) or []:
+                    if (d.get('layer_link') or {}).get('layer') == idx:
+                        d.pop('layer_link', None)
+                ann = getattr(self, f'image{idx}_annotations', None)
+                if ann:
+                    ann.pop('linked_tops', None)
+                getattr(self, '_layer_link_frames', {}).pop(idx, None)
+
+            def _layer_remove_linked_items(self, idx):
+                """Delete every item that came with image `idx` (it is taken off the canvas)."""
+                n0 = (len(getattr(self, 'custom_markers', []) or []) + len(getattr(self, 'custom_shapes', []) or [])
+                      + len(getattr(self, 'multi_lane_definitions', []) or []))
+                self.custom_markers = [m for m in (getattr(self, 'custom_markers', []) or [])
+                                       if (self._marker_layer_link(m) or {}).get('layer') != idx]
+                self.custom_shapes = [sd for sd in (getattr(self, 'custom_shapes', []) or [])
+                                      if not (isinstance(sd, dict) and (sd.get('_layer_link') or {}).get('layer') == idx)]
+                lanes = [d for d in (getattr(self, 'multi_lane_definitions', []) or [])
+                         if (d.get('layer_link') or {}).get('layer') != idx]
+                if len(lanes) != len(getattr(self, 'multi_lane_definitions', []) or []):
+                    self.multi_lane_definitions = lanes
+                    self._lane_definitions_replaced()
+                ann = getattr(self, f'image{idx}_annotations', None)
+                if ann and ann.get('linked_tops'):
+                    tops = list(getattr(self, 'top_markers', []) or [])
+                    labels = list(getattr(self, 'top_label', []) or [])
+                    drop = set()
+                    for x0, txt in ann['linked_tops']:
+                        j = next((k for k, (x, t2) in enumerate(tops) if k not in drop
+                                  and abs(float(x) - float(x0)) < 1e-3 and str(t2) == str(txt)), None)
+                        if j is not None:
+                            drop.add(j)
+                    self.top_markers = [t for k, t in enumerate(tops) if k not in drop]
+                    self.top_label = [t for k, t in enumerate(labels) if k not in drop]
+                    ann['linked_tops'] = []
+                for k in ('moving_custom_item_info',):
+                    if hasattr(self, k):
+                        setattr(self, k, None)
+                if hasattr(self, 'multi_selected_items'):
+                    self.multi_selected_items = []
+                n1 = (len(self.custom_markers) + len(self.custom_shapes)
+                      + len(getattr(self, 'multi_lane_definitions', []) or []))
+                getattr(self, '_layer_link_frames', {}).pop(idx, None)
+                return n0 - n1
+
+            def _user_remove_layer(self, idx, reset=False):
+                """Remove / Reset on the Overlap Images tab: the image's own items go with it."""
+                has_items = idx in self._layer_linked_layers()
+                if has_items:
+                    self.save_state()
+                    self._layer_remove_linked_items(idx)
+                    ann = getattr(self, f'image{idx}_annotations', None)
+                    if ann and ann.get('include_linked'):
+                        ann['include'] = set()       # Place asks again which items come along
+                if reset:
+                    getattr(self, f'clear_image{idx}')()
+                else:
+                    getattr(self, f'remove_image{idx}')()
+                if has_items:
+                    self.save_state()
+                self.update_live_view()
+
+            def _materialize_layer_annotations(self, idx):
+                """Add the items the user chose to bring with image `idx` as ordinary,
+                editable items linked to the image (see above). Returns how many."""
+                ann = getattr(self, f'image{idx}_annotations', None)
+                if not ann or not self._overlay_layer_placed(idx):
+                    return 0
+                inc = set(ann.get('include') or ())
+                if not inc or ann.get('serial') == getattr(self, '_image_load_serial', 0):
+                    return 0
+                self._layer_remove_linked_items(idx)
+                keep = copy.deepcopy(ann)
+                nm0 = len(getattr(self, 'custom_markers', []) or [])
+                ns0 = len(getattr(self, 'custom_shapes', []) or [])
+                tops0 = [(float(x), str(t)) for x, t in (getattr(self, 'top_markers', []) or [])]
+                n = 0
+                try:
+                    # Left / right MW labels become text markers at exactly the place they are
+                    # drawn (a placed image has its own ladder; joining it to this image's
+                    # single left / right set would stop it following the image).
+                    n += self._import_overlay_annotations(idx, lr_as_custom=True)
+                except Exception:
+                    log_traceback()
+                for i in range(nm0, len(self.custom_markers)):
+                    m = self.custom_markers[i]
+                    self.custom_markers[i] = self._marker_set_layer_link(
+                        m, {'layer': idx, 'last': [float(m[0]), float(m[1])], 'fs': float(m[5])})
+                for sd in self.custom_shapes[ns0:]:
+                    if isinstance(sd, dict):
+                        sd['_layer_link'] = {'layer': idx, 'th': float(sd.get('thickness', 1.0) or 1.0),
+                                             'last': [list(p) for p in (self._shape_link_points(sd) or [])]}
+                pool = list(tops0)
+                new_tops = []
+                for x, t in (getattr(self, 'top_markers', []) or []):
+                    key = (float(x), str(t))
+                    if key in pool:
+                        pool.remove(key)
+                    else:
+                        new_tops.append([float(x), str(t)])
+                if 'lanes' in inc:
+                    n += self._materialize_layer_lanes(idx, keep)
+                keep['linked_tops'] = new_tops
+                keep['include_linked'] = sorted(inc)
+                keep['include'] = set()
+                setattr(self, f'image{idx}_annotations', keep)
+                self._layer_links_rebase(idx)
+                return n
+
+            def _materialize_layer_lanes(self, idx, ann):
+                lanes = ann.get('lanes') or []
+                if not lanes:
+                    return 0
+                ox, oy = ann.get('offset', (0, 0))
+                mp = self._layer_src_mapper(idx, float(ox), float(oy))
+                if mp is None:
+                    return 0
+                rot = abs(float(self._layer_rotation_deg(idx))) > 0.01
+                warped = bool(self._layer_geom(idx).get('warp'))
+                defs = getattr(self, 'multi_lane_definitions', None)
+                if defs is None:
+                    self.multi_lane_definitions = defs = []
+                nid = max([int(d.get('id', 0) or 0) for d in defs] + [0]) + 1
+                n = 0
+                for pi in lanes:
+                    try:
+                        if pi[0] == 'rectangle':
+                            _, x0, y0, x1, y1 = pi
+                            src_pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+                            kind = 'quad' if (rot or warped) else 'rectangle'
+                        else:
+                            src_pts = [tuple(p) for p in pi[1]]
+                            kind = 'quad'
+                        pts = [mp(x, y) for x, y in src_pts]
+                        d = {'type': kind, 'id': nid}
+                        if kind == 'rectangle':
+                            xs = [p[0] for p in pts]; ys = [p[1] for p in pts]
+                            d['points_image'] = ('rectangle', min(xs), min(ys), max(xs), max(ys))
+                            d['points_label'] = [QRectF()]
+                        else:
+                            d['points_image'] = ('quad', [(float(x), float(y)) for x, y in pts])
+                            d['points_label'] = [QPointF() for _ in pts]
+                        geom = self._multilane_current_geometry()
+                        if geom:
+                            self._reproject_lane_def_to_label(d, *geom)
+                        d['layer_link'] = {'layer': idx, 'last': [list(p) for p in self._lane_link_points(d)]}
+                        defs.append(d)
+                        nid += 1; n += 1
+                    except Exception:
+                        log_traceback()
+                if n:
+                    self._multilane_reproject_pending = True
+                return n
+
+            def _apply_recommended_padding(self):
+                """Set Recommended Values, then apply it (Transform > Padding)."""
+                try:
+                    cl, cr, ct, cb = (int(v) for v in self._measure_transparent_margins())
+                    self.recommended_values()
+                    want = tuple(max(0, int(float(w.text() or 0))) for w in (
+                        self.left_padding_input, self.right_padding_input,
+                        self.top_padding_input, self.bottom_padding_input))
+                    if want != (cl, cr, ct, cb):
+                        self.finalize_image()
+                except Exception:
+                    log_traceback()
+
+            def _layer_item_boxes(self, idx):
+                """(linked, other): image-px boxes (x0, y0, x1, y1) of what belongs to placed
+                image `idx` (the picture and its linked items) and of everything else."""
+                linked, other = [], []
+                rs = float(self.EXPORT_RENDER_SCALE)
+                img = self.image if (self.image and not self.image.isNull()) else self.image_master
+                fsf = self._export_font_scale_factor(rs, img.width(), img.height())
+                for it in self._annotation_text_items(rs, fsf):
+                    try:
+                        r = it['transform'].mapRect(QRectF(QFontMetrics(it['font']).boundingRect(it['text'])))
+                        b = (r.left() / rs, r.top() / rs, r.right() / rs, r.bottom() / rs)
+                    except Exception:
+                        continue
+                    own = False
+                    if it.get('kind') == 'marker':
+                        try:
+                            own = (self._marker_layer_link(self.custom_markers[int(it['index'])]) or {}).get('layer') == idx
+                        except Exception:
+                            own = False
+                    elif it.get('kind') == 'top_marker':
+                        ann = getattr(self, f'image{idx}_annotations', None) or {}
+                        try:
+                            x, t = self.top_markers[int(it['index'])]
+                            own = any(abs(float(x) - float(a)) < 1e-3 and str(t) == str(b2)
+                                      for a, b2 in (ann.get('linked_tops') or []))
+                        except Exception:
+                            own = False
+                    (linked if own else other).append(b)
+                for sd in getattr(self, 'custom_shapes', []) or []:
+                    pts = self._shape_link_points(sd) if isinstance(sd, dict) else None
+                    if not pts:
+                        continue
+                    xs = [p[0] for p in pts]; ys = [p[1] for p in pts]
+                    b = (min(xs), min(ys), max(xs), max(ys))
+                    ((linked if (sd.get('_layer_link') or {}).get('layer') == idx else other)).append(b)
+                for i in (1, 2):
+                    poly = self._layer_polygon_image(i)
+                    if poly is not None:
+                        r = poly.boundingRect()
+                        (linked if i == idx else other).append((r.left(), r.top(), r.right(), r.bottom()))
+                if not (idx == 1 and self._overlay_base_layer_active()):
+                    try:
+                        cl, cr, ct, cb = (float(v) for v in self._measure_transparent_margins())
+                        other.append((cl, ct, float(img.width()) - cr, float(img.height()) - cb))
+                    except Exception:
+                        pass
+                return linked, other
+
+            def _separate_layer_from_labels(self, idx, placement, gap=10.0):
+                """A pasted / dropped image placed beside the current one is moved further out
+                until its own labels clear the current image's labels (and vice versa)."""
+                if placement not in ('right', 'left', 'top', 'bottom'):
+                    return
+                try:
+                    linked, other = self._layer_item_boxes(idx)
+                    if not linked or not other:
+                        return
+                    horiz = placement in ('right', 'left')
+                    need = 0.0
+                    for a in other:
+                        for b in linked:
+                            if horiz and (a[3] <= b[1] or b[3] <= a[1]):
+                                continue            # no vertical overlap: never collide
+                            if not horiz and (a[2] <= b[0] or b[2] <= a[0]):
+                                continue
+                            if placement == 'right':
+                                need = max(need, a[2] + gap - b[0])
+                            elif placement == 'left':
+                                need = max(need, b[2] + gap - a[0])
+                            elif placement == 'bottom':
+                                need = max(need, a[3] + gap - b[1])
+                            else:
+                                need = max(need, b[3] + gap - a[1])
+                    if need <= 0.5:
+                        return
+                    dx, dy = {'right': (need, 0), 'left': (-need, 0),
+                              'bottom': (0, need), 'top': (0, -need)}[placement]
+                    px, py = getattr(self, f'image{idx}_position')
+                    self._set_layer_position(idx, (float(px) + dx, float(py) + dy), exact=True)
+                    self._sync_layer_links(only=idx)
+                except Exception:
+                    log_traceback()
 
             def _import_overlay_annotations(self, idx, lr_as_custom=False):
                 """Rasterize: bring slot `idx`'s snapshotted annotations onto the canvas as
@@ -33156,6 +33735,9 @@ if __name__ == "__main__":
                      "the font controls update them); otherwise added as editable text markers."),
                     ('top', "Top (lane) labels", len(ann.get('top_markers', []) or []),
                      "Joined to this image's row of top labels (only if they sit on the same row)."),
+                    ('lanes', "Densitometry boxes", len(ann.get('lanes', []) or []),
+                     "The analysis boxes drawn on that image. They move with it and join this "
+                     "image's boxes when you Rasterize."),
                 ]
                 cats = [c for c in cats if c[2] > 0]
                 if not cats:
@@ -33173,8 +33755,9 @@ if __name__ == "__main__":
                 elif ann.get('from_file'):
                     intro = QLabel(f"“{ann['from_file']}” was saved with markers and labels.\n"
                                    "Do you want to paste any of them with it?\n"
-                                   "Ticked items move with the image and are added as EDITABLE "
-                                   "markers when you Rasterize (never burned into the image).")
+                                   "Ticked items are added as EDITABLE items that move with the "
+                                   "image (edit or delete them in Move/Resize); Rasterize keeps "
+                                   "them. They are never burned into the image.")
                 else:
                     intro = QLabel("This panel was copied from another image that has markers and "
                                    "labels.\nDo you want to paste any of them with it?\n"
@@ -33230,6 +33813,8 @@ if __name__ == "__main__":
                         return
                     self.image1_position = (self.image1_left_slider.value(), self.image1_top_slider.value())
                     self._update_overlay_size_labels()
+                    if self._materialize_layer_annotations(1):
+                        self.save_state()
                     self.update_live_view()
                     self._start_alignment_after_place(1)
                 else:
@@ -33241,6 +33826,8 @@ if __name__ == "__main__":
                         return
                     self.image2_position = (self.image2_left_slider.value(), self.image2_top_slider.value())
                     self._update_overlay_size_labels()
+                    if self._materialize_layer_annotations(2):
+                        self.save_state()
                     self.update_live_view()
                     self._start_alignment_after_place(2)
                 else:
@@ -33400,6 +33987,10 @@ if __name__ == "__main__":
                             _imported += self._import_overlay_annotations(_idx)
                         except Exception:
                             log_traceback()
+                    try:
+                        self._layer_unlink_items(_idx)   # v9.9.5.1: they now belong to the image
+                    except Exception:
+                        log_traceback()
                 self.remove_image1(); self.remove_image2()
                 self.clear_overlay_region()
                 # The master now CONTAINS Image 1's pixels, so Image 1 is no longer a
@@ -33677,7 +34268,7 @@ if __name__ == "__main__":
                 ann = getattr(self, f'image{idx}_annotations', None)
                 if not ann:
                     return []
-                inc = ann.get('include') or set()
+                inc = ann.get('include') or set(ann.get('include_linked') or [])
                 src = getattr(self, f'image{idx}_original', None)
                 pos = getattr(self, f'image{idx}_position', None)
                 if src is None or src.isNull() or pos is None:
@@ -37343,6 +37934,8 @@ if __name__ == "__main__":
                         ]
                         if marker_conf.get("align") in ('left', 'right'):
                             rec.append(str(marker_conf.get("align")))
+                        if isinstance(marker_conf.get("layer_link"), dict):
+                            rec = self._marker_set_layer_link(rec, marker_conf["layer_link"])
                         deserialized_list.append(rec)
                     except (ValueError, TypeError, KeyError) as e:
                         pass # print(f"Warning: Skipping marker during deserialization: {marker_conf}, Error: {e}")
@@ -42114,9 +42707,22 @@ if __name__ == "__main__":
                     'font_color': col if col.isValid() else QColor(0, 0, 0),
                     'font_reference_size': ref,
                     '_last_trim_offset': (0, 0),
+                    'multi_lane_definitions': [],
                 }
+                for _d in (cfg.get("multi_lane_definitions") or []):
+                    try:
+                        _pi = _d.get('points_image') if isinstance(_d, dict) else None
+                        if _pi and _pi[0] == 'rectangle':
+                            temp['multi_lane_definitions'].append(
+                                {'points_image': ('rectangle',) + tuple(float(v) for v in _pi[1:5])})
+                        elif _pi and _pi[0] == 'quad':
+                            temp['multi_lane_definitions'].append(
+                                {'points_image': ('quad', [(float(x), float(y)) for x, y in _pi[1]])})
+                    except Exception:
+                        continue
                 if not (temp['left_markers'] or temp['right_markers'] or temp['top_markers']
-                        or temp['custom_markers'] or temp['custom_shapes']):
+                        or temp['custom_markers'] or temp['custom_shapes']
+                        or temp['multi_lane_definitions']):
                     return None
                 _missing = object()
                 saved = {k: getattr(self, k, _missing) for k in temp}
@@ -42141,7 +42747,49 @@ if __name__ == "__main__":
                     ann['from_file'] = os.path.basename(file_path)
                 return ann
 
-            def _paste_as_layer(self, img, placement, ann=None):
+            def _saved_adjustments_for_file(self, file_path):
+                """Image and Contrast settings saved with an image file (its GBA _config.txt):
+                {'is_inverted', 'levels_gamma', 'channel_mixer', 'unsharp_mask', 'clahe'} as far
+                as present, or None."""
+                try:
+                    if not file_path:
+                        return None
+                    bn = os.path.splitext(os.path.basename(file_path))[0]
+                    if bn.endswith("_modified"):
+                        return None             # settings are already in the pixels
+                    if bn.endswith("_original"):
+                        bn = bn[:-len("_original")]
+                    cfg = os.path.join(os.path.dirname(file_path), bn + "_config.txt")
+                    if not os.path.isfile(cfg):
+                        return None
+                    with open(cfg, "r", encoding="utf-8") as fh:
+                        adj = (json.load(fh) or {}).get("image_adjustments") or {}
+                    out = {k: copy.deepcopy(adj[k]) for k in
+                           ('is_inverted', 'levels_gamma', 'channel_mixer', 'unsharp_mask', 'clahe')
+                           if k in adj}
+                    return out or None
+                except Exception:
+                    return None
+
+            def _saved_inversion_for_file(self, file_path):
+                """Invert setting saved with an image file (its GBA _config.txt), or None."""
+                try:
+                    if not file_path:
+                        return None
+                    bn = os.path.splitext(os.path.basename(file_path))[0]
+                    for suf in ("_original", "_modified"):
+                        if bn.endswith(suf):
+                            bn = bn[:-len(suf)]
+                    cfg = os.path.join(os.path.dirname(file_path), bn + "_config.txt")
+                    if not os.path.isfile(cfg):
+                        return None
+                    with open(cfg, "r", encoding="utf-8") as fh:
+                        adj = (json.load(fh) or {}).get("image_adjustments") or {}
+                    return bool(adj["is_inverted"]) if "is_inverted" in adj else None
+                except Exception:
+                    return None
+
+            def _paste_as_layer(self, img, placement, ann=None, src_path=None):
                 """Add `img` as the Image 2 layer beside (placement right/left/top/bottom) or
                 on top of ('overlap') the current image, extending the padding to fit.
                 `ann`: markers saved with the image (_overlay_annotations_from_file); the
@@ -42180,10 +42828,21 @@ if __name__ == "__main__":
                 self.save_state()
                 # One undo step for the whole paste (layer + padding), like Rasterize.
                 self._suppress_state_save = True
+                # v9.9.5.1: a GBA project file keeps its own saved Invert setting
+                self._paste_saved_adjustments = self._saved_adjustments_for_file(src_path)
                 try:
                     done = self._paste_as_layer_impl(img, placement)
                     if done and ann:
                         self.image2_annotations = ann
+                        # v9.9.5.1: the chosen items are added right away as editable items
+                        # that follow the image; it is moved out until its labels clear the
+                        # current image's labels, then the padding is set as Set Recommended
+                        # Values would.
+                        self._materialize_layer_annotations(2)
+                        self._separate_layer_from_labels(2, placement)
+                    if done:
+                        self._make_room_for_layers([2])
+                        self._apply_recommended_padding()
                     return done
                 finally:
                     self._suppress_state_save = False
@@ -42208,9 +42867,26 @@ if __name__ == "__main__":
                 self.image2_original = img
                 self._layer2_user_filled = True
                 self.image2_adjustments = self._get_default_adjustments(for_image=img)
-                # same polarity rule as the main image and File-loaded overlays
-                if self._auto_polarity_inverted(img, kind='overlay'):
+                # same polarity rule as the main image and File-loaded overlays; a file
+                # saved by GBA keeps the Invert setting it was saved with
+                _saved = getattr(self, '_paste_saved_adjustments', None) or {}
+                self._paste_saved_adjustments = None
+                _inv = _saved.get('is_inverted')
+                if _inv is None:
+                    _inv = self._auto_polarity_inverted(img, kind='overlay')
+                if _inv:
                     self.image2_adjustments['is_inverted'] = True
+                try:
+                    _mx = int(self._level_max_for_image(img))
+                    for _k in ('levels_gamma', 'channel_mixer', 'unsharp_mask', 'clahe'):
+                        if isinstance(_saved.get(_k), dict):
+                            _v = dict(self.image2_adjustments.get(_k) or {}); _v.update(_saved[_k])
+                            if _k == 'levels_gamma':
+                                _v['black_point'] = max(0, min(_mx, int(_v.get('black_point', 0))))
+                                _v['white_point'] = max(0, min(_mx, int(_v.get('white_point', _mx))))
+                            self.image2_adjustments[_k] = _v
+                except Exception:
+                    log_traceback()
                 self.reset_overlay2_transform()          # 100% size, no rotation, centred
                 # Beside: shown exactly (100%). On top: half blended so both are visible.
                 want_mix = 50 if placement == 'overlap' else 100
@@ -42275,13 +42951,15 @@ if __name__ == "__main__":
                         return
                     if choice != 'replace':
                         ann = None
+                        _src = None
                         try:
                             md = QApplication.clipboard().mimeData()
                             if md is not None and md.hasUrls() and md.urls():
                                 ann = self._overlay_annotations_from_file(md.urls()[0].toLocalFile(), pasted)
+                                _src = md.urls()[0].toLocalFile()
                         except Exception:
                             log_traceback()
-                        self._paste_as_layer(pasted, choice, ann)
+                        self._paste_as_layer(pasted, choice, ann, src_path=_src)
                         return
                     # Replacing: same unsaved-changes check as Open and drag-and-drop.
                     if not self.prompt_save_if_needed():
@@ -42744,7 +43422,8 @@ if __name__ == "__main__":
                             QMessageBox.warning(self, "Drop Image", self._file_read_error_text(file_path))
                             return
                         self._paste_as_layer(img, choice,
-                                             self._overlay_annotations_from_file(file_path, img))
+                                             self._overlay_annotations_from_file(file_path, img),
+                                             src_path=file_path)
                         return
                 # Check for unsaved changes before loading the new file
                 if not self.prompt_save_if_needed():
@@ -43116,6 +43795,8 @@ if __name__ == "__main__":
                     geom = self._multilane_current_geometry()
                     for d in serialized_defs:
                         restored_def = {'type': d['type'], 'id': d['id']}
+                        if isinstance(d.get('layer_link'), dict):
+                            restored_def['layer_link'] = dict(d['layer_link'])
                         if d['type'] == 'quad':
                             restored_def['points_label'] = [QPointF(x, y) for x, y in d['points_label']]
                         elif d['type'] == 'rectangle':
@@ -43482,7 +44163,9 @@ if __name__ == "__main__":
                         ),
                         # Image-space anchor lets the box be reprojected correctly even if the
                         # viewer is later resized (label space alone is geometry-dependent).
-                        'points_image': d.get('points_image')
+                        'points_image': d.get('points_image'),
+                        **({'layer_link': _json_safe(dict(d['layer_link']))}
+                           if isinstance(d.get('layer_link'), dict) else {})
                     } for d in self.multi_lane_definitions
                 ]
 
@@ -43504,6 +44187,9 @@ if __name__ == "__main__":
                         _al = self._marker_align(marker_tuple)
                         if _al != 'center':
                             _entry["align"] = _al
+                        _lk = self._marker_layer_link(marker_tuple)
+                        if _lk:
+                            _entry["layer_link"] = _json_safe(dict(_lk))
                         custom_markers_data.append(_entry)
                     except (ValueError, TypeError, IndexError): pass
                 config["custom_markers"] = custom_markers_data
@@ -44443,6 +45129,10 @@ if __name__ == "__main__":
                     self._sync_position_readouts()
                 except Exception:
                     pass
+                try:
+                    self._sync_layer_links()       # items that follow a placed image
+                except Exception:
+                    log_traceback()
                 # --- START FIX: Context-aware rendering ---
                 image_for_view = None
 
@@ -47460,8 +48150,13 @@ if __name__ == "__main__":
             def _marker_with_align(marker, align):
                 """Copy of a marker record carrying `align` ('center' drops the 9th element)."""
                 m = list(marker[:8])
+                link = marker[9] if len(marker) > 9 and isinstance(marker[9], dict) else None
                 if align in ('left', 'right'):
                     m.append(align)
+                if link is not None:            # v9.9.5.1: an item that follows a placed image
+                    if len(m) == 8:
+                        m.append(None)
+                    m.append(dict(link))
                 return m
 
             @staticmethod
@@ -47664,6 +48359,10 @@ if __name__ == "__main__":
                 export-canvas-space painter. The ONE routine used by the live view, Save,
                 Copy and the PDF/report render. Labels that came with a placed (not yet
                 rasterized) panel are included -- see _begin_layer_annotation_preview."""
+                try:
+                    self._sync_layer_links()
+                except Exception:
+                    log_traceback()
                 self._begin_layer_annotation_preview()
                 try:
                     return self._paint_annotations_impl(painter, render_scale, font_scale_factor)
@@ -50874,6 +51573,44 @@ if __name__ == "__main__":
                 except Exception as e:
                     log_traceback() # Print detailed traceback
                     return qimage # Return original QImage on error
+
+        # v9.9.5.1: operations on the WHOLE figure move every item (and the placed images)
+        # themselves; items linked to a placed image must then not be moved a second time by
+        # _sync_layer_links -- it is paused for the operation and re-baselined afterwards.
+        # Transform operations aimed at a placed image (Adjustment Target = Overlay) are not
+        # wrapped: there the image's items follow it.
+        import functools
+        def _gba_freeze_links(fn, layer_aware=False):
+            @functools.wraps(fn)
+            def _w(self, *a, **k):
+                try:
+                    if layer_aware and self._transform_layer_idx():
+                        return fn(self, *a, **k)
+                except Exception:
+                    pass
+                d = int(getattr(self, '_links_freeze_depth', 0) or 0)
+                if d == 0:
+                    try:
+                        self._sync_layer_links()
+                    except Exception:
+                        log_traceback()
+                self._links_freeze_depth = d + 1
+                try:
+                    return fn(self, *a, **k)
+                finally:
+                    self._links_freeze_depth = d
+                    if d == 0:
+                        try:
+                            self._layer_links_rebase()
+                        except Exception:
+                            log_traceback()
+            return _w
+        for _nm in ('finalize_image', '_restore_state_from_dict', 'apply_config', 'reset_image',
+                    'finalize_combined_image', '_restore_overlay_layers'):
+            setattr(CombinedSDSApp, _nm, _gba_freeze_links(getattr(CombinedSDSApp, _nm)))
+        for _nm in ('update_crop', 'align_image', 'update_skew', 'apply_perspective_correction',
+                    'flip_vertical', 'flip_horizontal'):
+            setattr(CombinedSDSApp, _nm, _gba_freeze_links(getattr(CombinedSDSApp, _nm), layer_aware=True))
 
         _splash("Building main window...", 98)
         main_window = CombinedSDSApp()
