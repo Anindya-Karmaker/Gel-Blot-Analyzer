@@ -29,8 +29,8 @@ identifiers:
     value: "10.5281/zenodo.21963676"
     description: "Concept DOI: all versions (resolves to the latest release)"
   - type: doi
-    value: "10.5281/zenodo.25501149"
-    description: "Version DOI: Gel-Blot-Analyzer (GBA) v9.9.5.1"
+    value: "10.5281/zenodo.25511925"
+    description: "Version DOI: Gel-Blot-Analyzer (GBA) v9.9.6"
 repository-code: "https://github.com/Anindya-Karmaker/Gel-Blot-Analyzer"
 url: "https://github.com/Anindya-Karmaker/Gel-Blot-Analyzer"
 license: MIT
