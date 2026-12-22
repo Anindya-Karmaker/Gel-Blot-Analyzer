@@ -49,7 +49,7 @@ From precise labeling and molecular weight prediction to powerful densitometric 
 | **Glycan/Oligomer Analysis**| Visualize and predict different protein bands based on glycosylation sites and dimer, trimer, tetramer or other oligomer configuration.         |
 | **Presets & Workflow**   | Save your favorite molecular weight marker layouts as presets. Undo/Redo support for a non-destructive workflow.                          |
 | **Professional Output**  | Export your final annotated image with a transparent background, perfect for posters and publications.                                    |
-| **Overlap Images** *(Updated in v9.9.5)* | Paste or drop a second gel or blot onto an open image to build a two-image figure. Adjust, rotate, crop or flip each image alone, or both together as one picture. |
+| **Overlap Images** *(Updated in v9.9.6)* | Paste or drop a second gel or blot onto an open image to build a two-image figure. Adjust, rotate, crop or flip each image alone, or both together as one picture. Auto Overlap aligns the two images from their ladders in one click. |
 | **Robust & Stable**      | Includes a built-in exception logger to help diagnose any issues and ensure a stable user experience.                                       |
 
 ---
@@ -256,7 +256,7 @@ The citation metadata are in [`CITATION.cff`](CITATION.cff): use **Cite this rep
 
 **APA style**
 
-Karmaker, A., Nandi, S., & McDonald, K. (2026). *Gel-Blot-Analyzer (GBA)* (Version 9.9.5.1) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.21963676
+Karmaker, A., Nandi, S., & McDonald, K. (2026). *Gel-Blot-Analyzer (GBA)* (Version 9.9.6) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.21963676
 
 **BibTeX**
 
@@ -264,7 +264,7 @@ Karmaker, A., Nandi, S., & McDonald, K. (2026). *Gel-Blot-Analyzer (GBA)* (Versi
 @software{Karmaker_Gel_Blot_Analyzer_2026,
   author    = {Karmaker, Anindya and Nandi, Somen and McDonald, Karen},
   title     = {Gel-Blot-Analyzer (GBA)},
-  version   = {9.9.5.1},
+  version   = {9.9.6},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.21963676},

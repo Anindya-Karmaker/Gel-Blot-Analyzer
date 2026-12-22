@@ -86,7 +86,7 @@ else:
 
 # Application metadata used by the splash screen.
 APP_NAME = "Gel Blot Analyzer"
-APP_VERSION = "9.9.5.1"
+APP_VERSION = "9.9.6"
 APP_DEVELOPER = "Anindya Karmaker"
 
 APP_GLOBAL_WINDOW_HEIGHT = 1000
@@ -8034,6 +8034,22 @@ if __name__ == "__main__":
                     raw_pixel_text = "Mixed (lanes measured with different settings)"
                 else:
                     raw_pixel_text = "Not recorded (analysis made before v9.6)"
+                # Ladder bands located on the display-adjusted image (Auto Gel / Auto Lane
+                # option). Positions only: the areas are always measured on raw data.
+                _disp_lanes = sorted({_lid for _lid in lane_ids
+                                      for _det in (results_data_for_export.get(_lid, {}).get('details') or [])
+                                      if isinstance(_det, dict) and _det.get('bands_located_on_display')})
+                _lanes_disp = any(isinstance(_det, dict) and _det.get('lanes_located_on_display')
+                                  for _lid in lane_ids
+                                  for _det in (results_data_for_export.get(_lid, {}).get('details') or []))
+                lanes_display_text = ("Yes: lane positions only; areas measured on the raw data"
+                                      if _lanes_disp else "No")
+                if _disp_lanes:
+                    ladder_display_text = ("Yes, lane(s) %s: band positions (MW markers) only; "
+                                           "areas measured on the raw data"
+                                           % ", ".join(str(l) for l in _disp_lanes))
+                else:
+                    ladder_display_text = "No (all bands located on the measured data)"
                 total_saturated_bands = sum(len(s[0]) for s in saturation_by_lane.values())
                 saturated_lane_ids = [lid for lid in lane_ids if saturation_by_lane[lid][0]]
 
@@ -8090,6 +8106,8 @@ if __name__ == "__main__":
                         # densitometry dialog's _final_settings, including speck/denoise.
                         param_specs = [
                             ('measure_raw_pixel_data', "Measure raw pixel data (Settings > Densitometry)", str),
+                            ('lanes_on_display', "Lanes located on display-adjusted image", str),
+                            ('ladder_bands_on_display', "Ladder bands located on display-adjusted image", str),
                             ('band_estimation_method', "Lane profile / band-estimation method", str),
                             ('band_position_method', "Band position (used for MW markers)",
                              lambda v: BAND_POSITION_LABELS.get(resolve_band_position_method(v), str(v))),
@@ -8110,6 +8128,8 @@ if __name__ == "__main__":
                         seen_keys = set()
                         analysis_settings = dict(analysis_settings)
                         analysis_settings['measure_raw_pixel_data'] = raw_pixel_text
+                        analysis_settings['ladder_bands_on_display'] = ladder_display_text
+                        analysis_settings['lanes_on_display'] = lanes_display_text
                         for key, label, fmt in param_specs:
                             if key in analysis_settings:
                                 seen_keys.add(key)
@@ -8157,7 +8177,7 @@ if __name__ == "__main__":
                             ('denoise_sigma',           'Denoise sigma'),
                             ('speck_min_size',          'Speck min size'),
                             ('is_inverted',             'Profile inverted'),
-                            ('regions_are_manual',      'Boundaries hand-adjusted'),
+                            ('regions_are_manual',      'Boundaries manually adjusted'),
                         ]
 
                         def _fmt_setting(v):
@@ -8199,7 +8219,7 @@ if __name__ == "__main__":
                                 "parameters that DIFFER between lanes are listed here; everything else is as "
                                 "given on that table.\n\n"
                                 "Differences are legitimate — the rolling-ball radius is held per lane, and a "
-                                "lane whose band boundaries were adjusted by hand keeps its own settings — but "
+                                "lane whose band boundaries were manually adjusted keeps its own settings — but "
                                 "areas are only strictly comparable between lanes that share a background "
                                 "model. Use the densitometry window's \u201cAll lanes\u201d option to force one "
                                 "radius everywhere if you need that.",
@@ -8409,7 +8429,7 @@ if __name__ == "__main__":
 
                         fit_explain = (
                             "The integration region is the span of the lane profile that is summed to give "
-                            "a band's area. It is set by the detector, or by hand when regions are dragged "
+                            "a band's area. It is set by the detector, or manually when regions are dragged "
                             "or pasted. Because the area is simply the signal inside that span, a region "
                             "that does not match the band silently biases the result — and the number "
                             "itself gives no hint that anything is wrong.\n\n"
@@ -8797,7 +8817,7 @@ if __name__ == "__main__":
                             _notes = []
                             if _lane_manual:
                                 _fit_text(fig, 0.5, 0.085,
-                                          "Band boundaries for this lane were adjusted by hand — "
+                                          "Band boundaries for this lane were manually adjusted — "
                                           "the ranges above are the spans that were integrated.",
                                           CONTENT_W, 8, color="#1a4d8f", ha="center")
                             if show_clip_col:
@@ -8999,6 +9019,10 @@ if __name__ == "__main__":
 
                 self.lanes_state = {}
                 self._lanes_needing_recompute = set()
+                # Ladder lanes may carry 'detect_np': the lane as the preview shows it, used
+                # only to locate the ladder bands (see _ladder_detect_profile).
+                self._ladder_detect_arrays = {l['id']: l['detect_np'] for l in self.lanes_data
+                                              if l.get('detect_np') is not None}
                 for lane in self.lanes_data:
                     self.lanes_state[lane['id']] = self._init_lane_state(lane['id'], lane['pil'], current_settings)
 
@@ -10070,7 +10094,7 @@ if __name__ == "__main__":
                 ('denoise_sigma',           'Denoise sigma'),
                 ('speck_min_size',          'Speck min size'),
                 ('is_inverted',             'Profile inverted'),
-                ('regions_are_manual',      'Boundaries hand-adjusted'),
+                ('regions_are_manual',      'Boundaries manually adjusted'),
             )
 
             def get_all_lanes_settings(self):
@@ -10856,11 +10880,72 @@ if __name__ == "__main__":
                     return None
                 return {int(p): (int(r[0]), int(r[1])) for p, r in zip(self.peaks, regs)}
 
+            def _ladder_detect_profile(self):
+                """Trace used only to LOCATE the bands of a ladder lane when "Find ladder bands
+                on the display-adjusted image" is on: the same lane cut from the image as the
+                preview shows it (Levels/Gamma, CLAHE, sharpening ...), summed and smoothed
+                like the measured trace and turned so bands point the same way. It moves
+                band POSITIONS (MW markers) only; every area, background and saturation value
+                is still computed from the raw trace (self.profile). None when not in use."""
+                lid = getattr(self, 'current_lane_id', None)
+                det = (getattr(self, '_ladder_detect_arrays', None) or {}).get(lid)
+                prof = self.profile
+                if det is None or prof is None or len(prof) < 4:
+                    return None
+                try:
+                    d = np.asarray(det, dtype=np.float64)
+                    if d.ndim == 3:
+                        d = d[..., :3].mean(axis=2)
+                    tr = d.mean(axis=1) if d.ndim == 2 else d.ravel()
+                    if len(tr) != len(prof):
+                        tr = np.interp(np.linspace(0, len(tr) - 1, len(prof)),
+                                       np.arange(len(tr)), tr)
+                    if len(tr) >= 3:
+                        tr = scipy_median_filter(tr, size=3)
+                    if self.smoothing_sigma > 0.1:
+                        tr = gaussian_filter1d(tr, sigma=self.smoothing_sigma)
+                    p0 = np.asarray(prof, dtype=np.float64)
+                    if np.std(tr) < 1e-12 or np.std(p0) < 1e-12:
+                        return None
+                    if np.corrcoef(tr, p0)[0, 1] < 0:      # display bands point the other way
+                        tr = -tr
+                    lo, hi = float(np.min(tr)), float(np.max(tr))
+                    if hi <= lo + 1e-12:
+                        return None
+                    return (tr - lo) / (hi - lo) * 255.0
+                except Exception:
+                    log_traceback()
+                    return None
+
+            def _lane_bands_on_display(self, lane_id):
+                return lane_id in (getattr(self, '_ladder_detect_arrays', None) or {})
+
             def detect_peaks(self):
                 # Automatic detection replaces any pasted/hand-edited regions, so the lane
                 # is no longer in "manual" mode (this is reached via the detection settings).
                 self.regions_are_manual = False
                 self.n_peaks_rejected = 0
+                _measured_profile = self.profile
+                _det_profile = self._ladder_detect_profile()
+                if _det_profile is not None:
+                    # Ladder lane: find the bands on the display-adjusted trace. Only the
+                    # peak positions come from it; self.profile is put back below.
+                    self.profile = _det_profile
+                try:
+                    self._detect_peaks_on_profile()
+                finally:
+                    self.profile = _measured_profile
+                # Auto rolling-ball: keep ONE constant radius (the average across all lanes)
+                # rather than a different value per lane. Manual mode leaves each lane's radius alone.
+                self._apply_average_rb_radius()
+
+                if hasattr(self, 'peak_number_input') and not self.peak_number_input.hasFocus():
+                    self.peak_number_input.setText(str(len(self.peaks)))
+
+                self._recalculate_all_regions()
+                self.update_plot()
+
+            def _detect_peaks_on_profile(self):
                 if self.profile is None or len(self.profile) == 0:
                     self.peaks = np.array([])
                 else:
@@ -10925,16 +11010,6 @@ if __name__ == "__main__":
 
                     except Exception:
                         self.peaks = np.array([])
-
-                # Auto rolling-ball: keep ONE constant radius (the average across all lanes)
-                # rather than a different value per lane. Manual mode leaves each lane's radius alone.
-                self._apply_average_rb_radius()
-
-                if hasattr(self, 'peak_number_input') and not self.peak_number_input.hasFocus():
-                    self.peak_number_input.setText(str(len(self.peaks)))
-
-                self._recalculate_all_regions()
-                self.update_plot()
 
             # ---- v9.9.4: Set as Standard ------------------------------------------------
             def set_standard_option_visible(self, visible):
@@ -11199,6 +11274,7 @@ if __name__ == "__main__":
                 state['intensity_array_original_range'] = self.intensity_array_original_range
                 state['original_max_value'] = self.original_max_value
                 state['enhanced_cropped_image_for_display'] = self.enhanced_cropped_image_for_display
+                state['_strip_is_display'] = bool(getattr(self, '_strip_is_display', False))
                 state['profile_original_inverted'] = self.profile_original_inverted
                 state['profile'] = self.profile
                 state['background'] = self.background
@@ -11245,6 +11321,7 @@ if __name__ == "__main__":
                 self.intensity_array_original_range = state['intensity_array_original_range']
                 self.original_max_value = state['original_max_value']
                 self.enhanced_cropped_image_for_display = state['enhanced_cropped_image_for_display']
+                self._strip_is_display = bool(state.get('_strip_is_display', False))
                 self.profile_original_inverted = state['profile_original_inverted']
                 self.profile = state['profile']
                 self.background = state['background']
@@ -11691,6 +11768,8 @@ if __name__ == "__main__":
                                 'original_peak_index': original_peak_x_in_profile,
                                 'band_position_method': self.band_position_method,
                                 'measure_raw_pixel_data': self.measure_raw_pixel_data,
+                                'bands_located_on_display': self._lane_bands_on_display(lane_id),
+                                'lanes_located_on_display': bool(next((l.get('lanes_on_display') for l in self.lanes_data if l.get('id') == lane_id), False)),
                                 'is_saturated': bool(s.get('saturated', False)),
                                 'saturation_fraction': float(s.get('frac', 0.0)),
                                 'region_coverage': float(rf.get('coverage', 1.0)),
@@ -12398,9 +12477,11 @@ if __name__ == "__main__":
                     # spills upwards onto the profile's y tick labels (no layout engine can
                     # fix a label that doesn't fit its axes). One line of text at the axes'
                     # vertical centre always fits.
-                    self.ax_image.set_ylabel("Lane", fontsize=_fs(), rotation=0,
+                    self.ax_image.set_ylabel("Lane\n(display)" if getattr(self, '_strip_is_display', False) else "Lane",
+                                             fontsize=_fs(), rotation=0,
                                              ha='right', va='center', labelpad=6)
-                    self.ax_image.set_xlabel("Pixel Index", fontsize=_fs())
+                    self.ax_image.set_xlabel("Pixel Index  (lane shown as displayed: its bands are located on it, areas use the raw values)"
+                                             if getattr(self, '_strip_is_display', False) else "Pixel Index", fontsize=_fs())
 
                     # Mark each band at its Band Position (the same position used for MW
                     # markers), not always at the apex.
@@ -12615,6 +12696,8 @@ if __name__ == "__main__":
                             'original_peak_index': original_peak_x_in_profile,
                             'band_position_method': self.band_position_method,
                             'measure_raw_pixel_data': self.measure_raw_pixel_data,
+                            'bands_located_on_display': self._lane_bands_on_display(
+                                getattr(self, 'current_lane_id', None)),
                             'is_saturated': bool(s.get('saturated', False)),
                             'saturation_fraction': float(s.get('frac', 0.0)),
                             'region_coverage': float(rf.get('coverage', 1.0)),
@@ -12761,6 +12844,24 @@ if __name__ == "__main__":
                     )
                 else:
                     self.enhanced_cropped_image_for_display = ImageOps.autocontrast(base_img.convert('L'))
+                # "Find ladder bands on the display-adjusted image": the strip shows the lane as
+                # the preview shows it, i.e. the picture its band positions are found on (the
+                # areas below are still computed from the raw values).
+                self._strip_is_display = False
+                try:
+                    _det = (getattr(self, '_ladder_detect_arrays', None) or {}).get(getattr(self, 'current_lane_id', None))
+                    if _det is not None:
+                        _d = np.asarray(_det, dtype=np.float64)
+                        if _d.ndim == 3:
+                            _d = _d[..., :3].mean(axis=2)
+                        _lo, _hi = float(np.min(_d)), float(np.max(_d))
+                        _u8 = (np.clip((_d - _lo) / max(_hi - _lo, 1e-9), 0, 1) * 255).astype(np.uint8)
+                        if self.is_inverted:       # the strip is drawn with gray_r when inverted
+                            _u8 = 255 - _u8
+                        self.enhanced_cropped_image_for_display = Image.fromarray(_u8, mode='L')
+                        self._strip_is_display = True
+                except Exception:
+                    log_traceback()
 
                 base_array = self.intensity_array_original_range.astype(np.float64)
                 if self.is_inverted:
@@ -13309,6 +13410,8 @@ if __name__ == "__main__":
                 self.method_combobox = _ConstText(self.method)
                 self.lanes_state = {}
                 self._lanes_needing_recompute = set()
+                self._ladder_detect_arrays = {l['id']: l['detect_np'] for l in self.lanes_data
+                                              if l.get('detect_np') is not None}
                 for lane in self.lanes_data:
                     self.lanes_state[lane['id']] = self._init_lane_state(lane['id'], lane['pil'], settings)
                 self.current_lane_id = None
@@ -16184,9 +16287,23 @@ if __name__ == "__main__":
                     return None
 
             def _prep_auto_straighten(self):
-                """Step 2 ▸ Auto Straighten: Rotation slider from the measured tilt."""
+                """Step 2 ▸ Auto Straighten: Rotation slider from the measured tilt -- the same
+                estimator and, for a rectangular region, the same picture as Transform ▸ Auto
+                (turning a rectangle cut from the image is turning the image), so both give the
+                same angle. A 4-corner region is already warped: its own pixels are measured."""
+                ang = None
                 try:
-                    ang, _c = self.parent_app._estimate_tilt_deg(self._gel_arr_raw)
+                    if not self.is_quad_warp:
+                        ang = self.parent_app._whole_image_tilt_for_wizard()
+                except Exception:
+                    log_traceback()
+                    ang = None
+                try:
+                    if ang is None:
+                        _src = getattr(self, '_gel_color_raw', None)
+                        if _src is None or getattr(_src, 'shape', (0, 0))[:2] != self._gel_arr_raw.shape[:2]:
+                            _src = self._gel_arr_raw
+                        ang, _c = self.parent_app._estimate_tilt_deg(_src)   # color: stained bands
                 except Exception:
                     ang = None
                 if ang is None:
@@ -16287,10 +16404,7 @@ if __name__ == "__main__":
                 self._gel_disp_cache = None   # see _gel_display_array()
                 self._gel_disp_arr = self._warp_display(angle, skew_amt, l, r, t, b)
                 self._gel_color = carr.copy() if carr is not None else None
-                if getattr(self, '_gel_inverted', False):
-                    self._inv_arr = self._gel_arr.copy()
-                else:
-                    self._inv_arr = self._max_val - self._gel_arr
+                self._refresh_inv_arr()
 
                 # Proceed directly to Lane Detection operating on the sanitized canvas
                 self._phase = 2
@@ -16428,9 +16542,20 @@ if __name__ == "__main__":
                     "gel. Ignored when no comb is visible (a gel already cropped to its lanes).")
                 self._p1_comb_cb.toggled.connect(lambda *_a: (setattr(self, '_slider_mode', False),
                                                               self._run_lane_detection()))
+                # Lanes from the display-adjusted image (lane geometry only)
+                self._lanes_from_display = bool(getattr(self.parent_app, 'lanes_from_display', False))
+                self._p1_lanes_disp_cb = QCheckBox("Find lanes on the display-adjusted image")
+                self._p1_lanes_disp_cb.setChecked(self._lanes_from_display)
+                self._p1_lanes_disp_cb.setToolTip(
+                    "Find the lanes on the image as the preview shows it (Levels/Gamma, CLAHE, "
+                    "sharpening ...), which can help when faint lanes are hard to separate.\n"
+                    "Only the lane POSITIONS come from it: densitometry always measures the raw "
+                    "data, and the PDF report records that this option was used.")
+                self._p1_lanes_disp_cb.toggled.connect(self._on_lanes_from_display)
                 # Resize ALL lanes at once (each about its own centre)
                 _rs_box, rs_row = _make_flow_box()
                 rs_row.addWidget(self._p1_comb_cb)
+                rs_row.addWidget(self._p1_lanes_disp_cb)
                 rs_row.addWidget(QLabel("   All lanes:"))
                 for txt, dw, dh, tip in (("Narrower", 0.95, 1.0, "Make every lane 5 % narrower"),
                                          ("Wider", 1.05, 1.0, "Make every lane 5 % wider"),
@@ -16577,10 +16702,7 @@ if __name__ == "__main__":
                 whole = bool(cb is not None and cb.isChecked())
                 warn, text = False, ""
                 if n >= 1:
-                    warn = True
-                    text = (f"Min Prominence, Min Height, Min Spacing and Whole gel are greyed out: "
-                            f"Target Lanes is set to {n}, so exactly {n} lanes are fitted instead of "
-                            f"detected. To use them, set Target Lanes to Auto (0).")
+                    text = ""      # the greyed-out sliders' tooltips say why (Target Lanes set)
                 elif whole and src == 'whole':
                     text = ("Whole gel is on: the lanes come from the wells / gel body, so Min "
                             "Prominence, Min Height and Min Spacing are not used. Moving one of "
@@ -16599,7 +16721,7 @@ if __name__ == "__main__":
                 elif src in ('none', 'peaks') and not (getattr(self, '_lane_bounds', None) or []):
                     warn = True
                     text = ("No lanes found. Lower Min Prominence or Min Height, set Target Lanes "
-                            "to the number of lanes, or add lanes by hand with Add Lane.")
+                            "to the number of lanes, or add lanes manually with Add Lane.")
                 lbl.setText(text)
                 lbl.setVisible(bool(text))
                 lbl.setStyleSheet(f"color:{_hint_color('warn' if warn else 'info')}; font-style:italic;")
@@ -16672,6 +16794,23 @@ if __name__ == "__main__":
                 # redundant). Keep a default (Precision Plus All Blue) for the initial
                 # left/right marker placement on the committed gel.
                 layout.addWidget(lane_grp, stretch=1)
+
+                # Ladder bands from the display-adjusted image (positions only).
+                self._ladder_from_display = bool(getattr(self.parent_app, 'ladder_bands_from_display', False))
+                self._p3_ladder_disp_chk = QCheckBox(
+                    "Find ladder bands on the display-adjusted image (MW markers only)")
+                self._p3_ladder_disp_chk.setChecked(self._ladder_from_display)
+                self._p3_ladder_disp_chk.setToolTip(
+                    "Locate the bands of the MWM lanes on the image as the preview shows it "
+                    "(Levels/Gamma, CLAHE, sharpening ...), which helps with faint ladders.\n"
+                    "Only the band POSITIONS used for the MW markers come from it. Densitometry "
+                    "areas are always measured on the raw data, and the PDF report records that "
+                    "this option was used.")
+                def _p3_ladder_disp(on):
+                    self._ladder_from_display = bool(on)
+                    self.parent_app.ladder_bands_from_display = bool(on)
+                self._p3_ladder_disp_chk.toggled.connect(_p3_ladder_disp)
+                layout.addWidget(self._p3_ladder_disp_chk)
 
                 # Seed the ladder from whatever the app is currently using (preset selector /
                 # edited values) instead of hard-coding Bio-Rad — hard-coding it here is what
@@ -17057,10 +17196,44 @@ if __name__ == "__main__":
             # ── Lane Finding Processing ────────────────────────────────
             def _toggle_inversion(self, checked):
                 self._gel_inverted = checked
-                if checked:
-                    self._inv_arr = self._gel_arr.copy()
+                self._refresh_inv_arr()
+                self._run_lane_detection()
+
+            def _refresh_inv_arr(self):
+                """The lane finder's input (bands HIGH). Normally the measured gel; with "Find
+                lanes on the display-adjusted image" ticked, the gel as the preview shows it
+                (Levels/Gamma, CLAHE ...), turned the same way and put on the same scale.
+                Lane GEOMETRY only: densitometry always cuts the lanes from self._gel_arr."""
+                if getattr(self, '_gel_inverted', False):
+                    raw_inv = self._gel_arr.copy()
                 else:
-                    self._inv_arr = self._max_val - self._gel_arr
+                    raw_inv = self._max_val - self._gel_arr
+                self._inv_arr = raw_inv
+                if not bool(getattr(self, '_lanes_from_display', False)):
+                    return
+                disp = getattr(self, '_gel_disp_arr', None)
+                if disp is None or disp.shape[:2] != raw_inv.shape[:2]:
+                    return
+                try:
+                    d = np.asarray(disp, dtype=np.float64)
+                    if d.ndim == 3:
+                        d = d[..., :3].mean(axis=2)
+                    a = d[::4, ::4].ravel(); b = raw_inv[::4, ::4].ravel()
+                    if np.std(a) > 1e-12 and np.std(b) > 1e-12 and np.corrcoef(a, b)[0, 1] < 0:
+                        d = -d
+                    lo, hi = float(np.min(d)), float(np.max(d))
+                    if hi > lo + 1e-12:
+                        self._inv_arr = (d - lo) / (hi - lo) * float(self._max_val)
+                except Exception:
+                    log_traceback()
+
+            def _on_lanes_from_display(self, on):
+                self._lanes_from_display = bool(on)
+                try:
+                    self.parent_app.lanes_from_display = bool(on)
+                except Exception:
+                    pass
+                self._refresh_inv_arr()
                 self._run_lane_detection()
 
             def _compute_lane_profile(self):
@@ -17630,6 +17803,29 @@ if __name__ == "__main__":
                 back = Minv @ pts
                 row_map = back[1] / np.where(np.abs(back[2]) < 1e-12, 1e-12, back[2])
                 return strip, row_map
+
+            def _ladder_detect_strip(self, i):
+                """Lane i cut from the DISPLAY copy of the gel (the image as the preview shows
+                it), with exactly the geometry _lane_extract uses for the measured lane. Used
+                only to locate ladder bands when "Find ladder bands on the display-adjusted
+                image" is ticked; None otherwise. Never used for areas."""
+                if not bool(getattr(self, '_ladder_from_display', False)):
+                    return None
+                if i not in set(self._mwm_lane_indices() or []):
+                    return None
+                disp = getattr(self, '_gel_disp_arr', None)
+                if disp is None or disp.shape[:2] != self._gel_arr.shape[:2]:
+                    return None
+                saved = self._gel_arr
+                try:
+                    self._gel_arr = disp
+                    strip, _rm = self._lane_extract(i)
+                except Exception:
+                    log_traceback()
+                    strip = None
+                finally:
+                    self._gel_arr = saved
+                return None if strip is None else np.asarray(strip, dtype=np.float32)
 
             def _strip_row_to_gel(self, row_map, y):
                 """Gel-array row for a (sub-pixel) strip row, via the lane's row map."""
@@ -18592,7 +18788,12 @@ if __name__ == "__main__":
                         'is_inverted': bool(eff.get('is_inverted', False)),
                         'profile_len': int(lane_arr.shape[0]),
                     }}
-                eng = _PeakEngine([{'pil': self._lane_pil_native(lane_arr), 'id': 1}], eff,
+                _hl = {'pil': self._lane_pil_native(lane_arr), 'id': 1}
+                if lane_idx is not None:
+                    _det = self._ladder_detect_strip(lane_idx)
+                    if _det is not None and _det.shape[0] == lane_arr.shape[0]:
+                        _hl['detect_np'] = _det
+                eng = _PeakEngine([_hl], eff,
                                   parent_app=getattr(self, 'parent_app', None),
                                   initial_band_state=band_state)
                 info = (eng.get_all_lanes_peak_info() or {}).get(1, [])
@@ -19436,6 +19637,11 @@ if __name__ == "__main__":
                                     _lane['mw_labels'] = _mv
                                     _lane['mw_hidden'] = _mh
                                     _lane['mwm_preset'] = _mp
+                                _det = self._ladder_detect_strip(i)
+                                if _det is not None and _det.shape[0] == lane_np.shape[0]:
+                                    _lane['detect_np'] = _det
+                            if bool(getattr(self, '_lanes_from_display', False)):
+                                _lane['lanes_on_display'] = True
                             lane_dicts.append(_lane)
 
                         if lane_dicts:
@@ -20176,7 +20382,7 @@ if __name__ == "__main__":
                                                 "analysis box, counted from the left) the first lane column belongs to — use 2 to skip "
                                                 "a ladder in lane 1.")
                 _size_tip = (
-                    "Set sizes by hand, in image pixels. Leave it empty for automatic sizes.\n"
+                    "Set sizes manually, in image pixels. Leave it empty for automatic sizes.\n"
                     "• A list sets them in order — blank = automatic:  150, , , 90\n"
                     "• Or name the ones you want:  first: 150   last: 90   3: 120   all: 80\n"
                     "  (first / last / a number counted from 1 / all; separate with commas).\n"
@@ -22496,6 +22702,8 @@ if __name__ == "__main__":
                                                                  self.AUTOSAVE_DEFAULT_INTERVAL_S))
                 config_data["autosave_on_crash"] = bool(getattr(self, "autosave_on_crash", True))
                 config_data["densitometry_raw_data"] = bool(getattr(self, "densitometry_raw_data", True))
+                config_data["ladder_bands_from_display"] = bool(getattr(self, "ladder_bands_from_display", False))
+                config_data["lanes_from_display"] = bool(getattr(self, "lanes_from_display", False))
                 config_data["show_saturated_pixels"] = bool(getattr(self, "show_saturated_pixels", False))
                 config_data["auto_invert_polarity"] = bool(getattr(self, "auto_invert_polarity", True))
                 config_data["convert_layer_labels_on_save"] = self._layer_label_save_mode()
@@ -26713,6 +26921,15 @@ if __name__ == "__main__":
                     "Un-check to place the markers only and pad manually later.")
                 layout.addWidget(auto_pad_check)
 
+                ladder_disp_check = QCheckBox("Find ladder bands on the display-adjusted image")
+                ladder_disp_check.setChecked(bool(getattr(self, 'ladder_bands_from_display', False)))
+                ladder_disp_check.setToolTip(
+                    "Locate the ladder bands on the image as the preview shows it (Levels/Gamma, "
+                    "CLAHE, sharpening ...), which helps with faint ladders.\n"
+                    "Only the band POSITIONS (the MW markers) come from it. Densitometry areas "
+                    "are always measured on the raw data, and the PDF report records the option.")
+                layout.addWidget(ladder_disp_check)
+
                 # --- OK/Cancel Buttons ---
                 button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
                 button_box.accepted.connect(dialog.accept)
@@ -26726,6 +26943,7 @@ if __name__ == "__main__":
                     region_type = "rectangle" if radio_rect.isChecked() else "quadrilateral"
                     self.auto_marker_side = side
                     self._auto_lane_apply_padding = auto_pad_check.isChecked()
+                    self.ladder_bands_from_display = ladder_disp_check.isChecked()
                 else:
                     return # User cancelled
                 # --- END: On-the-fly dialog logic ---
@@ -26820,9 +27038,16 @@ if __name__ == "__main__":
                         
                         # pass # print(f"DEBUG AutoLaneQuad (finalize): Mapped image space points for marker placement: {[(p.x(), p.y()) for p in quad_points_image_space_for_marker_placement]}")
 
+                        _disp_region = None
+                        if bool(getattr(self, 'ladder_bands_from_display', False)):
+                            try:   # the same quadrilateral of the preview (band positions only)
+                                _disp_region = self.quadrilateral_to_rect(
+                                    self._display_canvas_image(), quad_points_label_space)
+                            except Exception:
+                                _disp_region = None
                         self.process_auto_lane_region(warped_qimage_region, 
                                                       quad_points_image_space_for_marker_placement, # Pass image-space points
-                                                      is_quad_warp=True)
+                                                      is_quad_warp=True, display_region=_disp_region)
                     except Exception as e:
                         QMessageBox.critical(self, "Error", f"Failed to map quad points for marker placement: {e}")
                         log_traceback()
@@ -26874,7 +27099,14 @@ if __name__ == "__main__":
                         if extracted_qimage_region.isNull():
                             raise ValueError("QImage copy failed for rectangle.")
     
-                        self.process_auto_lane_region(extracted_qimage_region, rect_coords_img, is_quad_warp=False)
+                        _disp_region = None
+                        if bool(getattr(self, 'ladder_bands_from_display', False)):
+                            try:   # the same rectangle of the preview (band positions only)
+                                _disp_region = self._display_canvas_image().copy(*rect_coords_img)
+                            except Exception:
+                                _disp_region = None
+                        self.process_auto_lane_region(extracted_qimage_region, rect_coords_img,
+                                                      is_quad_warp=False, display_region=_disp_region)
     
                     except Exception as e:
                         QMessageBox.critical(self, "Error", f"Failed to finalize rectangle for auto lane: {e}")
@@ -26970,7 +27202,8 @@ if __name__ == "__main__":
                                 self.combo_box.currentText() == "Custom")
                 return visible
 
-            def process_auto_lane_region(self, qimage_region, original_region_definition, is_quad_warp):
+            def process_auto_lane_region(self, qimage_region, original_region_definition, is_quad_warp,
+                                         display_region=None):
                 """
                 Processes the extracted/warped region, opens tuning dialog, and places markers.
                 qimage_region: The QImage (rectangular) to be analyzed.
@@ -27000,6 +27233,25 @@ if __name__ == "__main__":
                 lane_dicts = [{'pil': dialog_image_pil, 'id': 1, 'is_mwm': True,
                                'mw_labels': _mw_seed, 'mw_hidden': _mw_hidden,
                                'mwm_preset': _mw_preset}]
+                # "Find ladder bands on the display-adjusted image": the same region of the
+                # preview locates the bands; the areas are still measured on qimage_region.
+                if display_region is not None and not display_region.isNull():
+                    try:
+                        _dn = self.qimage_to_numpy(display_region)
+                        if _dn is not None:
+                            _dn = _dn.astype(np.float32)
+                            if _dn.ndim == 3:
+                                _a = _dn[..., 3:4] / (65535.0 if display_region.depth() > 32 else 255.0) \
+                                    if _dn.shape[2] == 4 else None
+                                _g = _dn[..., :3].mean(axis=2, keepdims=True)
+                                if _a is not None:       # transparent = white, like the viewer
+                                    _mx = 65535.0 if display_region.depth() > 32 else 255.0
+                                    _g = _g * _a + _mx * (1.0 - _a)
+                                _dn = _g[..., 0]
+                            if _dn.shape[0] == dialog_image_pil.height:
+                                lane_dicts[0]['detect_np'] = _dn
+                    except Exception:
+                        log_traceback()
                 dialog = PeakAreaDialog(
                     cropped_data=lane_dicts,
                     current_settings=self.peak_dialog_settings,
@@ -30281,8 +30533,18 @@ if __name__ == "__main__":
                     "in all of those as they are, and stay movable with Move/Resize.\n"
                     "Markers and labels are never burned in. Levels and other image settings are "
                     "reset afterwards. Undo with Ctrl+Z.")
+                self.auto_overlap_button = QPushButton("Auto Overlap")
+                self.auto_overlap_button.setToolTip(
+                    "Line the placed image up with the image underneath automatically.\n"
+                    "Both images are straightened from their bands, the ladder of the placed image "
+                    "is matched in size to the ladder underneath (one ladder is enough), then it is "
+                    "turned and moved so the ladders coincide.\n"
+                    "Without ladders in the images, its MW labels are matched to the labels with "
+                    "the same values instead. Undo with Ctrl+Z.")
+                self.auto_overlap_button.clicked.connect(lambda: self.auto_overlap_layer())
                 _act_row_box, _act_row = self._make_flow_row()
                 _act_row.addWidget(self.interactive_overlay_button)
+                _act_row.addWidget(self.auto_overlap_button)
                 _act_row.addWidget(finalize_button)
                 global_controls_layout.addWidget(_act_row_box, 2, 1, 1, 4)
                 global_controls_layout.addWidget(QLabel("Blend Region:"), 3, 0)
@@ -31730,6 +31992,364 @@ if __name__ == "__main__":
                 nx = pos[0] + s * (hAx - hBx) + (cs * vx - sn * vy)
                 ny = pos[1] + s * (hAy - hBy) + (sn * vx + cs * vy)
                 return (nx, ny)
+
+            # ---- v9.9.5.1: Auto Overlap -----------------------------------------------------
+            @staticmethod
+            def _mw_label_value(text):
+                # "250", "75 ⎯", "⎯ 75", "50 kDa", "1,000 bp": the one number in the label
+                try:
+                    t = str(text).replace(',', '')
+                    nums = re.findall(r'\d+(?:\.\d+)?', t)
+                    if len(nums) != 1:
+                        return None
+                    rest = re.sub(r'\d+(?:\.\d+)?', '', t)
+                    if re.search(r'[A-Za-z]', re.sub(r'(?i)\b(kda|kd|da|bp|kb|nt)\b', '', rest)):
+                        return None                     # a word (lane name), not a size
+                    v = float(nums[0])
+                    return v if v > 0 else None
+                except Exception:
+                    return None
+
+            def _auto_overlap_target(self):
+                if self._overlay_layer_placed(2):
+                    return 2
+                if self._overlay_layer_placed(1) and not getattr(self, '_image1_shadows_master', False):
+                    return 1
+                return None
+
+            def _auto_overlap_plan(self, idx):
+                """How to move/resize layer `idx` so it lines up with the image underneath:
+                (scale, tx, ty, method) mapping canvas point p -> scale*p + (tx, ty), or None.
+                1) MW labels: every numeric label of the layer (its linked items) is paired with
+                   the reference label of the same value on the same side; y_ref = s*y + ty.
+                2) Horizontal: lane (top) labels if both have the same number, else the ladder
+                   labels of both sides, else the centre of the gel area.
+                3) No common MW labels: the layer's content box is fitted to the gel area."""
+                lb = self._layer_box_native(idx)
+                if not lb:
+                    return None
+                lcx = (lb[0] + lb[2]) / 2.0
+                try:
+                    g = self._gel_content_rect()
+                except Exception:
+                    g = None
+                if g:
+                    gbox = (float(g[0]), float(g[1]), float(g[0] + g[2]), float(g[1] + g[3]))
+                else:
+                    gbox = (0.0, 0.0, float(self.image.width()), float(self.image.height()))
+                rcx = (gbox[0] + gbox[2]) / 2.0
+                # layer's own labels
+                tgt = {'left': {}, 'right': {}}
+                ref = {'left': {}, 'right': {}}
+                for m in getattr(self, 'custom_markers', []) or []:
+                    try:
+                        v = self._mw_label_value(m[2])
+                        if v is None:
+                            continue
+                        lk = self._marker_layer_link(m)
+                        x, y = float(m[0]), float(m[1])
+                        if lk and int(lk.get('layer', 0)) == idx:
+                            tgt['left' if x < lcx else 'right'].setdefault(v, (x, y))
+                        else:
+                            ref['left' if x < rcx else 'right'].setdefault(v, (x, y))
+                    except Exception:
+                        continue
+                for side, lst, shift in (('left', getattr(self, 'left_markers', []) or [],
+                                          getattr(self, 'left_marker_shift_added', 0)),
+                                         ('right', getattr(self, 'right_markers', []) or [],
+                                          getattr(self, 'right_marker_shift_added', 0))):
+                    for y, t in lst:
+                        v = self._mw_label_value(t)
+                        if v is not None:
+                            ref[side][v] = (float(shift or 0), float(y))
+                self._auto_overlap_diag = {
+                    'layer_labels': {k: sorted(v) for k, v in tgt.items()},
+                    'reference_labels': {k: sorted(v) for k, v in ref.items()},
+                    'custom_markers': len(getattr(self, 'custom_markers', []) or [])}
+                pairs = []           # (y_t, y_r)
+                pair_x = []          # reference x of each pair (for the tilt)
+                xs_pairs = []        # (x_t, x_r) per side (median label x)
+                for side in ('left', 'right'):
+                    common = [v for v in tgt[side] if v in ref[side]]
+                    if not common:
+                        # the layer may sit on the other side of the reference gel
+                        other = 'right' if side == 'left' else 'left'
+                        common = [v for v in tgt[side] if v in ref[other]]
+                        rs = ref[other]
+                    else:
+                        rs = ref[side]
+                    for v in common:
+                        pairs.append((tgt[side][v][1], rs[v][1]))
+                        pair_x.append(rs[v][0])
+                    if common:
+                        xs_pairs.append((float(np.median([tgt[side][v][0] for v in common])),
+                                         float(np.median([rs[v][0] for v in common]))))
+                sf = float(self._overlay_scale_factor(idx))
+                if len(pairs) >= 2 and np.ptp([p[0] for p in pairs]) > 1.0:
+                    yt = np.array([p[0] for p in pairs]); yr = np.array([p[1] for p in pairs])
+                    A = np.vstack([yt, np.ones(len(yt))]).T
+                    (sc, ty), *_ = np.linalg.lstsq(A, yr, rcond=None)
+                    if not (sc > 0.05 and sc < 20):
+                        return None
+                    method = "MW labels (%d matched)" % len(pairs)
+                elif len(pairs) == 1:
+                    sc = 1.0; ty = pairs[0][1] - pairs[0][0]
+                    method = "MW label (1 matched; size kept)"
+                else:
+                    # gel areas
+                    lw, lh = lb[2] - lb[0], lb[3] - lb[1]
+                    gw, gh = gbox[2] - gbox[0], gbox[3] - gbox[1]
+                    if lw < 2 or lh < 2:
+                        return None
+                    sc = min(gw / lw, gh / lh)
+                    tx = gbox[0] + (gw - sc * lw) / 2.0 - sc * lb[0]
+                    ty = gbox[1] + (gh - sc * lh) / 2.0 - sc * lb[1]
+                    return sc, tx, ty, "gel areas (no matching MW labels)"
+                # snap the scale to the Resize slider's 0.01 % steps, then refit the offsets
+                steps = 100.0 * self.OVERLAY_RESIZE_STEPS_PER_PERCENT
+                sc = (round(sf * sc * steps) / steps) / max(sf, 1e-9)
+                if pairs:
+                    ty = float(np.mean([r - sc * t for t, r in pairs]))
+                    # tilt left over: residual height vs x across the two ladders
+                    self._auto_overlap_tilt = None
+                    if len(xs_pairs) >= 2 and np.ptp(pair_x) > 50:
+                        res_ = np.array([r - (sc * t + ty) for t, r in pairs])
+                        k_ = np.polyfit(np.array(pair_x, dtype=float), res_, 1)[0]
+                        self._auto_overlap_tilt = float(np.degrees(np.arctan(k_)))
+                tops_t = [float(x) for x, _t in ((getattr(self, f'image{idx}_annotations', None) or {}).get('linked_tops') or [])]
+                tops_all = [float(x) for x, _t in (getattr(self, 'top_markers', []) or [])]
+                tops_r = list(tops_all)
+                for x in tops_t:
+                    if x in tops_r:
+                        tops_r.remove(x)
+                if len(tops_t) >= 2 and len(tops_t) == len(tops_r):
+                    tx = float(np.mean([r - sc * t for t, r in zip(sorted(tops_t), sorted(tops_r))]))
+                    method += "; lane labels"
+                elif xs_pairs:
+                    tx = float(np.mean([r - sc * t for t, r in xs_pairs]))
+                    method += "; ladder labels"
+                else:
+                    tx = rcx - sc * lcx
+                    method += "; gel centre"
+                return float(sc), float(tx), float(ty), method
+
+            def _auto_overlap_array(self, qimg):
+                """A layer / image as the float array the ladder search reads: grey, or color
+                (BGR, chroma does not care) with fully transparent pixels filled with the median
+                color so the empty corners of a turned layer read as background."""
+                arr = self.qimage_to_numpy(qimg)
+                if arr is None:
+                    return None
+                a = np.asarray(arr)
+                if a.ndim == 3:
+                    out = a[..., :3].astype(np.float32)
+                    if a.shape[2] == 4:
+                        al = a[..., 3]
+                        if np.any(al == 0) and np.any(al > 0):
+                            out[al == 0] = np.median(out[al > 0], axis=0)
+                    return out
+                return a.astype(np.float32)
+
+            def _auto_overlap_references(self, idx):
+                """What layer `idx` is laid on: [(name, QImage, 3x3 matrix its px -> canvas px)].
+                The main image; for Image 2 also Image 1 (only Image 1 when it stands in for
+                the main image)."""
+                refs = []
+                eye = np.eye(3)
+                l1 = idx == 2 and self._overlay_layer_placed(1)
+                shadow = bool(getattr(self, '_image1_shadows_master', False))
+                # composite model: the open image became Image 1, the main canvas is blank
+                comp = bool(getattr(self, '_main_is_composite', False))
+                if not (l1 and (shadow or comp)):
+                    img = getattr(self, 'image', None)
+                    if img is not None and not img.isNull():
+                        refs.append(("the main image", img, eye))
+                if l1:
+                    try:
+                        refs.append(("Image 1", getattr(self, 'image1_original'),
+                                     self._layer_canvas_matrix(1)))
+                    except Exception:
+                        log_traceback()
+                return refs
+
+            def _auto_overlap_by_ladders(self, idx):
+                """Auto Overlap from the images themselves (gba_ai_gel.overlap_transform):
+                1) both are levelled with the band-based Auto Straighten tilt, 2) the ladder(s)
+                of the placed image are found and matched in size to the reference ladder(s) --
+                one ladder is enough, 80 % of its bands matching is accepted, a second ladder
+                refines the fit -- 3) the turn, size and position that follow are applied.
+                Returns (report dict, None) or (None, why)."""
+                try:
+                    import gba_ai_gel as _G
+                except Exception:
+                    log_traceback()
+                    return None, "the ladder search is not available"
+                A = self._auto_overlap_array(getattr(self, f'image{idx}_original'))
+                if A is None:
+                    return None, "the placed image could not be read"
+                why = "no ladder of the placed image matched a ladder of the image underneath"
+                for name, qimg, C in self._auto_overlap_references(idx):
+                    B = self._auto_overlap_array(qimg)
+                    if B is None:
+                        continue
+                    try:
+                        r = _G.overlap_transform(A, B)
+                    except Exception:
+                        log_traceback()
+                        continue
+                    self._auto_overlap_diag = {
+                        k: v for k, v in (r or {}).items() if k in ("tilt_a", "tilt_b", "error")}
+                    if not r or "matrix" not in r:
+                        if r and not r.get("ladders_a"):
+                            why = "no ladder was found in the placed image"
+                        continue
+                    m = r["match"]
+                    self._auto_overlap_diag.update({
+                        "reference": name, "matched_bands": m["matched"], "ladder_bands": m["bands"],
+                        "ladders_used": len(m["ladders_used"]), "rms_px": round(m["rms"], 2),
+                        "turn_refined_deg": m.get("turn_refined_deg", 0.0)})
+                    M = np.asarray(C, dtype=np.float64) @ np.asarray(r["matrix"], dtype=np.float64)
+                    self._auto_overlap_apply_matrix(idx, M)
+                    nl = len(m["ladders_used"])
+                    method = "ladders: %d of %d bands of %s matched on %s" % (
+                        m["matched"], m["bands"], "both ladders" if nl >= 2 else "one ladder", name)
+                    return {"method": method, "matched_bands": m["matched"], "ladder_bands": m["bands"],
+                            "ladders_used": nl, "reference": name}, None
+                return None, why
+
+            def _auto_overlap_apply_matrix(self, idx, M):
+                """Set layer `idx`'s Resize %, Rotation and position so that it is drawn with the
+                similarity M (its displayed px -> canvas px), to the sliders' steps."""
+                img = getattr(self, f'image{idx}_original')
+                w, h = float(img.width()), float(img.height())
+                sc = float(math.hypot(M[0, 0], M[1, 0]))
+                rot = float(math.degrees(math.atan2(M[1, 0], M[0, 0])))
+                sl = getattr(self, f'image{idx}_resize_slider', None)
+                if sl is not None:
+                    val = int(round(sc * 100.0 * self.OVERLAY_RESIZE_STEPS_PER_PERCENT))
+                    sl.blockSignals(True)
+                    if val < sl.minimum() or val > sl.maximum():
+                        sl.setRange(min(sl.minimum(), val), max(sl.maximum(), val))
+                    sl.setValue(val)
+                    sl.blockSignals(False)
+                    lbl = getattr(self, f'image{idx}_resize_label', None)
+                    if lbl is not None:
+                        lbl.setText(self._fmt_resize_percent(val))
+                rs = getattr(self, f'image{idx}_rotation_slider', None)
+                if rs is not None:
+                    rv = int(round(rot * 10.0))
+                    rv = max(rs.minimum(), min(rs.maximum(), rv))
+                    rs.blockSignals(True)
+                    rs.setValue(rv)
+                    rs.blockSignals(False)
+                    rl = getattr(self, f'image{idx}_rotation_label', None)
+                    if rl is not None:
+                        rl.setText(f"{rv / 10.0:.1f}°")
+                sf = float(self._overlay_scale_factor(idx))
+                cx, cy, _one = np.asarray(M, dtype=np.float64) @ np.array([w / 2.0, h / 2.0, 1.0])
+                self._set_layer_position(idx, (cx - w * sf / 2.0, cy - h * sf / 2.0), exact=True)
+                try:
+                    self._update_overlay_size_labels()
+                except Exception:
+                    pass
+                self.update_live_view()
+
+            def auto_overlap_layer(self, idx=None):
+                """Auto Overlap: lay the placed image on the image underneath so the ladders
+                coincide -- matched in size, turned, then moved into place (see
+                _auto_overlap_by_ladders). When the images show no matching ladders, the
+                placed image's MW labels are matched to the reference labels instead
+                (_auto_overlap_by_labels). Returns a short report or None."""
+                idx = idx or self._auto_overlap_target()
+                if not idx:
+                    QMessageBox.information(self, "Auto Overlap",
+                                            "Place an image first (Overlap Images tab), then use Auto Overlap.")
+                    return None
+                try:
+                    self.statusBar().showMessage("Auto Overlap: matching the ladders...", 0)
+                    QApplication.processEvents()
+                except Exception:
+                    pass
+                QApplication.setOverrideCursor(Qt.WaitCursor)
+                try:
+                    rep, why = self._auto_overlap_by_ladders(idx)
+                    if rep is None:
+                        plan = self._auto_overlap_by_labels(idx)
+                        if plan is not None:
+                            rep = {"method": plan[3]}
+                finally:
+                    QApplication.restoreOverrideCursor()
+                if rep is None:
+                    try:
+                        self.statusBar().clearMessage()
+                    except Exception:
+                        pass
+                    QMessageBox.information(self, "Auto Overlap",
+                                            "The placed image could not be matched to the image underneath: "
+                                            "%s.\nPlace it manually with Move/Resize, or label the MW ladder "
+                                            "of both images and try again." % why)
+                    return None
+                method = rep["method"]
+                try:
+                    self.save_state()
+                except Exception:
+                    log_traceback()
+                msg = "Auto Overlap: Image %d turned %.1f° and resized to %.2f%% (%s)." % (
+                    idx, self._layer_rotation_deg(idx), self._overlay_resize_percent(idx), method)
+                try:
+                    self.statusBar().showMessage(msg, 10000)
+                except Exception:
+                    pass
+                out = {"layer": idx, "scale": self._overlay_scale_factor(idx),
+                       "resize_percent": self._overlay_resize_percent(idx),
+                       "rotation_deg": self._layer_rotation_deg(idx),
+                       "position": list(getattr(self, f'image{idx}_position', (0, 0))), "method": method}
+                out.update({k: v for k, v in rep.items() if k != "method"})
+                return out
+
+            def _auto_overlap_by_labels(self, idx):
+                """Auto Overlap from MW labels (the 9.9.5.1 method): the placed image's linked
+                MW labels are matched to the reference labels of the same value. Applies the
+                plan and returns it, or None."""
+                plan = self._auto_overlap_plan(idx)
+                if plan is None or str(plan[3]).startswith("gel areas"):
+                    return None          # fitting the gel outlines is a resize, not an overlap
+                self._auto_overlap_apply(idx, plan)
+                rot_sl = getattr(self, f'image{idx}_rotation_slider', None)
+                for _it in range(3):
+                    tilt = getattr(self, '_auto_overlap_tilt', None)
+                    if rot_sl is None or tilt is None or abs(tilt) < 0.05:
+                        break
+                    rot_sl.setValue(int(round(rot_sl.value() + tilt * 10.0)))
+                    self.update_live_view()
+                    plan2 = self._auto_overlap_plan(idx)
+                    if plan2 is None:
+                        break
+                    plan = plan2
+                    self._auto_overlap_apply(idx, plan)
+                return plan
+
+            def _auto_overlap_apply(self, idx, plan):
+                sc, tx, ty, method = plan
+                sf = float(self._overlay_scale_factor(idx))
+                px, py = getattr(self, f'image{idx}_position', (0, 0))
+                sl = getattr(self, f'image{idx}_resize_slider', None)
+                if sl is not None:
+                    val = int(round(sf * sc * 100.0 * self.OVERLAY_RESIZE_STEPS_PER_PERCENT))
+                    sl.blockSignals(True)
+                    if val < sl.minimum() or val > sl.maximum():
+                        sl.setRange(min(sl.minimum(), val), max(sl.maximum(), val))
+                    sl.setValue(val)
+                    sl.blockSignals(False)
+                    lbl = getattr(self, f'image{idx}_resize_label', None)
+                    if lbl is not None:
+                        lbl.setText(self._fmt_resize_percent(val))
+                self._set_layer_position(idx, (sc * float(px) + tx, sc * float(py) + ty), exact=True)
+                try:
+                    self._update_overlay_size_labels()
+                except Exception:
+                    pass
+                self.update_live_view()
 
             def _set_layer_position(self, idx, xy, exact=False):
                 """Place layer `idx` with its top-left at `xy` (image px). exact=True keeps a
@@ -42066,6 +42686,8 @@ if __name__ == "__main__":
                     "autosave_interval_s": int(getattr(self, "autosave_interval_s", self.AUTOSAVE_DEFAULT_INTERVAL_S)),
                     "autosave_on_crash": bool(getattr(self, "autosave_on_crash", True)),
                     "densitometry_raw_data": bool(getattr(self, "densitometry_raw_data", True)),
+                    "ladder_bands_from_display": bool(getattr(self, "ladder_bands_from_display", False)),
+                    "lanes_from_display": bool(getattr(self, "lanes_from_display", False)),
                     "show_saturated_pixels": bool(getattr(self, "show_saturated_pixels", False)),
                     "auto_invert_polarity": bool(getattr(self, "auto_invert_polarity", True)),
                     "convert_layer_labels_on_save": self._layer_label_save_mode(),
@@ -42276,6 +42898,8 @@ if __name__ == "__main__":
                             "autosave_interval_s", self.AUTOSAVE_DEFAULT_INTERVAL_S)
                         self.autosave_on_crash = bool(loaded_json.get("autosave_on_crash", True))
                         self.densitometry_raw_data = bool(loaded_json.get("densitometry_raw_data", True))
+                        self.ladder_bands_from_display = bool(loaded_json.get("ladder_bands_from_display", False))
+                        self.lanes_from_display = bool(loaded_json.get("lanes_from_display", False))
                         self.show_saturated_pixels = bool(loaded_json.get("show_saturated_pixels", False))
                         self.auto_invert_polarity = bool(loaded_json.get("auto_invert_polarity", True))
                         self.convert_layer_labels_on_save = str(loaded_json.get("convert_layer_labels_on_save", "ask"))
@@ -42344,6 +42968,8 @@ if __name__ == "__main__":
                     self.autosave_interval_s = self.AUTOSAVE_DEFAULT_INTERVAL_S
                     self.autosave_on_crash = True
                     self.densitometry_raw_data = True
+                    self.ladder_bands_from_display = False
+                    self.lanes_from_display = False
                     self.show_saturated_pixels = False
                     self.auto_invert_polarity = True
                     self.convert_layer_labels_on_save = "ask"
@@ -45825,13 +46451,40 @@ if __name__ == "__main__":
                     import gba_ai_gel as _G
                     a = np.asarray(arr)
                     if a.ndim == 3:
-                        a = a[..., :3].astype(np.float64).mean(axis=2)
+                        a = a[..., :3].astype(np.float64)
+                        try:   # numpy_to_qimage order is BGR(A); chroma does not care
+                            if np.asarray(arr).shape[2] == 4:
+                                al = np.asarray(arr)[..., 3]
+                                if np.any(al == 0) and np.any(al > 0):
+                                    a[al == 0] = np.median(a[al > 0], axis=0)
+                        except Exception:
+                            pass
                     est = _G.estimate_rotation(a.astype(np.float64))
                     ang = float(est.get("angle_deg", 0.0))
                     return ang, float(est.get("confidence", 0.0))
                 except Exception:
                     log_traceback()
                     return None, 0.0
+
+            def _whole_image_tilt_for_wizard(self):
+                """Transform ▸ Auto's angle for the open image (what the Auto Gel wizard uses for
+                a rectangular region), cached per image. None when the canvas is a composite of
+                placed images (the region then is not a cut of one picture)."""
+                if self._composite_mode() or self._overlay_layers_live():
+                    return None
+                m = getattr(self, 'image_master', None)
+                if m is None or m.isNull():
+                    return None
+                key = m.cacheKey()
+                c = getattr(self, '_wizard_tilt_cache', None)
+                if c and c[0] == key:
+                    return c[1]
+                arr = self.qimage_to_numpy(m)
+                if arr is None:
+                    return None
+                ang, _c = self._estimate_tilt_deg(arr)
+                self._wizard_tilt_cache = (key, ang)
+                return ang
 
             def auto_straighten_preview(self):
                 """Transform ▸ Rotation and Orientation ▸ Auto: preview the straightening angle."""
@@ -45842,11 +46495,8 @@ if __name__ == "__main__":
                                            else self.image_master)
                 if arr is None:
                     return
-                if arr.ndim == 3 and arr.shape[2] == 4:
-                    # ignore transparent corners (left by an earlier rotation)
-                    a = arr[..., :3].astype(np.float64).mean(axis=2)
-                    a[arr[..., 3] == 0] = float(np.median(a[arr[..., 3] > 0])) if np.any(arr[..., 3] > 0) else 0.0
-                    arr = a
+                # transparent corners (left by an earlier rotation) are ignored in
+                # _estimate_tilt_deg; color is kept so stained bands can be used (tilt_signal)
                 ang, conf = self._estimate_tilt_deg(arr)
                 if ang is None:
                     return

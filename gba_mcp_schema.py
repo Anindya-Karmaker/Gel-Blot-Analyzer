@@ -18,7 +18,7 @@ import os
 import re
 
 SERVER_NAME = "gel-blot-analyzer"
-SERVER_VERSION = "9.9.5.1"          # reported in serverInfo (keep in step with APP_VERSION)
+SERVER_VERSION = "9.9.6"          # reported in serverInfo (keep in step with APP_VERSION)
 SERVER_TITLE = "Gel Blot Analyzer"
 DEFAULT_PORT = 47615
 # Windows Store (MSIX) builds: App Execution Alias declared in the package manifest, so AI apps
@@ -360,6 +360,18 @@ TOOLS = [
                                                  "hand. Leave on."},
                 "review": {"type": "boolean", "default": False},
                 "fix_polarity": {"type": "boolean", "default": True},
+                "lanes_from_display": {"type": "boolean",
+                                       "description": "Find the lanes (positions only) on the image as "
+                                                      "displayed (Levels/Gamma, CLAHE ...). Areas are "
+                                                      "always measured on raw data."},
+                "ladder_from_display": {"type": "boolean",
+                                        "description": "Locate the ladder bands (MW markers only) on the "
+                                                       "image as displayed (Levels/Gamma, CLAHE ...). "
+                                                       "Areas are always measured on raw data."},
+                "rolling_ball_radius": {"description": "Rolling-ball background radius in px, or "
+                                                       "'auto' (one radius for all lanes, estimated "
+                                                       "from the band widths). Default: the app's "
+                                                       "setting."},
             },
         },
     },
@@ -941,6 +953,52 @@ TOOLS = [
             "required": ["path"]},
     },
     {
+        "name": "batch_analyze",
+        "description": "Analyze several gel images one after another: every image in folder (or the "
+                       "files in paths) is opened and analyzed with auto_analyze_gel, quantified when "
+                       "standards are given, its bands sized from the ladder, and its results written "
+                       "to output_folder (<name>_results.xlsx and the annotated image). Settings apply "
+                       "to all images; per_image={'<file name>': {...}} overrides them for one image "
+                       "(e.g. a different lane count or standards). Returns one summary per image.",
+        "inputSchema": {"type": "object", "properties": {
+            "folder": {"type": "string", "description": "Folder with the gel images."},
+            "paths": {"type": "array", "items": {"type": "string"}, "description": "Or: image files."},
+            "output_folder": {"type": "string",
+                              "description": "Default: <folder>/GBA_batch_results."},
+            "expected_lanes": {"type": "integer", "minimum": 1},
+            "ladder_values": {"type": "array", "items": {"type": "number"}},
+            "ladder_lanes": {"type": "array", "items": {"type": "integer"}},
+            "standards": {"type": "array", "items": {"type": "object", "properties": {
+                "lane": {"type": "integer"}, "quantity": {"type": "number"}}}},
+            "model": {"type": "string", "enum": ["Linear", "Power (Log-Log)", "Polynomial (Deg 2)",
+                                                 "Polynomial (Deg 3)", "4-PL Sigmoidal"]},
+            "rolling_ball_radius": {"description": "Rolling-ball radius in px, or 'auto'."},
+            "lanes_from_display": {"type": "boolean"},
+            "ladder_from_display": {"type": "boolean"},
+            "per_image": {"type": "object", "description": "{file name: {expected_lanes, standards, "
+                                                           "ladder_values, ladder_lanes, model}}"},
+            "save_images": {"type": "boolean", "default": True}}},
+    },
+    {
+        "name": "predict_molecular_weight",
+        "description": "Molecular weight of bands from the ladder labels, as the Predict Molecular "
+                       "Weight tool computes it. With no y: sizes every band measured by the last "
+                       "densitometry (lane, band, row, area, mw). Or give y=[image rows] (and x) for "
+                       "specific positions. Needs left and/or right MW labels on the image.",
+        "inputSchema": {"type": "object", "properties": {
+            "model": {"type": "string", "enum": ["Log-Linear (Degree 1)", "Log-Polynomial (Degree 2)",
+                                                 "Log-Polynomial (Degree 3)", "Log 4-PL"],
+                      "description": "Default: the app's Regression Model setting."},
+            "source": {"type": "string", "enum": ["average", "left", "right", "interpolate"],
+                       "default": "average",
+                       "description": "Ladder(s) used: average of left & right (as Predict MW), one "
+                                      "side, or interpolated across the gel by each band's position."},
+            "lanes": {"type": "array", "items": {"type": "integer"}, "description": "Only these lanes."},
+            "y": {"description": "Image row(s) to size instead of the measured bands."},
+            "x": {"type": "number", "description": "Column for y (only for source='interpolate')."}}},
+        "readOnly": True,
+    },
+    {
         "name": "read_results_file",
         "description": "Read an Excel (.xlsx) or CSV results file exported by Gel Blot Analyzer (by "
                        "export_results or by the user) and return its bands, lane totals, standard "
@@ -1011,7 +1069,7 @@ TOOLS = [
                        "slot), rasterize (merge into one image - optional). For a simple gel + blot "
                        "figure prefer combine_images.",
         "inputSchema": {"type": "object", "properties": {
-            "action": {"type": "string", "enum": ["status", "copy_current", "load_file", "place", "set",
+            "action": {"type": "string", "enum": ["status", "copy_current", "load_file", "place", "auto_overlap", "set",
                                                   "crop", "uncrop", "flip_horizontal", "flip_vertical",
                                                   "remove", "reset", "rasterize"]},
             "slot": {"type": "integer", "enum": [1, 2]},

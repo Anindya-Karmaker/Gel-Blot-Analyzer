@@ -436,44 +436,607 @@ def estimate_rotation_ladders(gray, max_val, analysis=None, max_deg=6.0):
             "method": "ladders", "ladders": [left["lane"], right["lane"]], "offset_px": best}
 
 
-def estimate_rotation(gray, max_deg=6.0, width=600):
-    """Tilt of a gel or blot, in degrees, in the convention of the app's Transform > Rotation
-    slider (the angle that Apply must rotate by to make lanes vertical and bands horizontal).
+def tilt_signal(img):
+    """The picture the tilt is measured on. Grey images: as they are. COLOR images whose bands
+    are a stain color (Coomassie / silver photos and scans): the chroma, max(R,G,B) - min(R,G,B),
+    which is high on the stained bands and low on the grey/white gel edges, glare, shadows and
+    paper -- in a camera photo those edges are stronger than the bands and pulled the estimate
+    off by several degrees. Images without real color fall back to the mean of the channels."""
+    a = np.asarray(img, dtype=np.float32)
+    if a.ndim == 3 and a.shape[2] >= 3:
+        rgb = a[..., :3]
+        if _stained_color(rgb):
+            return rgb.max(axis=2) - rgb.min(axis=2)
+        return rgb.mean(axis=2)
+    return a
 
-    Projection-profile method: horizontal structures (band edges, the dye front, the gel's top
-    and bottom edges) give the sharpest row projection when they are level. The image is
-    downsampled to `width` px, smoothed, reduced to its vertical gradient |d/dy|, rotated the
-    same way the app rotates (cv2 matrix with -angle), and the angle that maximises the energy
-    of the row-sum differences is kept: coarse search in 0.25 deg steps, then 0.05 deg (the
-    slider resolution). Returns {"angle_deg", "confidence", "scores"}; confidence compares the
-    best score with the score at 0 deg (1.0 = no gain, i.e. already level)."""
+
+def _stained_color(rgb):
+    """True when a color image has real stain color (Coomassie/silver photo or scan): the
+    chroma max(R,G,B) - min(R,G,B) of the strongest 0.1 % of pixels (the bands are a small
+    share of the picture) exceeds 10 % of the brightness. Grey exports have chroma 0."""
+    rgb = np.asarray(rgb, dtype=np.float32)[..., :3]
+    if rgb.size > 12_000_000:
+        st = int(np.ceil(np.sqrt(rgb.shape[0] * rgb.shape[1] / 4_000_000)))
+        rgb = rgb[::st, ::st]
+    top = float(np.percentile(rgb.max(axis=2), 99.5)) or 1.0
+    ch = rgb.max(axis=2) - rgb.min(axis=2)
+    return float(np.percentile(ch, 99.9)) > 0.1 * top
+
+
+def _tilt_band_signal(img):
+    """Band signal for the tilt (bands HIGH): stain color for color photos/scans
+    (_stained_color), else the grey image oriented by its band polarity. 0..1."""
+    a = np.asarray(img, dtype=np.float32)
+    if a.ndim == 3 and _stained_color(a):
+        sig = a[..., :3].max(axis=2) - a[..., :3].min(axis=2)
+    else:
+        g = a[..., :3].mean(axis=2) if a.ndim == 3 else a
+        lo, hi = np.percentile(g, [0.5, 99.5])
+        light = band_polarity(g, None).get("polarity") == "light_bands"
+        sig = (g - lo) if light else (hi - g)
+    sig = np.clip(sig, 0, None)
+    p = float(np.percentile(sig, 99.9)) or 1.0
+    return np.clip(sig / p, 0, 1).astype(np.float32)
+
+
+def _band_strokes(sig, size=2000, max_deg=8.0):
+    """Every band of the picture as a stroke: horizontal ridges of the band signal that are
+    band-shaped (wider than tall, not touching the picture edge, not wider than 30 % of it).
+    For each: [slope_deg, length, thickness, centre_x, centre_y] (lengths in units of the
+    working width / height). The centre line is the sub-pixel ridge peak of every column."""
     import cv2
-    g = np.asarray(gray, dtype=np.float32)
+    from scipy.ndimage import gaussian_filter
+    H, W = sig.shape
+    sc = min(1.0, float(size) / max(H, W))
+    sm = cv2.resize(sig, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA) if sc < 1 else sig
+    h, w = sm.shape
+    sg = max(1.5, 0.004 * h)
+    rid = -gaussian_filter(sm, sigma=(sg, 1.0), order=(2, 0))
+    rid[rid < 0] = 0
+    v = rid[rid > 0]
+    if v.size < 100:
+        return [], None
+    med = float(np.median(v)); mad = float(np.median(np.abs(v - med))) * 1.4826 + 1e-9
+    m = (rid > med + 4.0 * mad).astype(np.uint8)
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((1, 3), np.uint8))
+    n, lab, st, _ = cv2.connectedComponentsWithStats(m)
+    out, keep = [], np.zeros(n, bool)
+    for i in range(1, n):
+        x, y, bw, bh, area = st[i]
+        if bw < max(8, 0.015 * w) or bw > 0.30 * w or bw < 2.5 * bh or bh > 0.08 * h:
+            continue
+        if x <= 1 or y <= 1 or x + bw >= w - 1 or y + bh >= h - 1:
+            continue
+        keep[i] = True
+        pad = int(np.ceil(2.0 * sg + 0.5 * bh)) + 2
+        ya, yb = max(0, y - pad), min(h, y + bh + pad)
+        win = rid[ya:yb, x:x + bw]
+        if win.shape[0] < 3:
+            continue
+        pk = np.argmax(win, axis=0)
+        pv = win[pk, np.arange(bw)]
+        inside = (lab[y:y + bh, x:x + bw] == i).any(axis=0)
+        ok = inside & (pv > 0.3 * float(pv.max())) & (pk > 0) & (pk < win.shape[0] - 1)
+        if ok.sum() < 8:
+            continue
+        cols = np.nonzero(ok)[0]
+        y0v, y1v, y2v = win[pk[cols] - 1, cols], win[pk[cols], cols], win[pk[cols] + 1, cols]
+        den = y0v - 2 * y1v + y2v
+        off = np.where(np.abs(den) > 1e-9, 0.5 * (y0v - y2v) / np.where(np.abs(den) > 1e-9, den, 1), 0.0)
+        cy = pk[cols] + np.clip(off, -1, 1)
+        k, c0 = np.polyfit(cols.astype(np.float64), cy, 1, w=np.sqrt(pv[cols]))
+        ang = float(np.degrees(np.arctan(k)))
+        if abs(ang) > max_deg:
+            continue
+        out.append([ang, len(cols) / float(w), bh / float(h), (x + bw / 2.0) / w, (ya + c0 + k * bw / 2.0) / h])
+    mask = keep[lab].astype(np.float32)
+    return out, mask
+
+
+def _tilt_from_band_slopes(strokes):
+    """Weighted median of the band slopes (a band counts by its length, at most 3x a typical
+    band; bands more than twice the typical thickness -- overloaded smears -- left out).
+    Rotation-slider degrees, or None with fewer than 3 bands."""
+    if len(strokes) < 3:
+        return None
+    B = np.asarray(strokes, dtype=np.float64)
+    B = B[B[:, 2] <= 2.0 * float(np.median(B[:, 2]))]
+    if len(B) < 3:
+        return None
+    w_ = np.minimum(B[:, 1], 3.0 * float(np.median(B[:, 1])))
+    o = np.argsort(B[:, 0]); cw = np.cumsum(w_[o]) / w_.sum()
+    return -float(B[o, 0][int(np.searchsorted(cw, 0.5))])
+
+
+def _tilt_ladder_pair(sig, max_deg=6.0):
+    """Tilt from two ladders: ladder-like columns (many sharp bands) are found, and of every
+    pair at least a quarter of the picture apart the one whose band patterns match best is
+    used; the vertical offset of the match over their distance is the tilt (the offset that
+    biases MW sizing). Rotation-slider degrees, or None."""
+    import cv2
+    from scipy.signal import find_peaks
+    H, W = sig.shape
+    s = min(1.0, 1500.0 / max(H, W))
+    g = cv2.resize(sig * 255.0, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s < 1 else sig * 255.0
+    H, W = g.shape
+    win = max(20, W // 70); step = max(4, W // 140)
+    xs = np.arange(win, W - win, step)
+    if len(xs) < 10:
+        return None
+    cnt = np.array([len(detect_bands(lane_profile(g, x - win // 2, x + win // 2), is_ladder=True)[0]) for x in xs], float)
+    sm = np.convolve(cnt, np.ones(3) / 3.0, "same")
+    pk, _ = find_peaks(np.r_[0, sm, 0], distance=max(1, int(0.04 * W / step)))
+    pk = [p - 1 for p in pk if 0 <= p - 1 < len(xs) and sm[p - 1] >= 4]
+    pk = sorted(pk, key=lambda p: -sm[p])[:10]
+    hw = max(6, W // 90)
+
+    def prof(x):
+        p_ = g[:, max(0, x - hw):x + hw].mean(axis=1)
+        p_ = p_ - gaussian_filter1d(p_, max(8.0, H / 60.0))
+        return (p_ - p_.mean()) / (p_.std() + 1e-9)
+    P = {p: prof(int(xs[p])) for p in pk}
+    best = None
+    for a_ in pk:
+        for b_ in pk:
+            dx = float(xs[b_] - xs[a_])
+            if dx < 0.25 * W:
+                continue
+            pl, pr = P[a_], P[b_]; n = len(pl)
+            m_ = int(np.ceil(np.tan(np.radians(max_deg)) * dx))
+            for lag in range(-m_, m_ + 1):
+                c = float(np.dot(pl[max(0, -lag):n - max(0, lag)], pr[max(0, lag):n - max(0, -lag)]) / (n - abs(lag)))
+                if best is None or c > best[0]:
+                    best = (c, lag, dx)
+    if best is None:
+        return None
+    return -float(np.degrees(np.arctan2(best[1], best[2])))
+
+
+def _tilt_projection(img, max_deg=6.0, width=600):
+    """Projection-profile tilt of the whole picture (the estimator of 9.9.1-9.9.5): horizontal
+    structures give the sharpest row projection when level. Color images are measured on the
+    stain color (tilt_signal). Returns (angle_deg, gain over 0 deg)."""
+    import cv2
+    g = tilt_signal(img)
     if g.ndim != 2 or min(g.shape) < 16:
-        return {"angle_deg": 0.0, "confidence": 1.0}
+        return 0.0, 1.0
     lo, hi = np.percentile(g, 1), np.percentile(g, 99.5)
-    g = np.clip((g - lo) / max(hi - lo, 1e-6), 0, 1)
+    g = np.clip((g - lo) / max(hi - lo, 1e-6), 0, 1).astype(np.float32)
     s = min(1.0, float(width) / g.shape[1])
     if s < 1.0:
         g = cv2.resize(g, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
     g = cv2.GaussianBlur(g, (0, 0), 1.0)
     edge = np.abs(cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3))
-    h, w = edge.shape
+    return _best_projection_angle(edge, max_deg, energy="diff")
+
+
+def _best_projection_angle(img, max_deg=6.0, energy="diff"):
+    import cv2
+    h, w = img.shape
 
     def score(th):
         m = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), -th, 1.0)
-        r = cv2.warpAffine(edge, m, (w, h), flags=cv2.INTER_LINEAR, borderValue=0)
-        rows = r.sum(axis=1)
-        return float(np.sum(np.diff(rows) ** 2))
-
+        rows = cv2.warpAffine(img, m, (w, h), flags=cv2.INTER_LINEAR, borderValue=0).sum(axis=1)
+        return float(np.sum(np.diff(rows) ** 2)) if energy == "diff" else float(np.sum(rows ** 2))
     coarse = np.arange(-max_deg, max_deg + 1e-9, 0.25)
     sc = [score(t) for t in coarse]
-    best = float(coarse[int(np.argmax(sc))])
-    fine = np.arange(best - 0.3, best + 0.3 + 1e-9, 0.05)
+    b = float(coarse[int(np.argmax(sc))])
+    fine = np.arange(b - 0.3, b + 0.3 + 1e-9, 0.05)
     sf = [score(t) for t in fine]
-    best = float(np.round(fine[int(np.argmax(sf))] * 20.0) / 20.0)
+    best = float(fine[int(np.argmax(sf))])
     s0 = score(0.0)
-    return {"angle_deg": best, "confidence": float(max(sf) / s0) if s0 > 0 else 1.0}
+    return best, (float(max(sf) / s0) if s0 > 0 else 1.0)
+
+
+def estimate_rotation(gray, max_deg=6.0, width=600):
+    """Tilt of a gel or blot, in degrees, in the convention of the app's Transform > Rotation
+    slider (the angle Apply must rotate by to make lanes vertical and bands horizontal).
+    `gray` may be grey or COLOR (color photos/scans are measured on the stain color).
+
+    Measured on the BANDS (9.9.6):
+      1. Ladder pair: the two ladders' band patterns are matched; their vertical offset over
+         their distance is the tilt that biases MW sizing.
+      2. Band slopes: every band's own centre-line slope, weighted median.
+      Both come from the bands only, so gel/slab edges, glare, shadows, labels and the photo
+      frame do not count. When the two agree (within 1.75 deg) the ladder value is used.
+      3. Otherwise the median of the band slopes, the projection of the band strokes and the
+         whole-picture projection (the 9.9.1-9.9.5 estimator) -- whichever two agree.
+    Benchmarked on 138 GBA-saved gels x 3 known rotations and 7 raw imager/camera files.
+    Returns {"angle_deg", "confidence", "method", "estimates"}; confidence > 1 means a
+    clear answer (the old projection gain is kept for the fallback)."""
+    a = np.asarray(gray, dtype=np.float32)
+    if min(a.shape[:2]) < 16:
+        return {"angle_deg": 0.0, "confidence": 1.0, "method": "none"}
+    if a.ndim == 3 and a.shape[2] > 3:
+        a = a[..., :3]
+    est = {}
+    try:
+        sig = _tilt_band_signal(a)
+        strokes, mask = _band_strokes(sig)
+        est["band_slopes"] = _tilt_from_band_slopes(strokes)
+        try:
+            est["ladders"] = _tilt_ladder_pair(sig, max_deg)
+        except Exception:
+            est["ladders"] = None
+        if mask is not None and mask.any():
+            est["band_projection"] = _best_projection_angle(mask, max_deg, energy="rows")[0]
+    except Exception:
+        strokes = []
+    proj, gain = _tilt_projection(a, max_deg, width)
+    est["picture_projection"] = proj
+    lad, bs = est.get("ladders"), est.get("band_slopes")
+    if lad is not None and bs is not None and abs(lad - bs) <= 1.75:
+        ang, method, conf = lad, "ladders, confirmed by band slopes", max(2.0, gain)
+    else:
+        vals = [v for v in (bs, est.get("band_projection"), proj) if v is not None]
+        ang = float(np.median(vals)) if vals else 0.0
+        method = "median of band slopes, band projection and picture projection"
+        conf = gain if abs(ang - proj) < 0.3 else (1.5 if len(vals) == 3 else 1.0)
+    ang = float(np.clip(np.round(ang * 20.0) / 20.0, -max_deg, max_deg))
+    if abs(ang) < 0.05:
+        ang, conf = 0.0, 1.0
+    return {"angle_deg": ang, "confidence": round(float(conf), 2), "method": method,
+            "bands": len(strokes),
+            "estimates": {k: (None if v is None else round(float(v), 2)) for k, v in est.items()}}
+
+
+def _rotate_keep(a, ang):
+    """Rotate an array as the Transform tab does (about its centre, +ang = clockwise, canvas
+    enlarged to hold it). Returns (rotated, 3x3 matrix original px -> rotated px)."""
+    import cv2
+    a = np.asarray(a, dtype=np.float32)
+    h, w = a.shape[:2]
+    c, s_ = abs(np.cos(np.radians(ang))), abs(np.sin(np.radians(ang)))
+    W2, H2 = int(np.ceil(w * c + h * s_)), int(np.ceil(h * c + w * s_))
+    M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), -ang, 1.0)
+    M[0, 2] += (W2 - w) / 2.0; M[1, 2] += (H2 - h) / 2.0
+    fill = np.median(a.reshape(-1, a.shape[2]) if a.ndim == 3 else a.ravel(), axis=0)
+    bv = tuple(float(v) for v in np.atleast_1d(fill)) if a.ndim == 3 else float(fill)
+    r = cv2.warpAffine(a, M, (W2, H2), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=bv)
+    return r, np.vstack([M, [0.0, 0.0, 1.0]])
+
+
+def _band_components(sig, k, thr, peak=0.0):
+    """Band-shaped pieces of the band-ridge image at scale k: (x centre, y centre, width,
+    peak) in the scaled pixels, plus the ridge image."""
+    import cv2
+    R = _band_ridges(sig, k, is_signal=True)
+    hh, ww = R.shape
+    n, lab, st, cen = cv2.connectedComponentsWithStats((R > thr).astype(np.uint8))
+    out = []
+    for i in range(1, n):
+        x, y, bw, bh, _a = st[i]
+        if not (0.008 * ww <= bw <= 0.12 * ww and bw >= 2 * bh and x > 1 and y > 1
+                and x + bw < ww - 1 and y + bh < hh - 1):
+            continue
+        sub = R[y:y + bh, x:x + bw][lab[y:y + bh, x:x + bw] == i]
+        pv = float(sub.max()) if sub.size else 0.0
+        if pv >= peak:
+            out.append((x + bw / 2.0, float(cen[i][1]), float(bw), pv))
+    return R, np.asarray(out, dtype=np.float64).reshape(-1, 4)
+
+
+def _ladder_columns(C, hh):
+    """Columns of stacked bands (lanes with >= 4 bands), from band pieces C."""
+    if len(C) < 4:
+        return []
+    mw = float(np.median(C[:, 2]))
+    cl = []
+    for i in np.argsort(C[:, 0]):
+        for c in cl:
+            if abs(float(np.median(C[c, 0])) - C[i, 0]) <= 0.5 * mw:
+                c.append(i)
+                break
+        else:
+            cl.append([i])
+    cols = []
+    for c in cl:
+        ys = np.sort(C[c, 1]); u = [ys[0]]
+        for y in ys[1:]:
+            if y - u[-1] > 0.006 * hh:
+                u.append(y)
+        cols.append({"x": float(np.median(C[c, 0])), "bands": np.asarray(u)})
+    cols.sort(key=lambda c: c["x"])
+    merged = []                                       # one lane split in two pieces
+    for c in cols:
+        if merged and c["x"] - merged[-1]["x"] <= 1.2 * mw:
+            m = merged[-1]
+            ys = np.sort(np.r_[m["bands"], c["bands"]]); u = [ys[0]]
+            for y in ys[1:]:
+                if y - u[-1] > 0.006 * hh:
+                    u.append(y)
+            m["bands"] = np.asarray(u); m["x"] = 0.5 * (m["x"] + c["x"])
+        else:
+            merged.append(dict(c))
+    return [c for c in merged if len(c["bands"]) >= 4]
+
+
+def _ladder_pair(cols, hh):
+    """The two far-apart columns whose band patterns agree best (same bands at nearly the
+    same heights), or None."""
+    if len(cols) < 2:
+        return None
+    tol = max(2.0, 0.008 * hh)
+    span = cols[-1]["x"] - cols[0]["x"]
+    best = None
+    for i, a in enumerate(cols):
+        for b in cols[i + 1:]:
+            dx = b["x"] - a["x"]
+            if dx < 0.4 * span:
+                continue
+            mo = np.tan(np.radians(4.0)) * dx + tol
+            bb = None
+            for d in np.unique(np.round((b["bands"][None, :] - a["bands"][:, None]).ravel())):
+                if abs(d) > mo:
+                    continue
+                n = int(np.sum(np.min(np.abs(a["bands"][:, None] + d - b["bands"][None, :]), axis=1) <= tol))
+                if bb is None or n > bb:
+                    bb = n
+            if bb is None or bb < 3:
+                continue
+            f = 2.0 * bb / (len(a["bands"]) + len(b["bands"]))
+            if best is None or bb * f > best[0]:
+                best = (bb * f, a, b)
+    return None if best is None else [best[1], best[2]]
+
+
+def find_ladders(img, max_ladders=2, size=1200):
+    """Ladder lanes of a LEVEL gel/blot image (grey or color, any polarity).
+    Bands are the band-shaped pieces of the band-ridge image; a ladder is a column of stacked
+    bands, and with two or more columns the far-apart pair whose band patterns agree is taken
+    (one column when there is no such pair). A gel that fills only a small part of the picture
+    (a scan of the whole scanner bed) is first cut to the area holding its bands, and on a
+    textured picture (bands found everywhere) the band threshold is raised until only real
+    lanes are left. Returns [{"x", "bands": [y, ...]}, ...] left to right, in image pixels."""
+    sig = np.asarray(_tilt_band_signal(np.asarray(img, dtype=np.float32)), dtype=np.float32)
+    H0, W0 = sig.shape
+    X0 = Y0 = 0
+    try:
+        k0 = min(1.0, 1000.0 / max(H0, W0))
+        _R0, C0 = _band_components(sig, k0, 0.5)
+        if len(C0) >= 3:
+            xa = np.percentile(C0[:, 0] - C0[:, 2] / 2, 2) / k0
+            xb = np.percentile(C0[:, 0] + C0[:, 2] / 2, 98) / k0
+            ya, yb = np.percentile(C0[:, 1], 2) / k0, np.percentile(C0[:, 1], 98) / k0
+            mx, my = 0.5 * (xb - xa) + 10, 1.0 * (yb - ya) + 10
+            x0, x1 = int(max(0, xa - mx)), int(min(W0, xb + mx))
+            y0, y1 = int(max(0, ya - my)), int(min(H0, yb + my))
+            if (x1 - x0) * (y1 - y0) < 0.25 * W0 * H0 and x1 - x0 > 50 and y1 - y0 > 50:
+                X0, Y0 = x0, y0
+                sig = sig[y0:y1, x0:x1]
+    except Exception:
+        pass
+    k = min(1.0, float(size) / max(sig.shape))
+    chosen = []
+    for peak in (0.15, 0.3, 0.45):
+        R, C = _band_components(sig, k, 0.08, peak)
+        cols = _ladder_columns(C, R.shape[0])
+        if len(cols) > 12 and peak < 0.45:            # texture: "bands" in every column
+            continue
+        pair = _ladder_pair(cols, R.shape[0]) if max_ladders >= 2 else None
+        if pair:
+            chosen = pair
+        elif cols:
+            chosen = [max(cols, key=lambda c: len(c["bands"]))]
+        if chosen:
+            break
+    out = []
+    for c in chosen:
+        if len(chosen) == 2:
+            side = "left" if c is chosen[0] else "right"
+        else:   # a lone ladder: the sample bands lie on its other side
+            # (the band-ridge signal on each side of it: the sample lanes)
+            hw_ = float(np.median(C[:, 2])) if len(C) else 10.0
+            xi = int(round(c["x"]))
+            nl = float(R[:, :max(0, int(xi - hw_))].sum())
+            nr = float(R[:, min(R.shape[1], int(xi + hw_)):].sum())
+            side = "left" if nr >= nl else "right"
+        out.append({"x": c["x"] / k + X0, "bands": sorted(float(y) / k + Y0 for y in c["bands"]), "side": side})
+    return out
+
+
+def _match_ladder(ya, yb, tol, s_lo, s_hi, s_prior=None, good=0.8):
+    """Scale + offset putting ladder bands `ya` onto `yb` (y_b = s*y_a + t): every pair of A
+    bands against every pair of B bands proposes (s, t); scored by how many bands land on a
+    band (one-to-one, within tol). Proposals nearest `s_prior` are tried first, and the search
+    stops as soon as `good` (80 %) of the shorter ladder's bands match. Returns
+    (n_matched, s, t, pairs) refined by least squares, or None."""
+    ya = np.asarray(ya, float); yb = np.asarray(yb, float)
+    if len(ya) < 3 or len(yb) < 3:
+        return None
+    need = max(3, int(np.ceil(good * min(len(ya), len(yb)))))
+
+    def score(s_, t_):
+        q = s_ * ya + t_
+        d = np.abs(q[:, None] - yb[None, :])
+        j = d.argmin(axis=1); dm = d[np.arange(len(ya)), j]
+        used = {}
+        for i in np.nonzero(dm <= tol)[0]:
+            if j[i] not in used or dm[i] < dm[used[j[i]]]:
+                used[j[i]] = i
+        return [(ya[i], yb[k]) for k, i in used.items()]
+    props = []
+    for i in range(len(ya)):
+        for j in range(i + 1, len(ya)):
+            da = ya[j] - ya[i]
+            if da < 2 * tol:
+                continue
+            for k in range(len(yb)):
+                for l in range(k + 1, len(yb)):
+                    s_ = (yb[l] - yb[k]) / da
+                    if s_lo <= s_ <= s_hi:
+                        props.append((s_, yb[k] - s_ * ya[i]))
+    if not props:
+        return None
+    if s_prior:
+        props.sort(key=lambda p: abs(np.log(p[0] / s_prior)))
+    best = None
+    for s_, t_ in props:
+        pr = score(s_, t_)
+        if len(pr) >= 3 and (best is None or len(pr) > len(best[0])):
+            best = (pr, s_, t_)
+            if len(pr) >= need:
+                break
+    if best is None:
+        return None
+    pr, s_, t_ = best
+    for _ in range(2):                                # least squares on the matched bands
+        A = np.array([[a, 1.0] for a, _b in pr]); bb = np.array([b for _a, b in pr])
+        (s2, t2), *_ = np.linalg.lstsq(A, bb, rcond=None)
+        pr2 = score(s2, t2)
+        if len(pr2) < len(pr):
+            break
+        pr, s_, t_ = pr2, s2, t2
+    return len(pr), float(s_), float(t_), pr
+
+
+def register_ladders(lad_a, lad_b, tol_frac=0.008, size_b=None, s_range=(0.2, 5.0), good=0.8):
+    """Scale + shift that put the ladder(s) of image A on those of image B (both level):
+    y_b = s*y_a + ty, x_b = s*x_a + tx.
+    One ladder is matched first (each A ladder against each B ladder, the best kept; a match of
+    80 % of the bands is enough); a second ladder, when both images have one on the other side,
+    is then matched at that size and refines the size and the shift. Works with a single
+    ladder in either image.
+    Returns {"s", "tx", "ty", "matched", "bands", "rms", "ladders_used", "pairs"} or None."""
+    if not lad_a or not lad_b:
+        return None
+    hb = float(size_b) if size_b else float(max(max(l["bands"]) for l in lad_b))
+    tol = max(2.0, tol_frac * hb)
+    # both images show two ladders: the distance between them gives the size (within the
+    # few % a blot shrinks or swells), which keeps a ladder from being read a band off
+    s_x = None
+    if len(lad_a) == 2 and len(lad_b) == 2 and lad_a[1]["x"] - lad_a[0]["x"] > 1:
+        s_x = (lad_b[1]["x"] - lad_b[0]["x"]) / (lad_a[1]["x"] - lad_a[0]["x"])
+    best = None
+    for ia, la in enumerate(lad_a):
+        for ib, lb in enumerate(lad_b):
+            rs = [_match_ladder(la["bands"], lb["bands"], tol, s_range[0], s_range[1], good=good)]
+            if s_x is not None:
+                rs.append(_match_ladder(la["bands"], lb["bands"], tol, max(s_range[0], 0.85 * s_x),
+                                        min(s_range[1], 1.15 * s_x), s_prior=s_x, good=good))
+            for r in rs:
+                if r is None:
+                    continue
+                frac = r[0] / float(min(len(la["bands"]), len(lb["bands"])))
+                ok = frac >= 0.5
+                # a left ladder on a left ladder, a size the ladder distance agrees with,
+                # then the most bands
+                same = la.get("side", "left") == lb.get("side", "left")
+                in_win = s_x is None or 0.85 * s_x <= r[1] <= 1.15 * s_x
+                key = (bool(ok and same), bool(ok and in_win), round(min(frac, good), 2), r[0])
+                if best is None or key > best[0]:
+                    best = (key, ia, ib, r)
+    if best is None:
+        return None
+    _k, ia, ib, (n, s_, ty, pairs) = best
+    used = [(ia, ib)]
+    tx = float(lad_b[ib]["x"] - s_ * lad_a[ia]["x"])
+    all_pairs = list(pairs)
+    if len(lad_a) == 2 and len(lad_b) == 2 and ia == ib:     # then the next ladder
+        ja = jb = 1 - ia
+        r2 = _match_ladder(lad_a[ja]["bands"], lad_b[jb]["bands"], tol,
+                           0.97 * s_, 1.03 * s_, s_prior=s_, good=good)
+        if r2 is not None and r2[0] >= 3:
+            pp = all_pairs + list(r2[3])
+            A = np.array([[a, 1.0] for a, _b in pp]); bb = np.array([b for _a, b in pp])
+            (s2, ty2), *_ = np.linalg.lstsq(A, bb, rcond=None)
+            rr = np.array([s2 * a + ty2 - b for a, b in pp])
+            if float(np.sqrt(np.mean(rr ** 2))) <= 1.5 * tol:   # the two ladders agree
+                used.append((ja, jb))
+                all_pairs, s_, ty = pp, float(s2), float(ty2)
+                tx = float(np.mean([lad_b[j]["x"] - s_ * lad_a[i]["x"] for i, j in used]))
+    res = [s_ * a + ty - b for a, b in all_pairs]
+    return {"s": float(s_), "tx": tx, "ty": float(ty), "matched": len(all_pairs),
+            "bands": int(sum(len(lad_a[i]["bands"]) for i, _j in used)),
+            "rms": float(np.sqrt(np.mean(np.square(res)))) if res else 0.0,
+            "ladders_used": [[int(i), int(j)] for i, j in used],
+            "pairs": [(float(a), float(b)) for a, b in all_pairs]}
+
+
+def _band_ridges(img, scale, is_signal=False):
+    """Band ridges of a level image at `scale` (bands high, edges and slow background low)."""
+    import cv2
+    from scipy.ndimage import gaussian_filter
+    sig = img if is_signal else _tilt_band_signal(np.asarray(img, dtype=np.float32))
+    g = cv2.resize(sig, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else sig
+    sg = max(1.0, 0.004 * g.shape[0])
+    r = -gaussian_filter(g, sigma=(sg, 1.5 * sg), order=(2, 0))
+    r[r < 0] = 0
+    p = float(np.percentile(r, 99.8)) or 1.0
+    return np.clip(r / p, 0, 1).astype(np.float32)
+
+
+def _refine_turn(la, lb, S, P, max_deg=3.0, step=0.25):
+    """Small turn (deg, about point P of level image B) that best overlaps the band ridges of
+    level image A (mapped by S) with B's. Returns (deg or 0.0, correlation gain)."""
+    import cv2
+    k = min(1.0, 700.0 / max(lb.shape[:2]))
+    ka = min(1.0, 700.0 / max(la.shape[:2]))
+    RB = _band_ridges(lb, k); RA = _band_ridges(la, ka)
+    H, W = RB.shape
+    Kb = np.diag([k, k, 1.0]); Ka_inv = np.diag([1.0 / ka, 1.0 / ka, 1.0])
+
+    def ncc(d):
+        c, s_ = np.cos(np.radians(d)), np.sin(np.radians(d))
+        Rp = np.array([[c, -s_, P[0] - c * P[0] + s_ * P[1]], [s_, c, P[1] - s_ * P[0] - c * P[1]], [0, 0, 1.0]])
+        M = (Kb @ Rp @ S @ Ka_inv)[:2].astype(np.float32)
+        wa = cv2.warpAffine(RA, M, (W, H), flags=cv2.INTER_LINEAR, borderValue=-1.0)
+        m = wa >= 0
+        if m.sum() < 0.03 * W * H:
+            return -1.0
+        a_, b_ = wa[m] - wa[m].mean(), RB[m] - RB[m].mean()
+        den = float(np.sqrt((a_ * a_).sum() * (b_ * b_).sum()))
+        return float((a_ * b_).sum() / den) if den > 0 else -1.0
+    ds = np.arange(-max_deg, max_deg + 1e-9, step)
+    cs = np.array([ncc(d) for d in ds])
+    c0 = ncc(0.0); i = int(np.argmax(cs))
+    # a clear peak inside the range (a best value at the range end is no answer)
+    if 0 < i < len(ds) - 1 and cs[i] > c0 + 0.08 and cs[i] > 1.2 * max(c0, 1e-6):
+        return float(ds[i]), round(float(cs[i] - c0), 3)
+    return 0.0, round(float(cs[i] - c0), 3)
+
+
+def overlap_transform(img_a, img_b):
+    """Auto Overlap: the similarity transform that lays image A (a placed gel/blot/photo) on
+    image B (the image underneath) so their ladders coincide.
+      1. both images are levelled with estimate_rotation (the band-based tilt);
+      2. the ladders of each are found (find_ladders) and A's ladder is matched to B's in
+         size and position (register_ladders);
+      3. the result is composed back: A px -> B px = rot_b^-1 . (scale, shift) . rot_a.
+    Returns {"matrix" (3x3 A px -> B px), "scale", "rotation_deg" (+ = clockwise, the
+    Rotation slider's convention), "tilt_a", "tilt_b", "match": register_ladders(...)} or None."""
+    ta = float(estimate_rotation(img_a)["angle_deg"])
+    tb = float(estimate_rotation(img_b)["angle_deg"])
+    la_img, Ma = _rotate_keep(img_a, ta)
+    lb_img, Mb = _rotate_keep(img_b, tb)
+    lad_a, lad_b = find_ladders(la_img), find_ladders(lb_img)
+    reg = register_ladders(lad_a, lad_b, size_b=lb_img.shape[0])
+    if reg is None:
+        return {"error": "ladders not matched", "tilt_a": ta, "tilt_b": tb,
+                "ladders_a": len(lad_a), "ladders_b": len(lad_b)}
+    S = np.array([[reg["s"], 0, reg["tx"]], [0, reg["s"], reg["ty"]], [0, 0, 1.0]])
+    reg["turn_refined_deg"] = 0.0
+    if len(reg.get("ladders_used") or []) == 1:
+        # one ladder fixes size and place but hardly the turn: refine it (about that ladder)
+        # from how well all the bands overlap, kept only when clearly better
+        try:
+            ib = reg["ladders_used"][0][1]
+            P = (float(lad_b[ib]["x"]), float(np.mean([b_ for _a, b_ in reg["pairs"]])))
+            d, gain = _refine_turn(la_img, lb_img, S, P)
+            if d:
+                c, s_ = np.cos(np.radians(d)), np.sin(np.radians(d))
+                Rp = np.array([[c, -s_, P[0] - c * P[0] + s_ * P[1]],
+                               [s_, c, P[1] - s_ * P[0] - c * P[1]], [0, 0, 1.0]])
+                S = Rp @ S
+                reg["turn_refined_deg"] = float(d)
+            reg["turn_refine_gain"] = gain
+        except Exception:
+            pass
+    Mt = np.linalg.inv(Mb) @ S @ Ma
+    return {"matrix": Mt, "scale": float(np.hypot(Mt[0, 0], Mt[1, 0])),
+            "rotation_deg": float(np.degrees(np.arctan2(Mt[1, 0], Mt[0, 0]))),
+            "tilt_a": ta, "tilt_b": tb, "ladders_a": lad_a, "ladders_b": lad_b, "match": reg}
 
 
 def robust_noise_sigma(profile):
@@ -1222,6 +1785,147 @@ def analyze(gray, max_val, origin=(0, 0), gel_type="auto", expected_lanes=None,
 def _mw_number(v):
     m = re.search(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", str(v))
     return float(m.group(0)) if m else None
+
+
+def choose_ladder_bands_by_reference(positions, reference, max_combos=250_000):
+    """Two ladders on one gel: choose, from more bands than labels, the subset (in order) whose
+    positions best match the reference ladder's labeled positions after a linear map
+    (offset + scale, which absorbs a small tilt or lane-height difference). Returns
+    (chosen positions, rms residual in px) or (None, None)."""
+    pos = sorted(int(p) for p in positions)
+    ref = np.array(sorted(float(r) for r in reference), dtype=float)
+    n = len(ref)
+    if len(pos) <= n or n < 3:
+        return None, None
+    try:
+        from math import comb
+        if comb(len(pos), n) > max_combos:
+            return None, None
+    except Exception:
+        return None, None
+    ys = np.array(pos, dtype=float)
+    A = np.vstack([ref, np.ones(n)]).T
+    best, best_r = None, None
+    for c in itertools.combinations(range(len(ys)), n):
+        yy = ys[list(c)]
+        coef, *_ = np.linalg.lstsq(A, yy, rcond=None)
+        if coef[0] <= 0:
+            continue
+        r = float(np.sqrt(np.mean((A @ coef - yy) ** 2)))
+        if best_r is None or r < best_r:
+            best, best_r = c, r
+    if best is None:
+        return None, None
+    return [int(ys[i]) for i in best], best_r
+
+
+def choose_ladder_labels(positions, labels, reference=None, max_combos=250_000):
+    """Fewer ladder bands found than the preset has labels (faint bands missed): decide WHICH
+    labels the found bands carry, instead of assigning them top->bottom (which slides every
+    label when a top band is missing). With `reference` = {label: position} from a complete
+    ladder on the same gel, the labels whose reference positions map linearly onto the found
+    bands win; otherwise the labels that give the smoothest log10(MW)-vs-migration curve
+    (quadratic, monotonic). Returns (labels per found band, method) or (None, None)."""
+    pos = sorted(float(p) for p in positions)
+    n = len(pos)
+    mw = [_mw_number(v) for v in labels]
+    if n < 3 or n >= len(labels) or any(m is None or m <= 0 for m in mw):
+        return None, None
+    try:
+        from math import comb
+        if comb(len(labels), n) > max_combos:
+            return None, None
+    except Exception:
+        return None, None
+    ys = np.array(pos)
+    span = max(1e-9, float(ys[-1] - ys[0]))
+    x = (ys - ys[0]) / span
+    lm_all = np.log10(np.array(mw, dtype=float))
+    best, best_s, how = None, None, None
+    ref = None
+    if reference:
+        ref = {str(k).strip(): float(v) for k, v in reference.items()}
+    for c in itertools.combinations(range(len(labels)), n):
+        if ref is not None:
+            rp = [ref.get(str(labels[i]).strip()) for i in c]
+            if any(v is None for v in rp):
+                continue
+            A = np.vstack([np.array(rp), np.ones(n)]).T
+            coef, *_ = np.linalg.lstsq(A, ys, rcond=None)
+            if coef[0] <= 0:
+                continue
+            sc = float(np.sqrt(np.mean((A @ coef - ys) ** 2))) / span
+            h = "labels matching the other ladder on this gel"
+        else:
+            lm = lm_all[list(c)]
+            coef = np.polyfit(x, lm, 2)
+            d = np.polyval(np.polyder(coef), np.linspace(0, 1, 21))
+            if np.any(d >= 0):                  # log(MW) must fall all the way down the lane
+                continue
+            sc = float(np.sqrt(np.mean((np.polyval(coef, x) - lm) ** 2))) / max(1e-9, float(np.ptp(lm)))
+            h = "labels giving the smoothest log(MW) curve"
+        if best_s is None or sc < best_s:
+            best, best_s, how = c, sc, h
+    if best is None:
+        return None, None
+    return [labels[i] for i in best], how
+
+
+def choose_two_ladder_labels(pos_a, pos_b, labels, max_combos=250_000):
+    """Two ladders on one gel, each with fewer bands found than labels: choose the labels of
+    both together. Each ladder must give a smooth, falling log10(MW) curve, and every label
+    used on both ladders must sit at matching heights (a linear map between the two ladders,
+    which absorbs tilt and smiling). Noise peaks rarely satisfy both. Returns
+    (labels_a, labels_b, score) or (None, None, None)."""
+    A_ = sorted(float(p) for p in pos_a); B_ = sorted(float(p) for p in pos_b)
+    mw = [_mw_number(v) for v in labels]
+    if min(len(A_), len(B_)) < 3 or any(m is None or m <= 0 for m in mw):
+        return None, None, None
+    lm_all = np.log10(np.array(mw, dtype=float))
+
+    def cands(ys):
+        ys = np.array(ys); n = len(ys)
+        span = max(1e-9, float(ys[-1] - ys[0])); x = (ys - ys[0]) / span
+        out = []
+        for c in itertools.combinations(range(len(labels)), min(n, len(labels))):
+            lm = lm_all[list(c)]
+            coef = np.polyfit(x, lm, 2)
+            d = np.polyval(np.polyder(coef), np.linspace(0, 1, 21))
+            if np.any(d >= 0):
+                continue
+            r = float(np.sqrt(np.mean((np.polyval(coef, x) - lm) ** 2))) / max(1e-9, float(np.ptp(lm)))
+            out.append((r, c))
+        out.sort()
+        return out[:60]
+    try:
+        from math import comb
+        if comb(len(labels), min(len(A_), len(labels))) > max_combos or comb(len(labels), min(len(B_), len(labels))) > max_combos:
+            return None, None, None
+    except Exception:
+        return None, None, None
+    ca, cb = cands(A_), cands(B_)
+    span = max(1e-9, max(A_[-1] - A_[0], B_[-1] - B_[0]))
+    best = None
+    for ra, a in ca:
+        ma = {labels[i]: A_[k] for k, i in enumerate(a)}
+        for rb, b in cb:
+            mb = {labels[i]: B_[k] for k, i in enumerate(b)}
+            common = [l for l in labels if l in ma and l in mb]
+            if len(common) < 3:
+                continue
+            xa = np.array([ma[l] for l in common]); xb = np.array([mb[l] for l in common])
+            M = np.vstack([xa, np.ones(len(xa))]).T
+            coef, *_ = np.linalg.lstsq(M, xb, rcond=None)
+            if coef[0] <= 0:
+                continue
+            cons = float(np.sqrt(np.mean((M @ coef - xb) ** 2))) / span
+            # prefer explaining more bands with shared labels
+            sc = ra + rb + 4.0 * cons - 0.01 * len(common)
+            if best is None or sc < best[0]:
+                best = (sc, a, b)
+    if best is None:
+        return None, None, None
+    return [labels[i] for i in best[1]], [labels[i] for i in best[2]], best[0]
 
 
 def choose_ladder_bands(positions, heights, labels, max_combos=250_000):

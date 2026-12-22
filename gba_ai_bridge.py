@@ -1423,6 +1423,257 @@ class AIBridge(QObject):
             return out
         return self.gui(run)
 
+    # ------------------------------------------------------------------------------------
+    # Molecular weight of bands from the ladder labels (the Predict Molecular Weight tool).
+    # ------------------------------------------------------------------------------------
+    @staticmethod
+    def _ladder_sets(items):
+        """Marker list [(y, label)] -> list of sets of (y, mw), split where the size rises
+        again (a column holding two ladders, e.g. gel above blot)."""
+        pts = []
+        for y, lab in items or []:
+            try:
+                pts.append((float(y), float(str(lab).replace(",", "").strip())))
+            except (TypeError, ValueError):
+                continue
+        pts.sort()
+        sets, cur = [], []
+        for y, v in pts:
+            if cur and v > cur[-1][1]:
+                sets.append(cur); cur = []
+            cur.append((y, v))
+        if cur:
+            sets.append(cur)
+        return [s_ for s_ in sets if len(s_) >= 2]
+
+    def t_predict_molecular_weight(self, a):
+        win = self.win
+        fit = _app_global(win, "fit_mw_standard_curve")
+        ev = _app_global(win, "eval_mw_standard_curve")
+        if fit is None or ev is None:
+            raise ToolError("The molecular-weight fit is not available in this build.")
+        model = str(a.get("model") or "")
+        source = str(a.get("source") or "average").lower()
+
+        def run():
+            cfg = win.get_current_config()
+            mp = cfg.get("marker_positions", {}) or {}
+            L, R = self._ladder_sets(mp.get("left")), self._ladder_sets(mp.get("right"))
+            if not L and not R:
+                raise ToolError("No ladder labels (left/right MW labels) on the image. Label the "
+                                "ladder first (label_mw_ladder or auto_analyze_gel).")
+            mdl = model or (win.mw_regression_model_combo.currentText()
+                            if hasattr(win, "mw_regression_model_combo") else "4-PL")
+            lanes = {}
+            for d in cfg.get("multi_lane_definitions", []) or []:
+                pts = d.get("points_image") or []
+                try:
+                    if d.get("type") == "rectangle" or (pts and pts[0] == "rectangle"):
+                        x0, y0, x1, y1 = [float(v) for v in pts[1:5]]
+                        lanes[str(d.get("id"))] = (0.5 * (x0 + x1), y0, y1 - y0)
+                    else:
+                        xs = [float(p_[0]) for p_ in pts]; ys = [float(p_[1]) for p_ in pts]
+                        lanes[str(d.get("id"))] = (sum(xs) / len(xs), min(ys), max(ys) - min(ys))
+                except Exception:
+                    continue
+            xs_sorted = sorted(v[0] for v in lanes.values())
+            xl, xr = (xs_sorted[0], xs_sorted[-1]) if xs_sorted else (0.0, 1.0)
+
+            def pick(sets, y):
+                if not sets:
+                    return None
+                return min(sets, key=lambda s_: abs(y - sum(p_[0] for p_ in s_) / len(s_)))
+
+            def curve(pts_):
+                ys = sorted(pts_)
+                pos = [p_[0] for p_ in ys]; mw = [p_[1] for p_ in ys]
+                lo, hi = min(pos), max(pos)
+                if hi - lo < 1e-6:
+                    return None
+                nd = [(y - lo) / (hi - lo) for y in pos]
+                import math
+                typ, co, r2, err = fit(nd, [math.log10(v) for v in mw], mdl)
+                if co is None:
+                    return None
+                return (typ, co, r2, lo, hi, min(mw), max(mw))
+
+            def mw_at(y, x):
+                ls, rs = pick(L, y), pick(R, y)
+                if source == "left" or not rs:
+                    use = ls
+                elif source == "right" or not ls:
+                    use = rs
+                elif source in ("interpolate", "interpolated"):
+                    common = sorted(set(v for _, v in ls) & set(v for _, v in rs))
+                    t = 0.0 if xr <= xl else min(1.0, max(0.0, (x - xl) / (xr - xl)))
+                    ml = {v: y_ for y_, v in ls}; mr = {v: y_ for y_, v in rs}
+                    use = [((1 - t) * ml[v] + t * mr[v], v) for v in common]
+                else:                                   # average of left & right (Predict MW)
+                    common = sorted(set(v for _, v in ls) & set(v for _, v in rs))
+                    ml = {v: y_ for y_, v in ls}; mr = {v: y_ for y_, v in rs}
+                    use = [(0.5 * (ml[v] + mr[v]), v) for v in common]
+                c = curve(use) if use and len(use) >= 2 else None
+                if c is None:
+                    return None, None
+                typ, co, r2, lo, hi, mn, mx = c
+                v = 10 ** float(ev(typ, co, (y - lo) / (hi - lo)))
+                return v, {"r2": round(float(r2), 5), "outside_ladder": bool(y < lo or y > hi)}
+
+            out = []
+            if a.get("y") is not None:
+                ys = a["y"] if isinstance(a["y"], list) else [a["y"]]
+                xq = float(a.get("x", 0.5 * (xl + xr)))
+                for y in ys:
+                    v, info = mw_at(float(y), xq)
+                    out.append(dict({"y": round(float(y), 2), "mw": None if v is None else round(v, 3)}, **(info or {})))
+            else:
+                res = cfg.get("densitometry_results", {}) or {}
+                det = res.get("multi_lane_peak_details") or {}
+                want = set(str(v) for v in (a.get("lanes") or []))
+                for lid, bands in det.items():
+                    if want and str(lid) not in want:
+                        continue
+                    geo = lanes.get(str(lid))
+                    if not geo:
+                        continue
+                    cx, top, _h = geo
+                    for i, b in enumerate(bands or []):
+                        y = top + float(b.get("y_coord_in_lane_image", 0.0))
+                        v, info = mw_at(y, cx)
+                        out.append(dict({"lane": int(lid) if str(lid).isdigit() else lid, "band": i + 1,
+                                         "y": round(y, 2), "area": round(float(b.get("area", 0.0)), 3),
+                                         "mw": None if v is None else round(v, 3)}, **(info or {})))
+                if not out:
+                    raise ToolError("No densitometry bands to size. Run auto_analyze_gel first, or "
+                                    "pass y=[image rows].")
+            return {"model": mdl, "source": source, "bands": out,
+                    "how_to_read": "mw is in the ladder's units (e.g. kDa); outside_ladder = the band "
+                                   "lies beyond the ladder's first or last label (extrapolated)."}
+        return self._with_status(self.gui(run))
+
+    # ------------------------------------------------------------------------------------
+    # Batch: several gel images (a folder or a list) analyzed one after another with the same
+    # one-call path, each with its own lane count / standards, results written per image.
+    # ------------------------------------------------------------------------------------
+    _BATCH_EXT = (".tif", ".tiff", ".png", ".jpg", ".jpeg", ".bmp", ".scn")
+
+    def t_batch_analyze(self, a):
+        import time as _time
+        files = []
+        if a.get("paths"):
+            files = [os.path.abspath(os.path.expanduser(str(p_))) for p_ in a["paths"]]
+        elif a.get("folder"):
+            folder = os.path.abspath(os.path.expanduser(str(a["folder"])))
+            if not os.path.isdir(folder):
+                raise ToolError("Folder not found: %s" % folder)
+            for name in sorted(os.listdir(folder), key=str.lower):
+                low = name.lower()
+                if name.startswith(".") or not low.endswith(self._BATCH_EXT):
+                    continue
+                if low.endswith(("_modified.png", "_modified.tif", "_modified.jpg")):
+                    continue                    # GBA's own annotated exports: labels are in the pixels
+                files.append(os.path.join(folder, name))
+        if not files:
+            raise ToolError("Give folder=<folder with gel images> or paths=[image files].")
+        missing = [f for f in files if not os.path.isfile(f)]
+        if missing:
+            raise ToolError("Not found: %s" % ", ".join(missing))
+        out_dir = os.path.abspath(os.path.expanduser(str(a.get("output_folder") or
+                                  os.path.join(os.path.dirname(files[0]), "GBA_batch_results"))))
+        os.makedirs(out_dir, exist_ok=True)
+        per = a.get("per_image") or {}
+        keys = ("expected_lanes", "ladder_values", "ladder_lanes", "standards", "model", "lane_labels",
+                "tune_settings", "min_snr", "rolling_ball_radius", "lanes_from_display",
+                "ladder_from_display")
+        defaults = {k: a[k] for k in keys if a.get(k) is not None}
+        summary, t_all = [], _time.time()
+        # Every image starts from the SAME settings: what one image tunes (Min Prominence,
+        # Auto rolling-ball radius, display-image options) must not carry over to the next.
+        import copy as _copy
+        win = self.win
+        _base_state = {k: _copy.deepcopy(getattr(win, k, None)) for k in
+                       ("peak_dialog_settings", "persist_peak_settings_enabled",
+                        "lanes_from_display", "ladder_bands_from_display")}
+        for i, path in enumerate(files):
+            for _k, _v in _base_state.items():
+                try:
+                    setattr(win, _k, _copy.deepcopy(_v))
+                except Exception:
+                    pass
+            base = os.path.splitext(os.path.basename(path))[0]
+            opt = dict(defaults)
+            ov = per.get(os.path.basename(path)) or per.get(base) or {}
+            opt.update({k: v for k, v in ov.items() if k in keys})
+            rec = {"index": i + 1, "file": path, "settings": opt}
+            t0 = _time.time()
+            try:
+                self._note_progress("batch %d/%d: %s" % (i + 1, len(files), os.path.basename(path)))
+                args = {"path": path}
+                for k in ("expected_lanes", "ladder_values", "ladder_lanes", "lane_labels",
+                          "tune_settings", "min_snr", "rolling_ball_radius", "lanes_from_display",
+                          "ladder_from_display"):
+                    if opt.get(k) is not None:
+                        args[k] = opt[k]
+                r = self.t_auto_analyze_gel(args)
+                if not isinstance(r, dict) or r.get("status") not in ("done", None):
+                    rec.update(status=(r or {}).get("status", "failed"),
+                               note=(r or {}).get("question") or (r or {}).get("summary"))
+                    summary.append(rec); continue
+                res = (r.get("results") or {}).get("lanes") or {}
+                rec["lanes"] = len(res)
+                rec["bands_per_lane"] = {k: v.get("bands") for k, v in res.items()}
+                rec["ladder_lanes"] = (r.get("wizard") or {}).get("ladder_lanes")
+                if r.get("assumed"):
+                    rec["assumed"] = r["assumed"]
+                warn = [b.get("warning") for b in (r.get("band_cleanup") or []) if isinstance(b, dict) and b.get("warning")]
+                if warn:
+                    rec["warnings"] = warn
+                if opt.get("standards"):
+                    q = self.t_quantify_with_standards({"standards": opt["standards"],
+                                                        "model": opt.get("model") or "Linear"})
+                    qr = (q or {}).get("result") or q or {}
+                    rec["standard_curve"] = {"model": qr.get("model"), "fit": qr.get("fit")}
+                    rec["amounts"] = {k: v.get("quantities") for k, v in (qr.get("lanes") or {}).items()
+                                      if v.get("role") == "sample"}
+                try:
+                    mw = self.t_predict_molecular_weight({})
+                    rec["band_sizes"] = [{k: b[k] for k in ("lane", "band", "mw", "outside_ladder") if k in b}
+                                         for b in (mw.get("bands") or [])]
+                except Exception as e:  # noqa: BLE001
+                    rec["band_sizes_note"] = str(e)
+                x = self.t_export_results({"path": os.path.join(out_dir, base + "_results.xlsx"),
+                                           "overwrite": True})
+                rec["results_file"] = (x.get("files") or [None])[0]
+                det = ((self.t_get_analysis_results({}).get("densitometry") or {})
+                       .get("multi_lane_peak_details") or {})
+                rec["saturated_bands"] = [{"lane": lid, "band": j + 1,
+                                           "clipped_fraction": round(float(bd.get("saturation_fraction") or 0), 4)}
+                                          for lid, bl in det.items() for j, bd in enumerate(bl or [])
+                                          if bd.get("is_saturated")]
+                if a.get("save_images", True):
+                    sv = self.t_save_image({"path": os.path.join(out_dir, base + ".png"), "overwrite": True})
+                    rec["image_files"] = sv.get("files")
+                rec["status"] = "done"
+            except Exception as e:  # noqa: BLE001
+                rec.update(status="failed", error="%s: %s" % (type(e).__name__, e))
+            rec["seconds"] = round(_time.time() - t0, 1)
+            summary.append(rec)
+        for _k, _v in _base_state.items():          # leave the user's settings as they were
+            try:
+                setattr(win, _k, _copy.deepcopy(_v))
+            except Exception:
+                pass
+        done = sum(1 for r_ in summary if r_.get("status") == "done")
+        return {"status": "done", "images": len(files), "analyzed": done,
+                "seconds": round(_time.time() - t_all, 1), "output_folder": out_dir, "results": summary,
+                "summary": "%d of %d images analyzed; results in %s" % (done, len(files), out_dir)}
+
+    def _note_progress(self, text):
+        try:
+            self.gui(lambda: self.win.statusBar().showMessage("AI batch: " + text, 8000))
+        except Exception:
+            pass
+
     def t_screenshot(self, a):
         target = a.get("target") or "image"
         max_size = int(a.get("max_size") or 1280)
@@ -2062,8 +2313,7 @@ class AIBridge(QObject):
         in 0.05 deg steps, so the step shows in the window and is one undo."""
         est = None
         if op == "straighten":
-            gray = self.gui(lambda: self._analysis_region(None), timeout=60)[0]
-            est = GEL.estimate_rotation(gray)
+            est = GEL.estimate_rotation(self.gui(self._tilt_image, timeout=60))
             angle = float(est["angle_deg"])
         else:
             if a.get("angle_deg") is None:
@@ -2613,6 +2863,29 @@ class AIBridge(QObject):
     # standards, and combine a gel with a western blot. The app's own dialogs are driven by
     # a _Pilot, so the numbers come from exactly the same code a person would run.
 
+    def _tilt_image(self):
+        """What the tilt is measured on (GEL.estimate_rotation): the analysis region in COLOR
+        when the image has color (stained bands -> chroma, see GEL.tilt_signal), else grey.
+        Transparent corners are filled with the median color. GUI thread."""
+        gray, _mv, (x0, y0) = self._analysis_region(None)[:3]
+        try:
+            win = self.win
+            adj = win._get_fully_adjusted_image_for_analysis()
+            a = win.qimage_to_numpy(adj) if adj is not None and not adj.isNull() else None
+            if a is not None and a.ndim == 3 and a.shape[2] >= 3:
+                h, w = gray.shape[:2]
+                c = a[y0:y0 + h, x0:x0 + w]
+                if c.shape[:2] == (h, w):
+                    rgb = c[..., :3].astype(np.float64)
+                    if c.shape[2] == 4:
+                        clear = c[..., 3] == 0
+                        if clear.any() and (~clear).any():
+                            rgb[clear] = np.median(rgb[~clear], axis=0)
+                    return rgb
+        except Exception:
+            pass
+        return gray
+
     def _analysis_region(self, region=None):
         """(gray, max_val, (x0, y0), content_box, image_size) of the ANALYSIS image (what
         densitometry measures — inversion included), cropped to `region` or to the content
@@ -2741,8 +3014,7 @@ class AIBridge(QObject):
         tilt = None
         try:
             if not a.get("region"):
-                gray = self.gui(lambda: self._analysis_region(None), timeout=60)[0]
-                tilt = GEL.estimate_rotation(gray)
+                tilt = GEL.estimate_rotation(self.gui(self._tilt_image, timeout=60))
                 res["tilt_deg"] = tilt["angle_deg"]
         except Exception:
             tilt = None
@@ -3040,6 +3312,7 @@ class AIBridge(QObject):
             except Exception:
                 pass
         floor = rel * gel_max if len(dlg.lanes_data) > 1 else 0.0
+        _ambiguous_ladders, _ladder_refs, _short_ladders = [], [], []
         # 1) Use the dialog's IMPORTANT SETTINGS (Min Prominence) to fit the bands; only what
         #    the slider cannot fix is corrected peak-by-peak below.
         if opts.get("tune_settings", True):
@@ -3073,15 +3346,18 @@ class AIBridge(QObject):
                     info["ladder_labels"] = n_lab
                     info["ladder_bands_found"] = len(keep)
                     if len(keep) > n_lab:
+                        _all_found = list(keep)
                         keep, how = GEL.choose_ladder_bands(keep, heights, labels)
                         info["ladder_band_choice"] = how
                         info["needs_user_check"] = True
+                        _ambiguous_ladders.append((lid, _all_found, n_lab, info))
                         info["warning"] = (
                             "The ladder lane shows %d bands but the preset has %d values. Labels were "
                             "put on the %d bands that %s. ASK THE USER to confirm the ladder (preset) "
                             "and the labels on the screenshot; re-run with review=true or another "
                             "preset if wrong." % (info["ladder_bands_found"], n_lab, n_lab, how))
                     elif len(keep) < n_lab:
+                        _short_ladders.append((lid, sorted(int(p_) for p_ in keep), list(labels), info))
                         info["needs_user_check"] = True
                         info["warning"] = (
                             "Only %d ladder bands found but the preset has %d values: labels are "
@@ -3100,10 +3376,84 @@ class AIBridge(QObject):
                     dlg.peak_prominence_factor = orig_prom
                     dlg.regions_are_manual = True
                 info["bands"] = len(new)
+                if is_ladder and labels and info.get("ladder_bands_found") == len(labels) \
+                        and len(new) == len(labels):
+                    _ladder_refs.append(list(new))
                 dlg._save_current_lane_state()
                 report.append(info)
             except Exception as e:  # noqa: BLE001
                 report.append({"lane": lid, "error": "%s: %s" % (type(e).__name__, e)})
+        # A ladder with FEWER bands than labels (faint bands missed): choose which labels the
+        # found bands carry (missing ones left blank) instead of sliding them top->bottom.
+        _joint = {}
+        if len(_short_ladders) == 2 and not [r for r in _ladder_refs]:
+            (la, fa, laba, _ia), (lb, fb, labb, _ib) = _short_ladders
+            if [str(v) for v in laba] == [str(v) for v in labb]:
+                try:
+                    ja, jb, _sc = GEL.choose_two_ladder_labels(fa, fb, laba)
+                    if ja and jb:
+                        _joint = {la: ja, lb: jb}
+                except Exception:
+                    _joint = {}
+        for lid, found, labels_, info in _short_ladders:
+            if lid in _joint:
+                chosen, how = _joint[lid], "labels agreeing between the two ladders of this gel"
+                dlg.lane_mw_labels[lid] = [str(v) for v in chosen]
+                info["ladder_label_choice"] = how
+                info["labels_used"] = [str(v) for v in chosen]
+                info["labels_missing"] = [str(v) for v in labels_ if str(v) not in [str(c_) for c_ in chosen]]
+                info["warning"] = (
+                    "Only %d ladder bands found but the preset has %d values. Labels %s were put on "
+                    "the found bands (%s); %s were not found. Check the labels on the screenshot."
+                    % (len(found), len(labels_), ", ".join(info["labels_used"]), how,
+                       ", ".join(info["labels_missing"]) or "none"))
+                continue
+            try:
+                ref = None
+                full = [r for r in _ladder_refs if len(r) == len(labels_)]
+                if full:
+                    ref = {str(l_).strip(): y_ for l_, y_ in zip(labels_, sorted(full[0]))}
+                chosen, how = GEL.choose_ladder_labels(found, labels_, reference=ref)
+                if not chosen:
+                    continue
+                dlg.lane_mw_labels[lid] = [str(v) for v in chosen]
+                info["ladder_label_choice"] = how
+                info["labels_used"] = [str(v) for v in chosen]
+                info["labels_missing"] = [str(v) for v in labels_ if str(v) not in [str(c_) for c_ in chosen]]
+                info["warning"] = (
+                    "Only %d ladder bands found but the preset has %d values. Labels %s were put on "
+                    "the found bands (%s); %s were not found. Check the labels on the screenshot."
+                    % (len(found), len(labels_), ", ".join(info["labels_used"]), how,
+                       ", ".join(info["labels_missing"]) or "none"))
+            except Exception as e:  # noqa: BLE001
+                info["label_choice_error"] = "%s: %s" % (type(e).__name__, e)
+        # Two ladders on one gel: a ladder that showed more bands than labels takes the bands
+        # that line up with a ladder whose count matched its labels exactly.
+        for lid, found, n_lab, info in _ambiguous_ladders:
+            refs = [r for r in _ladder_refs if len(r) == n_lab]
+            if not refs:
+                continue
+            try:
+                chosen, rms = GEL.choose_ladder_bands_by_reference(found, refs[0])
+                if not chosen:
+                    continue
+                dlg._load_lane_state(lid)
+                current = sorted(int(p) for p in dlg.peaks)
+                info["ladder_band_choice"] = ("bands matching the other ladder on this gel "
+                                              "(rms %.1f px)" % rms)
+                info["warning"] = (
+                    "The ladder lane shows %d bands but the preset has %d values. Labels were put "
+                    "on the %d bands that line up with the other ladder of this gel (rms %.1f px). "
+                    "Check the labels on the screenshot." % (len(found), n_lab, n_lab, rms))
+                if sorted(chosen) != current:
+                    dlg._carry_regions = dlg._snapshot_regions_by_peak()
+                    dlg.peaks = np.array(sorted(chosen), dtype=int)
+                    dlg._recalculate_all_regions()
+                    dlg.regions_are_manual = True
+                    info["removed_as_noise"] = len([p for p in found if p not in chosen])
+                dlg._save_current_lane_state()
+            except Exception as e:  # noqa: BLE001
+                info["cross_ladder_error"] = "%s: %s" % (type(e).__name__, e)
         try:
             if cur is not None:
                 dlg._load_lane_state(cur)
@@ -3456,8 +3806,7 @@ class AIBridge(QObject):
                         and body["width"] * body["height"] < 0.85 * gray.shape[0] * gray.shape[1]):
                     crop_to(body, origin, "kept the gel, removed the empty surround", "body_cropped")
             if not memo.get("straightened") and not labelled:
-                gray = region_now()[0]
-                est = GEL.estimate_rotation(gray)
+                est = GEL.estimate_rotation(self.gui(self._tilt_image, timeout=60))
                 memo["straightened"] = True
                 if abs(est["angle_deg"]) >= 0.5 and est.get("confidence", 1.0) >= 1.3:
                     self._rotate_image("rotate", {"angle_deg": est["angle_deg"]})
@@ -3648,6 +3997,10 @@ class AIBridge(QObject):
                 def step_lanes():
                     try:
                         wz._band_invert = False           # image polarity was fixed above
+                        if a.get("lanes_from_display") is not None:
+                            wz._lanes_from_display = bool(a.get("lanes_from_display"))
+                            self.win.lanes_from_display = wz._lanes_from_display
+                            rep["lanes_from_display"] = wz._lanes_from_display
                         wz._band_height = 0.0
                         if plan:
                             # the AI's crop happens HERE, in the wizard's Step 2
@@ -3709,6 +4062,20 @@ class AIBridge(QObject):
 
                 def step_labels(n):
                     try:
+                        lfd = a.get("ladder_from_display")
+                        if lfd is not None:
+                            self.win.ladder_bands_from_display = bool(lfd)
+                            wz._ladder_from_display = bool(lfd)
+                            rep["ladder_from_display"] = bool(lfd)
+                        rb = a.get("rolling_ball_radius")
+                        if rb is not None and hasattr(wz, "_p2_auto_rb_chk"):
+                            if str(rb).strip().lower() == "auto":
+                                wz._p2_auto_rb_chk.setChecked(True)
+                                rep["rolling_ball"] = "auto"
+                            else:
+                                wz._p2_auto_rb_chk.setChecked(False)
+                                wz._p2_sl_rb.setValue(int(round(float(rb))))
+                                rep["rolling_ball"] = int(round(float(rb)))
                         centres = [(b0 + b1) / 2.0 + reg["x"] for b0, b1 in wz._lane_bounds]
                         # map inspect_gel ladder lanes onto the wizard's lanes by position
                         lad_idx = set()
@@ -4639,7 +5006,8 @@ class AIBridge(QObject):
                     if bad:
                         raise ToolError("include_labels may contain: custom, shapes, lr, top.")
                     ann["include"] = set(inc)
-                    ann["serial"] = getattr(win, "_image_load_serial", 0)   # no question dialog
+                    # no question dialog; labels asked for are brought (as on Place in the app)
+                    ann["serial"] = -1 if inc else getattr(win, "_image_load_serial", 0)
                 win._update_overlay_slider_ranges()
                 x = a.get("x"); y = a.get("y")
                 lx = getattr(win, "image%d_left_slider" % idx).value() if x is None else x
@@ -4647,11 +5015,26 @@ class AIBridge(QObject):
                 win.save_state()
                 setattr(win, "image%d_position" % idx, (int(lx), int(ly)))
                 win._set_layer_position(idx, (lx, ly))
+                try:
+                    win._update_overlay_size_labels()
+                    if win._materialize_layer_annotations(idx):
+                        win.save_state()
+                except Exception:
+                    pass
                 if idx == 1 and getattr(win, "_image1_shadows_master", False):
                     msg = ("Image 1 is a copy of the image that is open now, so it REPLACES it on the "
                            "canvas (the original is not drawn twice). To put two different images "
                            "together: copy_current, then open_image(the other image), then place.")
                 win._update_overlay_size_labels()
+            elif act == "auto_overlap":
+                need_placed()
+                res = win.auto_overlap_layer(idx)
+                self._last_auto_overlap_diag = getattr(win, "_auto_overlap_diag", None)
+                if not res:
+                    raise ToolError("Image %d could not be matched to the image underneath." % idx)
+                msg = "Auto Overlap: %s (Image %d at %.2f%%, turned %.1f°)" % (
+                    res["method"], idx, res["resize_percent"], res.get("rotation_deg", 0.0))
+                self._last_auto_overlap = res
             elif act == "set":
                 need_loaded()
                 win.save_state()
@@ -5018,7 +5401,7 @@ _TAG_TREE = [
     ("Analysis", None, "Smart gel analysis, results, comparisons and reports"),
     ("Smart analysis", "Analysis", "Inspect, fix polarity, label the ladder, analyse the gel, standards"),
     ("Results & reports", "Analysis", "Exported Excel/CSV results, Compare Bands, PDF report"),
-    ("Manual quantification", "Analysis", "Lane regions and densitometry by hand"),
+    ("Manual quantification", "Analysis", "Lane regions and densitometry, set manually"),
     ("Figure", None, "Image, annotations, tables and overlapping images"),
     ("Image", "Figure", "Open, save, export, adjust, crop, pad"),
     ("Annotate", "Figure", "MW markers, text, shapes, tables"),
@@ -5467,7 +5850,7 @@ def install_client_config(path):
             data = json.loads(txt) if txt.strip() else {}
         except Exception as e:
             raise ToolError("%s is not valid JSON (%s). It was left untouched — fix it or add the "
-                            "entry by hand." % (path, e))
+                            "entry manually." % (path, e))
         if not isinstance(data, dict):
             raise ToolError("%s has an unexpected format; left untouched." % path)
         bak = path + ".bak-gel-blot-analyzer"
