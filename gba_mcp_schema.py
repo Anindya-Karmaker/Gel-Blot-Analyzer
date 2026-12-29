@@ -18,7 +18,7 @@ import os
 import re
 
 SERVER_NAME = "gel-blot-analyzer"
-SERVER_VERSION = "9.9.6"          # reported in serverInfo (keep in step with APP_VERSION)
+SERVER_VERSION = "9.9.7"          # reported in serverInfo (keep in step with APP_VERSION)
 SERVER_TITLE = "Gel Blot Analyzer"
 DEFAULT_PORT = 47615
 # Windows Store (MSIX) builds: App Execution Alias declared in the package manifest, so AI apps
@@ -333,6 +333,9 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "image": {"type": "integer", "minimum": 1,
+                          "description": "Several separate images on the canvas (Image 1, 2, 3 ...): which one "
+                                         "to analyze (default: the Adjustment Target, else Image 1)."},
                 "densitometry": {"type": "boolean", "default": True},
                 "ladder_lanes": {"type": "array", "items": {"type": "integer"},
                                  "description": "Ladder lane numbers (inspect_gel numbering). Default: "
@@ -679,7 +682,7 @@ TOOLS = [
     },
     {
         "name": "export_pptx",
-        "description": "Export to an editable PowerPoint (.pptx) file.",
+        "description": "Export to an editable slide file (.pptx).",
         "inputSchema": {"type": "object", "properties": {"path": {"type": "string"},
                                                           "overwrite": {"type": "boolean", "default": False}},
                         "required": ["path"]},
@@ -1066,13 +1069,28 @@ TOOLS = [
                        "opacity_percent, global_mixing_percent, invert), crop (x, y, width, height in "
                        "CANVAS image coordinates; non-destructive), uncrop, flip_horizontal, "
                        "flip_vertical, remove (take off the canvas, keep in the slot), reset (empty the "
-                       "slot), rasterize (merge into one image - optional). For a simple gel + blot "
-                       "figure prefer combine_images.",
+                       "slot), rasterize (merge into one image - optional). More images: add_file (path, "
+                       "placement) adds Image 3, 4 ... as its own layer; slot may be any image on the "
+                       "canvas. target makes the slot the Adjustment Target (adjust_levels / image_operation "
+                       "then act on it). set also takes color (display color: original, a stain such as "
+                       "coomassie / ponceau / silver, or a fluorescence color such as red / green / blue / "
+                       "magenta), black_point, white_point (the image's own units) and gamma. line_up = Line "
+                       "Up by MW Marker of all canvas images (straighten, crop, match_sizes; default all "
+                       "on). For a simple gel + blot figure prefer combine_images; for 3+ images "
+                       "multi_image_overlay.",
         "inputSchema": {"type": "object", "properties": {
-            "action": {"type": "string", "enum": ["status", "copy_current", "load_file", "place", "auto_overlap", "set",
+            "action": {"type": "string", "enum": ["status", "copy_current", "load_file", "add_file", "place",
+                                                  "target", "auto_overlap", "line_up", "set",
                                                   "crop", "uncrop", "flip_horizontal", "flip_vertical",
                                                   "remove", "reset", "rasterize"]},
-            "slot": {"type": "integer", "enum": [1, 2]},
+            "slot": {"type": "integer", "minimum": 1},
+            "placement": {"type": "string", "enum": ["right", "left", "below", "above", "overlap"]},
+            "color": {"type": "string"},
+            "black_point": {"type": "integer", "minimum": 0},
+            "white_point": {"type": "integer", "minimum": 1},
+            "gamma": {"type": "number", "minimum": 0.1, "maximum": 5},
+            "straighten": {"type": "boolean"}, "crop": {"type": "boolean"}, "match_sizes": {"type": "boolean"},
+            "keep_window": {"type": "boolean"},
             "path": {"type": "string"},
             "x": _XY, "y": _XY, "width": _XY, "height": _XY,
             "scale_percent": {"type": "number", "minimum": 1, "maximum": 1000},
@@ -1082,6 +1100,47 @@ TOOLS = [
             "invert": {"type": "boolean"},
             "include_labels": {"type": "array", "items": {"type": "string",
                                                           "enum": ["custom", "shapes", "lr", "top"]}}},
+            "required": ["action"]},
+    },
+    # ------------------------------------------------------------------ multi-image overlay
+    {
+        "name": "multi_image_overlay",
+        "description": "Multi-Image Overlay window: put 3, 4 or more images together (gels, blots, "
+                       "fluorescence channels) and line them up. actions: open (paths; from_canvas=false "
+                       "starts empty instead of with the canvas images), status, add (paths), line_up (Line "
+                       "Up by MW Marker: straighten, crop, match_sizes, default all on: each image is "
+                       "straightened, cropped to its gel, then its MW ladder matched to the Reference's), "
+                       "auto_overlap (lay the images on the Reference), crop_to_gels, fit_all, and per image "
+                       "(index: 1 = the Reference): set (color, opacity_percent, brightness_percent, invert, "
+                       "shown, black_point / white_point as fractions 0..1, gamma, x, y, scale_percent, "
+                       "rotation_deg), straighten, crop (x, y, width, height on the picture), uncrop, "
+                       "make_reference, remove, reset_levels, optimize_levels, rotate_left, rotate_right, "
+                       "flip_horizontal, flip_vertical; undo, redo; open_in_gba (mode separate = each "
+                       "image its own layer in the main window, or merged = one picture; then save_image "
+                       "saves it); close.",
+        "inputSchema": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": [
+                "open", "status", "add", "set", "straighten", "crop", "uncrop", "crop_to_gels", "line_up",
+                "auto_overlap", "make_reference", "remove", "reset_levels", "optimize_levels", "rotate_left",
+                "rotate_right", "flip_horizontal", "flip_vertical", "fit_all", "undo", "redo",
+                "open_in_gba", "close"]},
+            "paths": {"type": "array", "items": {"type": "string"}},
+            "from_canvas": {"type": "boolean", "default": True},
+            "index": {"type": "integer", "minimum": 1},
+            "color": {"type": "string"},
+            "opacity_percent": {"type": "number", "minimum": 0, "maximum": 100},
+            "brightness_percent": {"type": "number", "minimum": 5, "maximum": 400},
+            "invert": {"type": "boolean"}, "shown": {"type": "boolean"},
+            "black_point": {"type": "number", "minimum": 0, "maximum": 1},
+            "white_point": {"type": "number", "minimum": 0, "maximum": 1},
+            "gamma": {"type": "number", "minimum": 0.1, "maximum": 5},
+            "x": {"type": "number"}, "y": {"type": "number"},
+            "width": {"type": "number"}, "height": {"type": "number"},
+            "scale_percent": {"type": "number", "minimum": 1, "maximum": 1000},
+            "rotation_deg": {"type": "number", "minimum": -180, "maximum": 180},
+            "straighten": {"type": "boolean"}, "crop": {"type": "boolean"}, "match_sizes": {"type": "boolean"},
+            "mode": {"type": "string", "enum": ["separate", "merged"]},
+            "path": {"type": "string"}},
             "required": ["action"]},
     },
     # ------------------------------------------------------------------ tables

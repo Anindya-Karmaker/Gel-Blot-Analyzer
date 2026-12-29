@@ -169,6 +169,7 @@ hiddenimports = [
     'gba_mcp_server',
     'gba_mcp_schema',
     'gba_ai_gel',
+    'gba_overlay',
 
     # Matplotlib backend for Qt
     'matplotlib.backends.backend_qtagg',

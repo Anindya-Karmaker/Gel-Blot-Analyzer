@@ -246,7 +246,7 @@ the Auto Analyze wizard, the AI gets its text and buttons and answers it the way
   labels."*
 - *"Draw lane regions for lanes 2–6, run densitometry and give me the % of lane for the main band
   in each lane."*
-- *"Save it as ~/Figures/fig2b.tif and export an editable PowerPoint next to it."*
+- *"Save it as ~/Figures/fig2b.tif and export an editable .pptx slide next to it."*
 
 ---
 

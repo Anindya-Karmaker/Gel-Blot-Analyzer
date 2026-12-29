@@ -86,7 +86,7 @@ else:
 
 # Application metadata used by the splash screen.
 APP_NAME = "Gel Blot Analyzer"
-APP_VERSION = "9.9.6"
+APP_VERSION = "9.9.7"
 APP_DEVELOPER = "Anindya Karmaker"
 
 APP_GLOBAL_WINDOW_HEIGHT = 1000
@@ -438,6 +438,57 @@ def _gba_is_internal_dir(d):
     except Exception:
         pass
     return False
+
+
+def gba_fit_saved_levels(lg, mx):
+    """Saved Levels for an image whose top value is mx (255 or 65535), v9.9.7. A file whose
+    Levels were saved on the 16-bit scale (for example the 16-bit picture it came from) but
+    that is 8-bit now used to get both points clamped to 255 -- black point = white point,
+    a blank picture. Such values are scaled to the 8-bit range instead."""
+    out = dict(lg or {})
+    try:
+        mx = int(mx)
+        bp = float(out.get('black_point', 0)); wp = float(out.get('white_point', mx))
+        if mx <= 255 and max(bp, wp) > 255:
+            bp, wp = bp * 255.0 / 65535.0, wp * 255.0 / 65535.0
+        bp = max(0, min(mx, int(round(bp)))); wp = max(0, min(mx, int(round(wp))))
+        if wp <= bp:
+            if bp >= mx:
+                bp = mx - 1
+            wp = bp + 1
+        out['black_point'], out['white_point'] = bp, wp
+    except Exception:
+        pass
+    return out
+
+
+def gba_release_memory():
+    """Give memory that was freed back to the system (v9.9.7). Large images are released
+    in Python / Qt but the C allocator keeps the pages for reuse, so the app looked as if it
+    still held them (hundreds of MB after closing Multi-Image Overlay or opening another
+    image), which pushed 8 GB machines into swapping. Never raises."""
+    try:
+        import gc
+        gc.collect()
+    except Exception:
+        pass
+    try:
+        import ctypes, ctypes.util
+        if sys.platform == "darwin":
+            libc = ctypes.CDLL(ctypes.util.find_library("c"))
+            libc.malloc_zone_pressure_relief.restype = ctypes.c_size_t
+            libc.malloc_zone_pressure_relief(None, ctypes.c_size_t(0))
+        elif sys.platform.startswith("win"):
+            for crt in ("ucrtbase", "msvcrt"):      # the C runtime Python uses, then the old one
+                try:
+                    getattr(ctypes.cdll, crt)._heapmin()
+                except Exception:
+                    pass
+        else:
+            libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6")
+            libc.malloc_trim(0)
+    except Exception:
+        pass
 
 
 def gba_last_dir():
@@ -1141,6 +1192,13 @@ if __name__ == "__main__":
 
         
         app.setFont(QFont("Segoe UI", 10))
+        # v9.9.7: Qt refuses images over 256 MB by default (a saved picture at 3x, e.g.
+        # 17772 x 3663 RGBA); let it read them itself (true format, no fallback)
+        try:
+            from PySide6.QtGui import QImageReader as _QIR
+            _QIR.setAllocationLimit(4096)
+        except Exception:
+            pass
 
         # --- Load and set application-wide window icon ---
         try:
@@ -11842,6 +11900,29 @@ if __name__ == "__main__":
                 # NOTE: no hspace here — the layout engine owns the spacing.
                 return GridSpec(2, 1, height_ratios=height_ratios, figure=self.fig)
 
+            @staticmethod
+            def _profile_blank_edges(prof):
+                """(i0, i1): the profile without a blank run at either end -- rows where the
+                lane box is past the gel (padding, an empty canvas: the same lowest value
+                throughout). At most a quarter of the lane at each end."""
+                p = np.asarray(prof, dtype=float)
+                n = int(p.size)
+                if n < 8 or not np.isfinite(p).all():
+                    return 0, n
+                mn, mx = float(p.min()), float(p.max())
+                tol = max(1e-9, (mx - mn) * 1e-4)
+                flat = p <= mn + tol
+                if flat.all():
+                    return 0, n
+                i0 = int(np.argmax(~flat))
+                i1 = n - int(np.argmax(~flat[::-1]))
+                lim = n // 4
+                if i0 > lim or i0 < 3:            # a run of a pixel or two is the gel itself
+                    i0 = 0
+                if n - i1 > lim or n - i1 < 3:
+                    i1 = n
+                return i0, max(i1, i0 + 1)
+
             def _fit_profile_ylim(self, profile, max_label_y, label_artists):
                 """Fit the profile axis to the DATA RANGE, not 0..max.
 
@@ -11851,15 +11932,47 @@ if __name__ == "__main__":
                 bottom is the lowest plotted value (profile, baseline, fills) less a small
                 margin, and the top is raised until the tallest band label fits inside."""
                 ax = self.ax
-                prof = np.asarray(profile, dtype=float)
-                prof = prof[np.isfinite(prof)]
+                prof_all = np.asarray(profile, dtype=float)
+                prof = prof_all[np.isfinite(prof_all)]
                 if prof.size == 0:
                     return
-                lo, hi = float(np.min(prof)), float(np.max(prof))
+                n_all = int(prof_all.size)
+                i0, i1 = self._profile_blank_edges(prof_all)
+                blank = i0 > 0 or i1 < n_all
+                if blank:
+                    # the step from the blank strip is smoothed (and the background curve
+                    # follows it down) over a few pixels: leave those out too
+                    m = int(np.ceil(3.0 * float(getattr(self, 'smoothing_sigma', 0) or 0))) + 2
+                    m = max(m, int(0.03 * n_all))
+                    j0 = i0 + m if i0 > 0 else 0
+                    j1 = i1 - m if i1 < n_all else n_all
+                    if j1 - j0 >= max(8, n_all // 4):
+                        i0, i1 = j0, j1
+                core = prof_all[i0:i1]
+                core = core[np.isfinite(core)]
+                if core.size == 0:
+                    core = prof
+                lo, hi = float(np.min(core)), float(np.max(prof))
                 try:
                     dl = ax.dataLim                    # lines + fill_between, not text
-                    if np.isfinite(dl.y0) and np.isfinite(dl.y1) and dl.y1 >= dl.y0:
-                        lo, hi = min(lo, float(dl.y0)), max(hi, float(dl.y1))
+                    if np.isfinite(dl.y1):
+                        hi = max(hi, float(dl.y1))
+                    if not blank and np.isfinite(dl.y0):
+                        lo = min(lo, float(dl.y0))
+                    # with a blank strip at either end (the box reaching past the gel: no
+                    # signal at all) the low end comes from the curves where the lane is on
+                    # the gel, so it does not pull the axis down to zero
+                    for ln in (ax.get_lines() if blank else []):
+                        try:
+                            xd = np.asarray(ln.get_xdata(), dtype=float)
+                            yd = np.asarray(ln.get_ydata(), dtype=float)
+                        except Exception:
+                            continue
+                        if xd.shape != yd.shape or yd.size == 0:
+                            continue
+                        m = np.isfinite(yd) & np.isfinite(xd) & (xd >= i0) & (xd <= i1 - 1)
+                        if m.any():
+                            lo = min(lo, float(yd[m].min()))
                 except Exception:
                     pass
                 if np.isfinite(max_label_y):
@@ -16785,7 +16898,10 @@ if __name__ == "__main__":
                 self._p3_grid.setAlignment(Qt.AlignTop | Qt.AlignLeft)
                 self._p3_grid.addWidget(QLabel("<b>Lane</b>"), 0, 0)
                 self._p3_grid.addWidget(QLabel("<b>MWM Lane</b>"), 0, 1)
-                self._p3_grid.addWidget(QLabel("<b>Top Label</b>"), 0, 2)
+                _sh = QLabel("<b>Sizes on</b>")
+                _sh.setToolTip("Which side of the gel the ladder's band sizes are written on.")
+                self._p3_grid.addWidget(_sh, 0, 2)
+                self._p3_grid.addWidget(QLabel("<b>Top Label</b>"), 0, 3)
                 self._p3_scroll.setWidget(self._p3_inner)
                 lane_layout.addWidget(self._p3_scroll)
                 # Expand the Lane Labels box to fill the page (the Marker Presets group that
@@ -18462,6 +18578,7 @@ if __name__ == "__main__":
 
                 self._lane_label_edits = []
                 self._mwm_checkboxes   = []
+                self._mwm_side_combos  = []
                 n = len(self._lane_bounds)
 
                 # Default labels: seed from the main window's current top labels
@@ -18495,6 +18612,19 @@ if __name__ == "__main__":
                         k = sum(1 for j in range(i + 1) if not default_mwm[j])
                         default_labels.append(f"L{k}")
                 self._p3_orig_labels = list(default_labels)
+                # The lane names are a plain numbering (L1, L2, ... / S1, ... / 1, 2, ...)?
+                # Then ticking or unticking MWM renumbers them, even when they came from
+                # the main window -- a lane that stops being the ladder must not leave
+                # "L1, L1, L2" or a gap behind. Names the user typed are never renumbered.
+                self._p3_seq_prefix = None
+                _num = re.compile(r'^(L|S|Lane\s*|)(\d+)$', re.IGNORECASE)
+                _samp = [default_labels[i] for i in range(n) if not default_mwm[i]]
+                _ms = [_num.match(t.strip()) for t in _samp]
+                if _samp and all(_ms) and len({m.group(1).upper() for m in _ms}) == 1 \
+                        and [int(m.group(2)) for m in _ms] == list(range(1, len(_ms) + 1)):
+                    self._p3_seq_prefix = _ms[0].group(1)
+                elif not _samp:
+                    self._p3_seq_prefix = "L"
 
                 for i in range(n):
                     lbl = QLabel(f"Lane {i + 1}")
@@ -18504,17 +18634,30 @@ if __name__ == "__main__":
                     edt = QLineEdit(default_labels[i])
                     edt.setMinimumWidth(160)
                     edt.setToolTip("Top label displayed above this lane")
+                    edt.textEdited.connect(lambda _t, e=edt: e.setProperty("p3_edited", True))
+                    side = QComboBox()
+                    side.addItem("Left", "left"); side.addItem("Right", "right"); side.addItem("Middle", "middle")
+                    side.setCurrentIndex(side.findData(self._mwm_auto_side(i)))
+                    side.setEnabled(default_mwm[i])
+                    side.setToolTip("Where this ladder's band sizes are written: Left or Right of the image "
+                                    "it is on (preset from the half it is in), or Middle (\"⎯ 250 ⎯\", "
+                                    "between that image and its neighbor; one image: on the ladder). "
+                                    "Sizes on an inner edge or in the middle are custom markers you can "
+                                    "move and resize.")
+                    side.activated.connect(lambda _x, idx=i: self._on_p3_side_chosen(idx))
                     chk.toggled.connect(lambda checked, e=edt, idx=i:
                                         self._on_p3_mwm_check(checked, e, idx))
                     self._p3_grid.addWidget(lbl, i + 1, 0, Qt.AlignVCenter)
                     self._p3_grid.addWidget(chk, i + 1, 1, Qt.AlignVCenter)
-                    self._p3_grid.addWidget(edt, i + 1, 2, Qt.AlignVCenter)
+                    self._p3_grid.addWidget(side, i + 1, 2, Qt.AlignVCenter)
+                    self._p3_grid.addWidget(edt, i + 1, 3, Qt.AlignVCenter)
                     # Never let a row be squeezed below its text box (that is what made the
                     # boxes overlap); the scroll area scrolls instead.
                     self._p3_grid.setRowMinimumHeight(
                         i + 1, max(edt.sizeHint().height(), chk.sizeHint().height()) + 2)
                     self._lane_label_edits.append(edt)
                     self._mwm_checkboxes.append(chk)
+                    self._mwm_side_combos.append(side)
 
                 self._p3_inner.adjustSize()
                 self._update_mwm_preset_note()
@@ -18529,7 +18672,15 @@ if __name__ == "__main__":
                     # Unticking gives the lane back the name it had (a user label stays
                     # the user's); a lane that was a ladder gets the next free L number below.
                     edit_widget.setText("" if prev.upper() in _mwm_like else prev)
-                if getattr(self, '_p3_user_labels', False):
+                if lane_idx < len(getattr(self, '_mwm_side_combos', [])):
+                    sc = self._mwm_side_combos[lane_idx]
+                    sc.setEnabled(bool(checked))
+                    if checked:
+                        sc.setCurrentIndex(sc.findData(self._mwm_auto_side(lane_idx)))
+                _pre = getattr(self, '_p3_seq_prefix', None)
+                if getattr(self, '_p3_user_labels', False) and _pre is not None:
+                    self._p3_renumber_lanes(prefix=_pre)        # a plain numbering stays one
+                elif getattr(self, '_p3_user_labels', False):
                     # User labels: never renumber them; only fill a lane left without a name.
                     if not checked and not edit_widget.text().strip():
                         k = sum(1 for j in range(lane_idx + 1)
@@ -18539,18 +18690,105 @@ if __name__ == "__main__":
                     self._p3_renumber_lanes()
                 self._update_mwm_preset_note()
 
-            def _p3_renumber_lanes(self, force=False):
-                """Number the non-MWM lanes L1, L2, ... without gaps. Without `force` only
-                generic names (L#, S#, a number, MWM or empty) are renumbered."""
+            def _p3_renumber_lanes(self, force=False, prefix="L"):
+                """Number the non-MWM lanes L1, L2, ... (or `prefix`1, ...) without gaps.
+                Without `force` only generic names (L#, S#, a number, MWM or empty) that the
+                user has not typed in this window are renumbered."""
                 _generic = re.compile(r'^(?:[SL]|LANE\s*)?\d+$|^(?:MWM|M|MARKER|LADDER|STD)?$', re.IGNORECASE)
+                prefix = "L" if force or prefix is None else prefix
                 k = 0
                 for j, edt in enumerate(self._lane_label_edits):
                     if j < len(self._mwm_checkboxes) and self._mwm_checkboxes[j].isChecked():
                         edt.setText("MWM")
                         continue
                     k += 1
-                    if force or _generic.match(edt.text().strip()):
-                        edt.setText(f"L{k}")
+                    if force or (_generic.match(edt.text().strip()) and not edt.property("p3_edited")):
+                        edt.setText(f"{prefix}{k}")
+                        edt.setProperty("p3_edited", False)
+
+            def _mwm_auto_side(self, i):
+                """Default side for a ladder in lane i: the half of the gel it is in; with several
+                images (v9.9.7), the half of its own image."""
+                try:
+                    x0, x1 = self._lane_bounds[i]
+                    rg = getattr(self, 'gel_region_def', None)
+                    if (not self.is_quad_warp) and isinstance(rg, (tuple, list)) and len(rg) == 4:
+                        _yc = None
+                        try:
+                            # where the lane's bands are (images can be one below the other)
+                            g = np.asarray(self._gel_arr, dtype=float)
+                            g = g.mean(axis=2) if g.ndim == 3 else g
+                            strip = g[:, max(0, int(x0)):max(int(x0) + 1, int(x1))].mean(axis=1)
+                            w = np.abs(strip - np.median(strip))
+                            if w.sum() > 0:
+                                _yc = float(rg[1]) + float((w * np.arange(len(w))).sum() / w.sum())
+                        except Exception:
+                            _yc = None
+                        sd = self.parent_app._mw_auto_side_for_x(float(rg[0]) + (x0 + x1) / 2.0, _yc)
+                        if sd in ('left', 'right'):
+                            return sd
+                    return 'right' if (x0 + x1) / 2.0 >= self._gel_arr.shape[1] / 2.0 else 'left'
+                except Exception:
+                    return 'left'
+
+            def _mwm_marker_lanes(self, indices):
+                """The ladder lanes in the order they are tried for the MW markers: the
+                left-side ladders from the leftmost one, then the right-side ladders from the
+                rightmost one. With several gels side by side (each with its own ladders) the
+                left markers come from the outermost ladder on the left and the right markers
+                from the outermost ladder on the right -- not from a ladder in the middle."""
+                def cx(i):
+                    try:
+                        x0, x1 = self._lane_bounds[i]
+                        return (float(x0) + float(x1)) / 2.0
+                    except Exception:
+                        return 0.0
+                idx = [i for i in (indices or []) if 0 <= i < len(self._lane_bounds)]
+                left = sorted([i for i in idx if self._mwm_side(i) == 'left'], key=cx)
+                right = sorted([i for i in idx if self._mwm_side(i) == 'right'], key=cx, reverse=True)
+                mid = sorted([i for i in idx if self._mwm_side(i) not in ('left', 'right')], key=cx)
+                return left + right + mid
+
+            def _mwm_side(self, i):
+                """Side ('left' / 'right') for ladder lane i: the Sizes on choice of Step 4."""
+                cs = getattr(self, '_mwm_side_combos', None) or []
+                if i < len(cs):
+                    try:
+                        d = cs[i].currentData()
+                        if d in ('left', 'right', 'middle'):
+                            return d
+                    except RuntimeError:
+                        pass
+                return self._mwm_auto_side(i)
+
+            def _p3_resolve_sides(self, keep=None):
+                """Two ladders and the user picks a side for one (`keep`): if the other one points
+                to the same side it moves to the free side. Without a choice by the user the
+                sides stay as the lanes' halves give them (two ladders in one half: the first
+                one's sizes are used, as always)."""
+                idx = [i for i, c in enumerate(self._mwm_checkboxes) if c.isChecked()]
+                if len(idx) != 2:
+                    return
+                a, b = idx
+                if self._mwm_side(a) != self._mwm_side(b) or self._mwm_side(a) == 'middle':
+                    return
+                try:
+                    if self.parent_app._mw_image_spans():
+                        return      # several images: each ladder has its own image's sides
+                except Exception:
+                    pass
+                if keep is None:                       # by position: leftmost ladder = left
+                    pair = ((a, 'left'), (b, 'right'))
+                else:
+                    other = b if keep == a else a
+                    pair = ((other, 'right' if self._mwm_side(keep) == 'left' else 'left'),)
+                for i, sd in pair:
+                    c = self._mwm_side_combos[i]
+                    c.blockSignals(True); c.setCurrentIndex(c.findData(sd)); c.blockSignals(False)
+
+            def _on_p3_side_chosen(self, idx):
+                self._p3_resolve_sides(keep=idx)
+                self._update_mwm_preset_note()
 
             def _p3_reset_labels(self):
                 """Reset Labels: lanes back to MWM / L1, L2, ... (the MWM ticks are kept) and the
@@ -19201,7 +19439,42 @@ if __name__ == "__main__":
                 gy_eff = 0
                 gh = int(self._gel_arr.shape[0])
 
+                # v9.9.7: with placed images (Image 1, 2, 3 ...) still live and a plain cut of
+                # the canvas (rectangle, no turn / skew / outline), the images are NOT baked
+                # into one picture: the main image is cut to the region and every image moves
+                # with it, so each stays its own image (contrast, Move / Resize, Transform),
+                # exactly as before the analysis. The analysis reads the same composite.
+                self._kept_layers_live = False
                 try:
+                    _rg0 = self.gel_region_def
+                    _is_rect0 = ((not self.is_quad_warp) and isinstance(_rg0, (tuple, list)) and len(_rg0) == 4)
+                    _plain_cut = (
+                        _is_rect0
+                        and abs(float(getattr(self, '_rotation_angle', 0.0))) < 1e-6
+                        and abs(float(getattr(self, '_global_skew', 0.0))) < 1e-6
+                        and all(abs(self._eff_lane_skew(i)[0]) < 1e-6 and abs(self._eff_lane_skew(i)[1]) < 1e-6
+                                and not self._lane_has_outline(i) for i in range(len(self._lane_bounds)))
+                        and int(self._gel_arr.shape[0]) == int(round(float(_rg0[3])))
+                        and int(self._gel_arr.shape[1]) == int(round(float(_rg0[2]))))
+                    _keep_live = bool(_plain_cut and app._overlay_layers_live())
+                except Exception:
+                    log_traceback(); _keep_live = False
+
+                try:
+                    if _keep_live:
+                        _rx, _ry = int(round(float(_rg0[0]))), int(round(float(_rg0[1])))
+                        _inv0 = bool(app.main_image_is_inverted)
+                        _cut = app.image_master.copy(_rx, _ry, int(W), int(H))
+                        if _cut.isNull():
+                            raise ValueError("region cut failed")
+                        app._finalize_permanent_transformation(_cut)
+                        app.main_image_is_inverted = _inv0      # the main image keeps its settings
+                        app._shift_overlay_positions(-_rx, -_ry)
+                        app._update_overlay_slider_ranges()
+                        app._overlay_content_cache = {}
+                        app.apply_all_adjustments()
+                        self._kept_layers_live = True
+                        raise StopIteration                     # done: skip the bake below
                     final_arr = self._gel_arr
                     color_out = getattr(self, '_gel_color', None)
                     if (color_out is not None and color_out.ndim == 3
@@ -19252,6 +19525,8 @@ if __name__ == "__main__":
                                 app._restore_display_adjustments(_keep_display)
                             except Exception:
                                 log_traceback()
+                except StopIteration:
+                    pass
                 except Exception:
                     log_traceback()
 
@@ -19369,8 +19644,10 @@ if __name__ == "__main__":
                 except Exception:
                     log_traceback()
 
-                # Keep the committed gel non-inverted (it is already WYSIWYG).
-                app.main_image_is_inverted = False
+                # Keep the committed gel non-inverted (it is already WYSIWYG) -- unless the
+                # images stayed live: then the main image keeps its own Invert.
+                if not getattr(self, '_kept_layers_live', False):
+                    app.main_image_is_inverted = False
 
                 # gx_eff / gy_eff were set to 0 in Step 0 (the committed gel image
                 # is the coordinate origin). crop_offset_x/y now carry only the
@@ -19462,21 +19739,76 @@ if __name__ == "__main__":
                         W_gel = self._gel_arr.shape[1]
                         _left_done = False
                         _right_done = False
-                        for mwm_idx in mwm_indices:
+                        _extra = []; _extra_keys = set()
+                        self._saved_mw_main = {}
+                        self._saved_mw_image = {}
+                        try:
+                            app._clear_auto_mw_side_markers()
+                        except Exception:
+                            log_traceback()
+                        for mwm_idx in self._mwm_marker_lanes(mwm_indices):
                             if mwm_idx >= len(self._lane_bounds):
                                 continue
                             lx0_mwm, lx1_mwm = self._lane_bounds[mwm_idx]
-                            lane_cx = (lx0_mwm + lx1_mwm) / 2.0
-                            on_right = lane_cx >= W_gel / 2.0
+                            # Band Y positions (gel-array coords → padded image coords)
+                            lid = mwm_idx + 1
+                            mwm_bands = multi_details.get(lid, [])
+                            if not mwm_bands:
+                                try:
+                                    mwm_bands = self._headless_densitometry(
+                                        lx0_mwm, lx1_mwm, settings, lane_idx=mwm_idx) or []
+                                except Exception:
+                                    mwm_bands = []
+                            _ys = []
+                            for band_idx, band in enumerate(mwm_bands):
+                                y_in_image = float(
+                                    gy_eff + band.get('y_in_gel', band['y_coord_in_lane_image'])
+                                    - crop_offset_y)
+                                label = (str(preset_vals[band_idx])
+                                         if band_idx < len(preset_vals) else "")
+                                _ys.append((y_in_image, label))
+                            # v9.9.7: Left / Right of the ladder's own image, or Middle. The
+                            # image is the one its bands are on (x and y: images can be one
+                            # below the other, and a lane can reach over both)
+                            _ycen = (float(np.median([v for v, _l in _ys])) if _ys else
+                                     float(gy_eff + self._gel_arr.shape[0] / 2.0 - crop_offset_y))
+                            _tg = app._mw_side_target(self._mwm_side(mwm_idx), float(
+                                gx_eff + (lx0_mwm + lx1_mwm) / 2.0 - crop_offset_x), _ycen)
+                            # each gel its own ladder: an image with its own preset keeps it
+                            _own = None
+                            try:
+                                _sp = app._mw_image_spans()
+                                if _sp:
+                                    _li = _sp[app._mw_span_index(_sp, float(
+                                        gx_eff + (lx0_mwm + lx1_mwm) / 2.0 - crop_offset_x), _ycen)][1]
+                                    _own = app._mw_values_for_image(_li, self._mwm_side(mwm_idx))
+                                    self._saved_mw_image[mwm_idx] = int(_li)
+                            except Exception:
+                                _own = None
+                            if _own:
+                                _ys = [(yv, (_own[r] if r < len(_own) else "")) for r, (yv, _l) in enumerate(_ys)]
+                            else:
+                                app._note_image_preset(float(gx_eff + (lx0_mwm + lx1_mwm) / 2.0 - crop_offset_x), _ycen,
+                                                       self._mwm_side(mwm_idx))
+                            on_right = _tg == 'right'
 
-                            if on_right:
+                            if isinstance(_tg, dict):
+                                _k = app._mw_side_key(_tg)
+                                if _k in _extra_keys:
+                                    continue
+                                _extra_keys.add(_k)
+                                target = []
+                                _extra.append((_tg, target, mwm_idx))
+                            elif on_right:
                                 if _right_done:
                                     continue
                                 _right_done = True
+                                self._saved_mw_main[mwm_idx] = 'right'
                                 app.right_markers.clear()
                                 app.current_right_marker_index = 0
                                 target = app.right_markers
-                                _, rb = app._find_image_content_borders()
+                                _, rb = app._find_image_content_borders(region_x=(
+                                    float(gx_eff + lx0_mwm - crop_offset_x), float(gx_eff + lx1_mwm - crop_offset_x)))
                                 if rb is not None:
                                     x_pos = float(rb + 1)
                                 else:
@@ -19491,10 +19823,12 @@ if __name__ == "__main__":
                                 if _left_done:
                                     continue
                                 _left_done = True
+                                self._saved_mw_main[mwm_idx] = 'left'
                                 app.left_markers.clear()
                                 app.current_left_marker_index = 0
                                 target = app.left_markers
-                                lb, _ = app._find_image_content_borders()
+                                lb, _ = app._find_image_content_borders(region_x=(
+                                    float(gx_eff + lx0_mwm - crop_offset_x), float(gx_eff + lx1_mwm - crop_offset_x)))
                                 if lb is not None:
                                     x_pos = float(lb)
                                 else:
@@ -19506,24 +19840,10 @@ if __name__ == "__main__":
                                     app.left_padding_slider.setValue(int(x_pos))
                                     app.left_padding_slider.blockSignals(False)
 
-                            # Band Y positions (gel-array coords → padded image coords)
-                            lid = mwm_idx + 1
-                            mwm_bands = multi_details.get(lid, [])
-                            if not mwm_bands:
-                                try:
-                                    mwm_bands = self._headless_densitometry(
-                                        lx0_mwm, lx1_mwm, settings, lane_idx=mwm_idx) or []
-                                except Exception:
-                                    mwm_bands = []
-                            for band_idx, band in enumerate(mwm_bands):
-                                y_in_image = float(
-                                    gy_eff + band.get('y_in_gel', band['y_coord_in_lane_image'])
-                                    - crop_offset_y)
-                                label = (str(preset_vals[band_idx])
-                                         if band_idx < len(preset_vals) else "")
-                                target.append((y_in_image, label))
-                            if _left_done and _right_done:
-                                break
+                            target.extend(_ys)
+                        for _tg, _lst, _mi in _extra:
+                            app._add_mw_side_markers(_tg, _lst)
+                        self._saved_mw_extra = [(_tg, _mi) for _tg, _lst, _mi in _extra]
                     except Exception:
                         log_traceback()
 
@@ -19632,6 +19952,12 @@ if __name__ == "__main__":
                             # the picker opens on the ladder the app is actually using.
                             if i in mwm_indices:
                                 _mv, _mh, _mp = app._mwm_seed_for_dialog()
+                                # v9.9.7: a gel with its own preset opens on that ladder
+                                _li = (getattr(self, '_saved_mw_image', None) or {}).get(i)
+                                _sd = self._mwm_side(i)
+                                _ownv = app._mw_values_for_image(_li, _sd) if _li else None
+                                if _ownv:
+                                    _mv, _mh, _mp = list(_ownv), [], app._mw_preset_name(_li, _sd)
                                 if _mv:
                                     _lane['is_mwm'] = True
                                     _lane['mw_labels'] = _mv
@@ -19737,7 +20063,7 @@ if __name__ == "__main__":
                                     _midx = getattr(self, '_saved_mwm_indices', [])
                                     _Wg   = self._gel_arr.shape[1]
                                     _ld = False; _rd = False
-                                    for _mi in _midx:
+                                    for _mi in self._mwm_marker_lanes(_midx):
                                         if _mi >= len(self._lane_bounds):
                                             continue
                                         _lid = _mi + 1
@@ -19745,7 +20071,23 @@ if __name__ == "__main__":
                                         if not _bands:
                                             continue
                                         _lx0, _lx1 = self._lane_bounds[_mi]
-                                        _right = (_lx0 + _lx1) / 2.0 >= _Wg / 2.0
+                                        # v9.9.7: the sizes go where Step 3 put them: the main
+                                        # Left / Right markers, or custom markers (inner edge,
+                                        # middle)
+                                        _xtra = {int(_m): _t for _t, _m in (getattr(self, '_saved_mw_extra', None) or [])}
+                                        _mainm = getattr(self, '_saved_mw_main', None)
+                                        if _mi in _xtra:
+                                            _pvs = app._store_mwm_state_from_dialog(dlg, _lid, (getattr(self, '_saved_mw_image', None) or {}).get(_mi), self._mwm_side(_mi))
+                                            _rm = self._lane_row_maps.get(_lid)
+                                            app._add_mw_side_markers(_xtra[_mi], [
+                                                (float(_gy + self._strip_row_to_gel(_rm, _b['y_coord_in_lane_image']) - _cy),
+                                                 str(_pvs[_bi]) if _bi < len(_pvs) else "")
+                                                for _bi, _b in enumerate(_bands)])
+                                            continue
+                                        if _mainm is not None and _mi not in _mainm:
+                                            continue
+                                        _right = (_mainm[_mi] == 'right') if _mainm is not None \
+                                            else self._mwm_side(_mi) == 'right'
                                         if _right:
                                             if _rd: continue
                                             _rd = True; _tgt = app.right_markers
@@ -19757,15 +20099,13 @@ if __name__ == "__main__":
                                         # band they un-ticked left blank (renders nothing).
                                         # Reading app.marker_values here instead is what made
                                         # the wizard fall back to the default ladder.
-                                        _pvs = app._store_mwm_state_from_dialog(dlg, _lid)
+                                        _pvs = app._store_mwm_state_from_dialog(dlg, _lid, (getattr(self, '_saved_mw_image', None) or {}).get(_mi), self._mwm_side(_mi))
                                         _tgt.clear()
                                         _rm = self._lane_row_maps.get(_lid)
                                         for _bi, _b in enumerate(_bands):
                                             _y = float(_gy + self._strip_row_to_gel(
                                                 _rm, _b['y_coord_in_lane_image']) - _cy)
                                             _tgt.append((_y, str(_pvs[_bi]) if _bi < len(_pvs) else ""))
-                                        if _ld and _rd:
-                                            break
                                     app.update_live_view()
                                 except Exception:
                                     log_traceback()
@@ -19796,6 +20136,11 @@ if __name__ == "__main__":
                             lbl = (lane_labels[_mi] if _mi < len(lane_labels)
                                    else f"MWM Lane {_mi + 1}")
                             _mv, _mh, _mp = app._mwm_seed_for_dialog()
+                            _li = (getattr(self, '_saved_mw_image', None) or {}).get(_mi)
+                            _sd = self._mwm_side(_mi)
+                            _ownv = app._mw_values_for_image(_li, _sd) if _li else None
+                            if _ownv:
+                                _mv, _mh, _mp = list(_ownv), [], app._mw_preset_name(_li, _sd)
                             mwm_lane_dicts.append({'pil': self._lane_pil_native(lane_np),
                                                    'id': _mi + 1, 'label': lbl,
                                                    'is_mwm': True, 'mw_labels': _mv,
@@ -19820,7 +20165,7 @@ if __name__ == "__main__":
                                     _midx = getattr(self, '_saved_mwm_indices', [])
                                     _Wg   = self._gel_arr.shape[1]
                                     _ld = False; _rd = False
-                                    for _mi in _midx:
+                                    for _mi in self._mwm_marker_lanes(_midx):
                                         if _mi >= len(self._lane_bounds):
                                             continue
                                         _lid = _mi + 1
@@ -19828,7 +20173,23 @@ if __name__ == "__main__":
                                         if not _bands:
                                             continue
                                         _lx0, _lx1 = self._lane_bounds[_mi]
-                                        _right = (_lx0 + _lx1) / 2.0 >= _Wg / 2.0
+                                        # v9.9.7: the sizes go where Step 3 put them: the main
+                                        # Left / Right markers, or custom markers (inner edge,
+                                        # middle)
+                                        _xtra = {int(_m): _t for _t, _m in (getattr(self, '_saved_mw_extra', None) or [])}
+                                        _mainm = getattr(self, '_saved_mw_main', None)
+                                        if _mi in _xtra:
+                                            _pvs = app._store_mwm_state_from_dialog(dlg, _lid, (getattr(self, '_saved_mw_image', None) or {}).get(_mi), self._mwm_side(_mi))
+                                            _rm = self._lane_row_maps.get(_lid)
+                                            app._add_mw_side_markers(_xtra[_mi], [
+                                                (float(_gy + self._strip_row_to_gel(_rm, _b['y_coord_in_lane_image']) - _cy),
+                                                 str(_pvs[_bi]) if _bi < len(_pvs) else "")
+                                                for _bi, _b in enumerate(_bands)])
+                                            continue
+                                        if _mainm is not None and _mi not in _mainm:
+                                            continue
+                                        _right = (_mainm[_mi] == 'right') if _mainm is not None \
+                                            else self._mwm_side(_mi) == 'right'
                                         if _right:
                                             if _rd: continue
                                             _rd = True; _tgt = app.right_markers
@@ -19840,15 +20201,13 @@ if __name__ == "__main__":
                                         # band they un-ticked left blank (renders nothing).
                                         # Reading app.marker_values here instead is what made
                                         # the wizard fall back to the default ladder.
-                                        _pvs = app._store_mwm_state_from_dialog(dlg, _lid)
+                                        _pvs = app._store_mwm_state_from_dialog(dlg, _lid, (getattr(self, '_saved_mw_image', None) or {}).get(_mi), self._mwm_side(_mi))
                                         _tgt.clear()
                                         _rm = self._lane_row_maps.get(_lid)
                                         for _bi, _b in enumerate(_bands):
                                             _y = float(_gy + self._strip_row_to_gel(
                                                 _rm, _b['y_coord_in_lane_image']) - _cy)
                                             _tgt.append((_y, str(_pvs[_bi]) if _bi < len(_pvs) else ""))
-                                        if _ld and _rd:
-                                            break
                                     app.update_live_view()
                                 except Exception:
                                     log_traceback()
@@ -20315,7 +20674,7 @@ if __name__ == "__main__":
                 self.font_box.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
                 self.font_box.setMinimumContentsLength(10)
                 self.font_box.setToolTip("Font family of every cell.")
-                self.size_spin = QSpinBox(); self.size_spin.setRange(1, 150); self.size_spin.setValue(int(st.get('font_size', 12)))
+                self.size_spin = QSpinBox(); self.size_spin.setRange(1, 500); self.size_spin.setValue(int(st.get('font_size', 12)))
                 self.size_spin.setToolTip("Font size in points — the same scale as custom markers.")
                 self.text_color_btn, self._get_text_color = app._color_button(
                     self, QColor(st.get('text_color', '#000000')), "Table Text Color",
@@ -21056,6 +21415,3686 @@ if __name__ == "__main__":
                 finally:
                     p.end()
 
+        from PySide6.QtWidgets import (QGraphicsView as _MioGV, QGraphicsScene as _MioGS,
+                                       QGraphicsItem as _MioGI)
+        import threading as _mio_threading
+
+
+        def _mio_qtransform(M):
+            """3x3 numpy matrix (image px -> world px) as a QTransform."""
+            return QTransform(float(M[0, 0]), float(M[1, 0]), float(M[0, 1]), float(M[1, 1]),
+                              float(M[0, 2]), float(M[1, 2]))
+
+
+        class _MioItem(_MioGI):
+            """One image of the Multi-Image Overlay on the canvas. Its local coordinates are the
+            image's own pixels; the item transform is the image's matrix, so moving, resizing and
+            turning only change a transform (no pixels are re-sampled while dragging)."""
+
+            def __init__(self, dlg, row):
+                super().__init__()
+                self.dlg = dlg
+                self.row = row
+
+            def boundingRect(self):
+                H, W = self.row["shape"]
+                if self.dlg._crop_edit is self.row:
+                    return QRectF(0.0, 0.0, float(W), float(H))
+                x0, y0, x1, y1 = self.row.get("crop") or (0.0, 0.0, float(W), float(H))
+                return QRectF(x0, y0, x1 - x0, y1 - y0)
+
+            def paint(self, p, _opt, _w=None):
+                pm = self.dlg._pixmap(self.row)
+                if pm is None or pm.isNull():
+                    return
+                H, W = self.row["shape"]
+                kx, ky = pm.width() / float(W), pm.height() / float(H)
+                p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+                p.setCompositionMode(self.dlg._composition())
+                c = self.row.get("crop") or (0.0, 0.0, float(W), float(H))
+                cr = QRectF(c[0], c[1], c[2] - c[0], c[3] - c[1])
+                src = lambda r: QRectF(r.x() * kx, r.y() * ky, r.width() * kx, r.height() * ky)
+                if self.dlg._crop_edit is self.row:
+                    full = QRectF(0.0, 0.0, float(W), float(H))
+                    p.setOpacity(0.3)
+                    p.drawPixmap(full, pm, src(full))
+                    p.setOpacity(1.0)
+                p.drawPixmap(cr, pm, src(cr))
+
+
+        class _MioHistogram(QWidget):
+            """Levels histogram of the selected Multi-Image Overlay image (as shown: after
+            Invert), with its black and white points; like the main window's."""
+            def __init__(self, parent=None):
+                super().__init__(parent)
+                self.setMinimumHeight(56)
+                self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+                self._h = None
+                self._bw = (0.0, 1.0)
+
+            def sizeHint(self):
+                return QSize(240, 64)
+
+            def set_data(self, hist, black, white):
+                self._h = None if hist is None else np.asarray(hist, np.float32)
+                self._bw = (float(black), float(white))
+                self.update()
+
+            def paintEvent(self, _e):
+                try:
+                    p = QPainter(self)
+                    r = self.rect().adjusted(1, 1, -1, -1)
+                    dark = _app_is_dark()
+                    p.fillRect(r, QColor("#2D2D30" if dark else "#FFFFFF"))
+                    p.setPen(QColor("#505055" if dark else "#D0D5DB")); p.drawRect(r)
+                    h = self._h
+                    if h is not None and h.size and float(h.max()) > 0:
+                        v = np.sqrt(h / float(h.max()))            # faint tails stay visible
+                        n = v.size
+                        poly = QPolygonF([QPointF(r.left(), r.bottom())] + [
+                            QPointF(r.left() + r.width() * i / (n - 1), r.bottom() - r.height() * float(v[i]))
+                            for i in range(n)] + [QPointF(r.right(), r.bottom())])
+                        p.setPen(Qt.NoPen); p.setBrush(QColor("#9AA4B2" if dark else "#7A8696"))
+                        p.drawPolygon(poly)
+                    for x, col in ((self._bw[0], "#1E66F5"), (self._bw[1], "#E64553")):
+                        xx = r.left() + r.width() * min(1.0, max(0.0, x))
+                        p.setPen(QPen(QColor(col), 2)); p.drawLine(QPointF(xx, r.top()), QPointF(xx, r.bottom()))
+                    p.end()
+                except Exception:
+                    pass
+
+
+        class _MioView(_MioGV):
+            """Canvas of the Multi-Image Overlay: drag an image to move it (it snaps to the edges and
+            centers of the others), drag a corner to resize it, the round handle to turn it;
+            double-click an image to crop it by dragging its edges, double-click the background to
+            crop the whole picture. Wheel / pinch zooms, dragging the background pans."""
+
+            HANDLE = 6.0          # handle half-size, screen px
+            GRAB = 9.0            # grab distance, screen px
+            ROT_OFF = 26.0        # rotation handle distance above the top edge, screen px
+
+            def __init__(self, dlg):
+                self._scene = _MioGS()
+                super().__init__(self._scene)
+                self.dlg = dlg
+                self._scene.setSceneRect(-1.0e6, -1.0e6, 2.0e6, 2.0e6)
+                self.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+                self.setViewportUpdateMode(_MioGV.FullViewportUpdate)
+                self.setTransformationAnchor(_MioGV.NoAnchor)
+                self.setResizeAnchor(_MioGV.AnchorViewCenter)
+                self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+                self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+                self.setFrameShape(QFrame.NoFrame)
+                self.setMouseTracking(True)
+                self.setFocusPolicy(Qt.StrongFocus)
+                self.setMinimumSize(420, 320)
+                self.setAcceptDrops(False)        # file drops go to the window
+                self.viewport().setAcceptDrops(False)
+                self._op = None
+                self._guides = []
+                self._space = False
+
+            # ------------------------------------------------------------ view
+            def scale_now(self):
+                return float(self.transform().m11()) or 1.0
+
+            def fit(self):
+                F = self.dlg._frame()
+                if F is None:
+                    return
+                r = QRectF(F[0], F[1], F[2] - F[0], F[3] - F[1])
+                m = 0.04 * max(r.width(), r.height())
+                self.fitInView(r.adjusted(-m, -m, m, m), Qt.KeepAspectRatio)
+                self.dlg._zoom_changed()
+
+            def zoom_by(self, f, anchor=None):
+                s = self.scale_now()
+                f = max(0.02 / s, min(64.0 / s, f))
+                if anchor is None:
+                    anchor = QPointF(self.viewport().width() / 2.0, self.viewport().height() / 2.0)
+                before = self.mapToScene(anchor.toPoint())
+                self.scale(f, f)
+                after = self.mapToScene(anchor.toPoint())
+                d = after - before
+                self.translate(d.x(), d.y())
+                self.dlg._zoom_changed()
+
+            def pan_by(self, dx, dy):
+                s = self.scale_now()
+                self.translate(dx / s, dy / s)
+
+            # ------------------------------------------------------------ painting
+            def drawBackground(self, p, rect):
+                p.fillRect(rect, QColor(92, 92, 96))
+                F = self.dlg._frame()
+                if F is None:
+                    return
+                r = QRectF(F[0], F[1], F[2] - F[0], F[3] - F[1])
+                s = self.scale_now()
+                sh = r.translated(4.0 / s, 4.0 / s)
+                p.fillRect(sh, QColor(0, 0, 0, 70))
+                p.fillRect(r, self.dlg._bg_qcolor())
+
+            def drawForeground(self, p, rect):
+                d = self.dlg
+                F = d._frame()
+                s = self.scale_now()
+                p.setRenderHint(QPainter.Antialiasing, True)
+                if F is not None:
+                    fr = QRectF(F[0], F[1], F[2] - F[0], F[3] - F[1])
+                    if d.master.get("crop") is not None:
+                        # parts of the images outside the picture: dimmed
+                        path = QPainterPath(); path.addRect(rect)
+                        inner = QPainterPath(); inner.addRect(fr)
+                        p.fillPath(path.subtracted(inner), QColor(92, 92, 96, 190))
+                    p.setPen(QPen(QColor(255, 255, 255, 90), 1.0 / s))
+                    p.setBrush(Qt.NoBrush)
+                    p.drawRect(fr)
+                for (a, b) in self._guides:
+                    p.setPen(QPen(QColor(255, 0, 170), 1.2 / s, Qt.DashLine))
+                    p.drawLine(QPointF(*a), QPointF(*b))
+                hs = self.HANDLE / s
+                if d._master_edit and F is not None:
+                    p.setPen(QPen(QColor(0, 170, 255), 2.0 / s))
+                    p.setBrush(Qt.NoBrush)
+                    p.drawRect(QRectF(F[0], F[1], F[2] - F[0], F[3] - F[1]))
+                    for _k, q in self._frame_handles():
+                        self._draw_handle(p, q, hs, QColor(0, 170, 255))
+                    return
+                i = d.sel
+                if i is None or i >= len(d.rows):
+                    return
+                row = d.rows[i]
+                if not row["show"]:
+                    return
+                poly = [d._to_world(row, q) for q in d._crop_corners(row)]
+                col = QColor(255, 196, 0) if d._crop_edit is row else QColor(0, 170, 255)
+                p.setPen(QPen(col, 2.0 / s))
+                p.setBrush(Qt.NoBrush)
+                p.drawPolygon(QPolygonF([QPointF(*q) for q in poly]))
+                if d._crop_edit is row:
+                    for _k, q in self._crop_handles(row):
+                        self._draw_handle(p, q, hs, col, bar=True)
+                    return
+                for _k, q in self._corner_handles(row):
+                    self._draw_handle(p, q, hs, col)
+                top, rot = self._rotation_handle(row)
+                p.setPen(QPen(col, 1.5 / s))
+                p.drawLine(QPointF(*top), QPointF(*rot))
+                p.setBrush(QColor(255, 255, 255))
+                p.drawEllipse(QPointF(*rot), hs * 1.1, hs * 1.1)
+
+            @staticmethod
+            def _draw_handle(p, q, hs, col, bar=False):
+                p.setPen(QPen(col, hs / 3.0))
+                p.setBrush(QColor(255, 255, 255))
+                p.drawRect(QRectF(q[0] - hs, q[1] - hs, 2 * hs, 2 * hs))
+
+            # ------------------------------------------------------------ handles (world points)
+            def _corner_handles(self, row):
+                d = self.dlg
+                return [(k, d._to_world(row, q)) for k, q in zip(("tl", "tr", "br", "bl"), d._crop_corners(row))]
+
+            def _crop_handles(self, row):
+                d = self.dlg
+                H, W = row["shape"]
+                x0, y0, x1, y1 = row.get("crop") or (0.0, 0.0, float(W), float(H))
+                xm, ym = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+                pts = {"tl": (x0, y0), "t": (xm, y0), "tr": (x1, y0), "r": (x1, ym),
+                       "br": (x1, y1), "b": (xm, y1), "bl": (x0, y1), "l": (x0, ym)}
+                return [(k, d._to_world(row, q)) for k, q in pts.items()]
+
+            def _frame_handles(self):
+                F = self.dlg._frame()
+                x0, y0, x1, y1 = F
+                xm, ym = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+                return [("tl", (x0, y0)), ("t", (xm, y0)), ("tr", (x1, y0)), ("r", (x1, ym)),
+                        ("br", (x1, y1)), ("b", (xm, y1)), ("bl", (x0, y1)), ("l", (x0, ym))]
+
+            def _rotation_handle(self, row):
+                """(top-edge middle, handle) in world px: the handle sits ROT_OFF screen px outside
+                the edge the image's own top is on."""
+                d = self.dlg
+                c = d._crop_corners(row)
+                tl, tr = d._to_world(row, c[0]), d._to_world(row, c[1])
+                top = ((tl[0] + tr[0]) / 2.0, (tl[1] + tr[1]) / 2.0)
+                cen = d._crop_center_world(row)
+                v = np.array([top[0] - cen[0], top[1] - cen[1]])
+                n = np.hypot(*v)
+                v = v / n if n > 1e-9 else np.array([0.0, -1.0])
+                off = self.ROT_OFF / self.scale_now()
+                return top, (top[0] + v[0] * off, top[1] + v[1] * off)
+
+            def _handle_at(self, pos):
+                d = self.dlg
+
+                def near(q):
+                    v = self.mapFromScene(QPointF(*q))
+                    return np.hypot(v.x() - pos.x(), v.y() - pos.y()) <= self.GRAB
+
+                if d._master_edit and d._frame() is not None:
+                    for k, q in self._frame_handles():
+                        if near(q):
+                            return ("frame", k)
+                    return None
+                i = d.sel
+                if i is None or i >= len(d.rows) or not d.rows[i]["show"]:
+                    return None
+                row = d.rows[i]
+                if d._crop_edit is row:
+                    for k, q in self._crop_handles(row):
+                        if near(q):
+                            return ("crop", k)
+                    return None
+                if near(self._rotation_handle(row)[1]):
+                    return ("rotate", None)
+                for k, q in self._corner_handles(row):
+                    if near(q):
+                        return ("resize", k)
+                return None
+
+            # ------------------------------------------------------------ mouse
+            def _cursor_for(self, h):
+                if h is None:
+                    return Qt.ArrowCursor
+                kind, k = h
+                if kind == "rotate":
+                    return Qt.CrossCursor
+                if k in ("l", "r"):
+                    return Qt.SizeHorCursor
+                if k in ("t", "b"):
+                    return Qt.SizeVerCursor
+                return Qt.SizeFDiagCursor if k in ("tl", "br") else Qt.SizeBDiagCursor
+
+            def mousePressEvent(self, e):
+                d = self.dlg
+                pos = e.position()
+                sp = self.mapToScene(pos.toPoint())
+                w = (sp.x(), sp.y())
+                if e.button() == Qt.MiddleButton or (e.button() == Qt.LeftButton and self._space):
+                    self._op = {"kind": "pan", "last": pos}
+                    self.viewport().setCursor(Qt.ClosedHandCursor)
+                    return
+                if e.button() != Qt.LeftButton:
+                    return super().mousePressEvent(e)
+                self.setFocus()
+                h = self._handle_at(pos)
+                snap = d._snapshot()
+                if h is not None:
+                    kind, k = h
+                    if kind == "frame":
+                        self._op = {"kind": "frame", "k": k, "F0": tuple(d._frame()), "snap": snap}
+                        return
+                    row = d.rows[d.sel]
+                    self._op = {"kind": kind, "k": k, "row": row, "p0": w, "g0": d._geom(row),
+                                "crop0": row.get("crop"), "snap": snap}
+                    if kind == "resize":
+                        corners = dict(self._corner_handles(row))
+                        opp = {"tl": "br", "br": "tl", "tr": "bl", "bl": "tr"}[k]
+                        self._op["anchor"] = corners[opp]
+                        self._op["h0"] = corners[k]
+                    elif kind == "rotate":
+                        self._op["P"] = d._crop_center_world(row)
+                    return
+                i = d._row_at(w)
+                if d._crop_edit is not None and (i is None or d.rows[i] is not d._crop_edit):
+                    d._end_crop(apply=True)
+                if d._master_edit:
+                    d._end_master_crop()
+                if i is not None:
+                    d.select(i)
+                    row = d.rows[i]
+                    self._op = {"kind": "move", "row": row, "p0": w, "g0": d._geom(row), "snap": snap,
+                                "moved": False}
+                    self.viewport().setCursor(Qt.SizeAllCursor)
+                else:
+                    d.select(None)
+                    self._op = {"kind": "pan", "last": pos}
+                    self.viewport().setCursor(Qt.ClosedHandCursor)
+
+            def mouseMoveEvent(self, e):
+                d = self.dlg
+                pos = e.position()
+                op = self._op
+                if op is None:
+                    self.viewport().setCursor(self._cursor_for(self._handle_at(pos)))
+                    return super().mouseMoveEvent(e)
+                if op["kind"] == "pan":
+                    dl = pos - op["last"]; op["last"] = pos
+                    self.pan_by(dl.x(), dl.y())
+                    return
+                sp = self.mapToScene(pos.toPoint())
+                w = (sp.x(), sp.y())
+                kind = op["kind"]
+                if kind == "frame":
+                    x0, y0, x1, y1 = op["F0"]
+                    k = op["k"]
+                    if "l" in k: x0 = min(w[0], x1 - 4.0)
+                    if "r" in k: x1 = max(w[0], x0 + 4.0)
+                    if "t" in k: y0 = min(w[1], y1 - 4.0)
+                    if "b" in k: y1 = max(w[1], y0 + 4.0)
+                    d.master["crop"] = (x0, y0, x1, y1)
+                    d._live_changed(None)
+                    return
+                row = op["row"]
+                g0 = op["g0"]
+                if kind == "move":
+                    dx, dy = w[0] - op["p0"][0], w[1] - op["p0"][1]
+                    if abs(dx) + abs(dy) > 0:
+                        op["moved"] = True
+                    d._set_geom(row, g0, cx=g0["cx"] + dx, cy=g0["cy"] + dy)
+                    if not (e.modifiers() & Qt.AltModifier):
+                        ddx, ddy, self._guides = d._snap(row, 6.0 / self.scale_now())
+                        if ddx or ddy:
+                            d._set_geom(row, g0, cx=g0["cx"] + dx + ddx, cy=g0["cy"] + dy + ddy)
+                    else:
+                        self._guides = []
+                elif kind == "resize":
+                    a, h0 = np.array(op["anchor"]), np.array(op["h0"])
+                    v0 = h0 - a
+                    f = float(np.dot(np.array(w) - a, v0) / max(1e-9, np.dot(v0, v0)))
+                    f = max(0.02, f)
+                    c0 = np.array([g0["cx"], g0["cy"]])
+                    c = a + (c0 - a) * f
+                    d._set_geom(row, g0, s=g0["s"] * f, cx=float(c[0]), cy=float(c[1]))
+                elif kind == "rotate":
+                    P = np.array(op["P"])
+                    a0 = np.degrees(np.arctan2(op["p0"][1] - P[1], op["p0"][0] - P[0]))
+                    a1 = np.degrees(np.arctan2(w[1] - P[1], w[0] - P[0]))
+                    turn = a1 - a0
+                    tot0 = g0["th"] + 90.0 * g0["q"]
+                    tot = tot0 + turn
+                    if e.modifiers() & Qt.ShiftModifier:
+                        tot = 15.0 * round(tot / 15.0)
+                    elif abs(tot - 90.0 * round(tot / 90.0)) < 1.5:
+                        tot = 90.0 * round(tot / 90.0)        # snaps level
+                    turn = tot - tot0
+                    c, sn = np.cos(np.radians(turn)), np.sin(np.radians(turn))
+                    v = np.array([g0["cx"] - P[0], g0["cy"] - P[1]])
+                    cc = P + np.array([c * v[0] - sn * v[1], sn * v[0] + c * v[1]])
+                    d._set_geom(row, g0, th=tot - 90.0 * g0["q"], cx=float(cc[0]), cy=float(cc[1]))
+                elif kind == "crop":
+                    H, W = row["shape"]
+                    q = d._to_image(row, w)
+                    x0, y0, x1, y1 = op["crop0"] or (0.0, 0.0, float(W), float(H))
+                    k = op["k"]
+                    if "l" in k: x0 = min(max(0.0, q[0]), x1 - 8.0)
+                    if "r" in k: x1 = max(min(float(W), q[0]), x0 + 8.0)
+                    if "t" in k: y0 = min(max(0.0, q[1]), y1 - 8.0)
+                    if "b" in k: y1 = max(min(float(H), q[1]), y0 + 8.0)
+                    row["crop"] = (x0, y0, x1, y1)
+                    row["_item"].prepareGeometryChange()
+                d._live_changed(row)
+
+            def mouseReleaseEvent(self, e):
+                d = self.dlg
+                op, self._op = self._op, None
+                self._guides = []
+                self.viewport().setCursor(self._cursor_for(self._handle_at(e.position())))
+                if op is None:
+                    return super().mouseReleaseEvent(e)
+                if op["kind"] == "pan":
+                    return
+                if op["kind"] == "move" and not op.get("moved"):
+                    self.viewport().update()
+                    return
+                if op["kind"] in ("crop", "frame"):
+                    # one undo step for the whole crop, when it is finished
+                    d._sync_spins(); self.viewport().update()
+                    return
+                d._commit(op["snap"], {"move": "moved by hand", "resize": "resized by hand",
+                                       "rotate": "turned by hand", "crop": None, "frame": None}[op["kind"]],
+                          op.get("row"))
+
+            def mouseDoubleClickEvent(self, e):
+                if e.button() != Qt.LeftButton:
+                    return
+                d = self.dlg
+                sp = self.mapToScene(e.position().toPoint())
+                i = d._row_at((sp.x(), sp.y()))
+                if d._crop_edit is not None:
+                    d._end_crop(apply=True)
+                    return
+                if d._master_edit:
+                    d._end_master_crop()
+                    return
+                if i is not None:
+                    d.select(i)
+                    d._start_crop()
+                else:
+                    d._start_master_crop()
+
+            def wheelEvent(self, e):
+                pd = e.pixelDelta()
+                if not pd.isNull() and not (e.modifiers() & Qt.ControlModifier):
+                    self.pan_by(pd.x(), pd.y())          # trackpad: two fingers pan
+                    return
+                dy = e.angleDelta().y() or pd.y()
+                if dy:
+                    self.zoom_by(1.0015 ** dy, e.position())
+
+            def event(self, e):
+                try:
+                    if e.type() == QEvent.NativeGesture and e.gestureType() == Qt.ZoomNativeGesture:
+                        self.zoom_by(1.0 + float(e.value()), e.position())
+                        return True
+                except Exception:
+                    pass
+                return super().event(e)
+
+            def keyPressEvent(self, e):
+                d = self.dlg
+                k = e.key()
+                if k == Qt.Key_Space and not e.isAutoRepeat():
+                    self._space = True
+                    self.viewport().setCursor(Qt.OpenHandCursor)
+                    return
+                if k in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down) and d.sel is not None:
+                    st = 10.0 if e.modifiers() & Qt.ShiftModifier else 1.0
+                    dx = {Qt.Key_Left: -st, Qt.Key_Right: st}.get(k, 0.0)
+                    dy = {Qt.Key_Up: -st, Qt.Key_Down: st}.get(k, 0.0)
+                    d._nudge(dx, dy)
+                    return
+                if k in (Qt.Key_Delete, Qt.Key_Backspace) and d.sel is not None and d._crop_edit is None:
+                    d._remove_selected()
+                    return
+                if k == Qt.Key_Escape and (d._crop_edit is not None or d._master_edit):
+                    if d._crop_edit is not None:
+                        d._end_crop(apply=False)
+                    else:
+                        d._end_master_crop()
+                    return
+                if k in (Qt.Key_Return, Qt.Key_Enter) and (d._crop_edit is not None or d._master_edit):
+                    if d._crop_edit is not None:
+                        d._end_crop(apply=True)
+                    else:
+                        d._end_master_crop()
+                    return
+                super().keyPressEvent(e)
+
+            def keyReleaseEvent(self, e):
+                if e.key() == Qt.Key_Space and not e.isAutoRepeat():
+                    self._space = False
+                    self.viewport().setCursor(Qt.ArrowCursor)
+                    return
+                super().keyReleaseEvent(e)
+
+
+        class MultiImageOverlayDialog(ManagedDialog):
+            """Multi-Image Overlay (Overlap Images tab): three or more gels, blots or fluorescence
+            images on one canvas, for figures and overlays.
+
+            The images are laid out left to right as they are added and shown in their own colors.
+            On the canvas an image is moved by dragging it (it snaps to the others), resized from
+            a corner, turned with its round handle, and cropped by double-clicking it and dragging
+            its edges; the canvas grows with the images, so no padding has to be set. Line Up by MW
+            Marker levels the same sizes across the images from their ladders; Auto Overlap lays
+            the images on the first one (Reference), from the ladders first and the pictures
+            themselves. Each image can be straightened, turned by 90 degrees, flipped, inverted and
+            colored (stains or fluorescence channels); the Whole Picture is cropped, turned and
+            straightened like the main image. Every step can be undone. The merge is copied, saved,
+            opened in GBA or added to the canvas; no image file is changed."""
+
+            MAX_IMAGES = 12
+            PREVIEW_SIDE = 1000
+            PIX_SIDE = 2000                      # display copy of each image (long side, px)
+            PLACE_CHOICES = (("right", "Side by side (left to right)"), ("below", "Below the others"),
+                             ("overlap", "On top of the Reference (to overlap)"))
+            GEOM_KEYS = ("cx", "cy", "s", "th", "q", "fh")
+            STATE_KEYS = ("cx", "cy", "s", "th", "q", "fh", "crop", "color", "opacity", "gain", "bands",
+                          "inverted", "show", "status", "name", "lv", "auto_op")
+
+            def __init__(self, app, parent=None):
+                super().__init__(parent)
+                import gba_overlay as _GO
+                self.GO = _GO
+                self.app = app
+                self.rows = []
+                self.sel = None
+                self.master = {"crop": None, "margin": 0}
+                self._crop_edit = None
+                self._crop_before = None
+                self._master_edit = False
+                self._undo, self._redo = [], []
+                self._busy = False
+                self._bg = None
+                self._spin_snap = None
+                self.setWindowTitle("Multi-Image Overlay")
+                self.setAcceptDrops(True)
+                self._spin_timer = QTimer(self); self._spin_timer.setSingleShot(True); self._spin_timer.setInterval(800)
+                self._spin_timer.timeout.connect(self._spin_commit)
+                self._bg_timer = QTimer(self); self._bg_timer.setInterval(80)
+                self._bg_timer.timeout.connect(self._bg_poll)
+                # v9.9.7: rows taken from the main window go back there with Open in GBA
+                self._live_frame = None
+                self._live_seed_serial = None
+                self._build_ui()
+                self._refresh_all()
+                try:
+                    apply_dialog_geometry(self, "multi_image_overlay", 1360, 880, 860, 580)
+                except Exception:
+                    self.resize(1360, 880)
+
+            # ================================================================ UI
+            def _build_ui(self):
+                root = QVBoxLayout(self)
+                root.setContentsMargins(8, 8, 8, 8)
+                root.setSpacing(6)
+                # ---- top bar (rows wrap like the main window's: text is never cut)
+                top = _FlowLayout(None, 6, 6, glue_labels=True)
+                self.add_btn = QPushButton("Add Images...")
+                self.add_btn.setToolTip("Add image files (TIFF 8/16-bit, PNG, JPEG, BMP), several at once. "
+                                        "You can also drop files on this window.")
+                self.add_btn.clicked.connect(self._add_files_dialog)
+                self.add_cur_btn = QPushButton("Load Current Image")
+                self.add_cur_btn.setToolTip("Load the image(s) open in the main window, each as its own image, "
+                                            "in place of the images that came from there before (no copies).")
+                self.add_cur_btn.clicked.connect(self._add_current)
+                self.paste_btn = QPushButton("Paste")
+                self.paste_btn.setToolTip("Add the image (or the image files) on the clipboard (Ctrl+V).")
+                self.paste_btn.clicked.connect(self._paste)
+                top.addWidget(self.add_btn); top.addWidget(self.add_cur_btn); top.addWidget(self.paste_btn)
+                top.addSpacing(8)
+                top.addWidget(QLabel("New images:"))
+                self.place_combo = QComboBox()
+                for k, lab in self.PLACE_CHOICES:
+                    self.place_combo.addItem(lab, k)
+                self.place_combo.setToolTip("Where an added image goes: to the right of the others (default), "
+                                            "below them, or on top of the Reference to be overlapped.")
+                self.place_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+                top.addWidget(self.place_combo)
+                top.addSpacing(8)
+                self.lineup_btn = QPushButton("Line Up by MW Marker")
+                self.lineup_btn.setToolTip(
+                    "Put the images side by side so the same molecular weights are at the same height: "
+                    "the MW ladder of each image is found and matched band by band to the Reference's "
+                    "ladder. A window asks first: Auto Straighten, crop to the gels, match ladder sizes.")
+                self.lineup_btn.clicked.connect(lambda: self._ask_line_up())
+                self.align_all_btn = QPushButton("Auto Overlap")
+                self.align_all_btn.setToolTip(
+                    "Lay the images on the Reference (the first image) so they coincide: the MW ladders "
+                    "are matched first, then the pictures themselves (size, turn and position; sideways, "
+                    "upside-down and mirrored pictures are turned and flipped). With an image selected, "
+                    "only that one.")
+                self.align_all_btn.clicked.connect(lambda: self._auto_align(self.sel if self.sel else None))
+                top.addWidget(self.lineup_btn); top.addWidget(self.align_all_btn)
+                top.addStretch(1)
+                self.undo_btn = QPushButton("Undo"); self.undo_btn.setToolTip("Undo (Ctrl+Z)")
+                self.undo_btn.clicked.connect(self._do_undo)
+                self.redo_btn = QPushButton("Redo"); self.redo_btn.setToolTip("Redo (Ctrl+Shift+Z / Ctrl+Y)")
+                self.redo_btn.clicked.connect(self._do_redo)
+                self.fit_btn = QPushButton("Fit"); self.fit_btn.setToolTip("Show the whole picture (F)")
+                self.fit_btn.clicked.connect(lambda: self.view.fit())
+                self.zoom_label = QLabel("100%"); self.zoom_label.setMinimumWidth(48)
+                self.zoom_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                for b in (self.undo_btn, self.redo_btn, self.fit_btn):
+                    top.addWidget(b)
+                top.addWidget(self.zoom_label)
+                root.addLayout(top)
+
+                # ---- canvas + side panel
+                mid = QSplitter(Qt.Horizontal)
+                self.view = _MioView(self)
+                mid.addWidget(self.view)
+                side = QWidget(); sv = QVBoxLayout(side); sv.setContentsMargins(0, 0, 0, 0); sv.setSpacing(6)
+                self.list = QListWidget()
+                self.list.setIconSize(QSize(56, 40))
+                self.list.setSpacing(1)
+                self.list.setToolTip("The images, bottom to top. Tick to show. The first image is the "
+                                     "Reference for Line Up and Auto Overlap.")
+                self.list.currentRowChanged.connect(self._list_row_changed)
+                self.list.itemChanged.connect(self._list_item_changed)
+                sv.addWidget(self.list, 1)
+                ob = _FlowLayout(None, 4, 4)
+                self.up_btn = QPushButton("Move Up")
+                self.up_btn.setToolTip("One step up in the list: further left when lined up, behind the next "
+                                       "images when they overlap. The first image is the Reference.")
+                self.up_btn.clicked.connect(lambda: self._move(-1))
+                self.dn_btn = QPushButton("Move Down")
+                self.dn_btn.setToolTip("One step down in the list: further right when lined up, in front of the "
+                                       "images above it when they overlap.")
+                self.dn_btn.clicked.connect(lambda: self._move(1))
+                self.ref_btn = QPushButton("Make Reference"); self.ref_btn.setToolTip("Make the selected image the first one (the Reference).")
+                self.ref_btn.clicked.connect(self._make_reference)
+                self.rm_btn = QPushButton("Remove"); self.rm_btn.setToolTip("Remove the selected image (Delete).")
+                self.rm_btn.clicked.connect(self._remove_selected)
+                for b in (self.up_btn, self.dn_btn, self.ref_btn, self.rm_btn):
+                    ob.addWidget(b)
+                sv.addLayout(ob)
+
+                self.stack = QStackedWidget()
+                # --- page 0: selected image
+                pi = QGroupBox("Selected Image"); self._sel_group = pi
+                g = QGridLayout(pi); g.setHorizontalSpacing(6); g.setVerticalSpacing(5)
+                self.straight_btn = QPushButton("Straighten")
+                self.straight_btn.setToolTip("Level the image from its bands.")
+                self.straight_btn.clicked.connect(self._auto_straighten)
+                self.rotl_btn = QPushButton("Left 90°"); self.rotl_btn.setToolTip("Turn 90° to the left.")
+                self.rotl_btn.clicked.connect(lambda: self._rotate90(-1))
+                self.rotr_btn = QPushButton("Right 90°"); self.rotr_btn.setToolTip("Turn 90° to the right.")
+                self.rotr_btn.clicked.connect(lambda: self._rotate90(1))
+                self.fliph_btn = QPushButton("Flip ↔"); self.fliph_btn.setToolTip("Mirror left-right.")
+                self.fliph_btn.clicked.connect(lambda: self._flip(True))
+                self.flipv_btn = QPushButton("Flip ↕"); self.flipv_btn.setToolTip("Mirror top-bottom.")
+                self.flipv_btn.clicked.connect(lambda: self._flip(False))
+                self.crop_btn = QPushButton("Crop"); self.crop_btn.setCheckable(True)
+                self.crop_btn.setToolTip("Crop the image: drag its edges or corners on the canvas, then press "
+                                         "Enter or double-click (Esc cancels). Double-clicking the image starts it too.")
+                self.crop_btn.clicked.connect(lambda on: self._start_crop() if on else self._end_crop(apply=True))
+                self.uncrop_btn = QPushButton("Uncrop"); self.uncrop_btn.setToolTip("Show the whole image again.")
+                self.uncrop_btn.clicked.connect(self._uncrop)
+                self.reset_al_btn = QPushButton("Reset"); self.reset_al_btn.setToolTip("Put the image back as it was added.")
+                self.reset_al_btn.clicked.connect(self._reset_alignment)
+                self.align_one_btn = QPushButton("Auto Overlap This")
+                self.align_one_btn.setToolTip("Lay only this image on the Reference.")
+                self.align_one_btn.clicked.connect(lambda: self._auto_align(self.sel))
+                self.gelcrop_btn = QPushButton("Crop to Gel")
+                self.gelcrop_btn.setToolTip("Crop the image to its gel or blot (the area with the bands and "
+                                            "ladders, with a margin). Uncrop shows all of it again.")
+                self.gelcrop_btn.clicked.connect(lambda: self._crop_to_gels([self.sel] if self.sel is not None else []))
+                bl = [self.straight_btn, self.rotl_btn, self.rotr_btn, self.fliph_btn, self.flipv_btn,
+                      self.crop_btn, self.gelcrop_btn, self.uncrop_btn, self.reset_al_btn, self.align_one_btn]
+                bw = QWidget(); bf = _FlowLayout(bw, 6, 5); bf.setContentsMargins(0, 0, 0, 0)
+                for b in bl:
+                    bf.addWidget(b)
+                g.addWidget(bw, 0, 0, 1, 3)
+                r0 = 1
+                self.color_combo = QComboBox()
+                self.GO.fill_color_combo(self.color_combo)
+                self.color_combo.setToolTip("How the image is shown: Original keeps its own colors; a stain color "
+                                            "shows its bands dark on light, a fluorescence color light on black "
+                                            "(a gel with dark bands is then shown inverted). Display only.")
+                self.color_combo.currentIndexChanged.connect(
+                    lambda _x: self._set_prop("color", self.color_combo.currentData()))
+                self.color_combo.activated.connect(lambda _x: self._fluor_note())
+                g.addWidget(QLabel("Color:"), r0, 0); g.addWidget(self.color_combo, r0, 1, 1, 2)
+                self.op_slider = QSlider(Qt.Horizontal); self.op_slider.setRange(0, 100)
+                self.op_slider.setToolTip("Opacity of the image.")
+                self.op_slider.valueChanged.connect(lambda v: self._set_prop("opacity", int(v)))
+
+                self.gain_slider = QSlider(Qt.Horizontal); self.gain_slider.setRange(20, 400)
+                self.gain_slider.setToolTip("Brightness of the bands (100% = as loaded).")
+                self.gain_slider.valueChanged.connect(lambda v: self._set_prop("gain", int(v)))
+
+                self.inv_cb = QCheckBox("Invert")
+                self.inv_cb.setToolTip("Swap light and dark.")
+                self.inv_cb.toggled.connect(lambda v: self._set_prop("inverted", bool(v)))
+                self.bands_combo = QComboBox()
+                for k, lab in (("auto", "Bands: Auto"), ("dark", "Bands: dark"), ("light", "Bands: light")):
+                    self.bands_combo.addItem(lab, k)
+                self.bands_combo.setToolTip("With a color: which pixels are the bands (Auto decides from the background).")
+                self.bands_combo.currentIndexChanged.connect(lambda _x: self._set_prop("bands", self.bands_combo.currentData()))
+                g.addWidget(self.inv_cb, r0 + 1, 0); g.addWidget(self.bands_combo, r0 + 1, 1, 1, 2)
+                # Levels, as in the main window (Image and Contrast)
+                lvb = QGroupBox("Levels"); lg = QGridLayout(lvb); lg.setHorizontalSpacing(6); lg.setVerticalSpacing(4)
+                self.lv_hist = _MioHistogram()
+                self.lv_hist.setToolTip("Histogram of the image as shown (after Invert), with its black (blue) and "
+                                        "white (red) points.")
+                lg.addWidget(self.lv_hist, 0, 0, 1, 3)
+                self.bp_slider = QSlider(Qt.Horizontal); self.bp_label = QLabel("0")
+                self.wp_slider = QSlider(Qt.Horizontal); self.wp_label = QLabel("255")
+                self.gm_slider = QSlider(Qt.Horizontal); self.gm_label = QLabel("1.00")
+                self.gm_slider.setRange(10, 500); self.gm_slider.setValue(100)
+                for i, (lab, sl, vl, tip) in enumerate((
+                        ("Black Point:", self.bp_slider, self.bp_label, "Pixel value shown as black (or the background, with a color)."),
+                        ("White Point:", self.wp_slider, self.wp_label, "Pixel value shown as white."),
+                        ("Gamma:", self.gm_slider, self.gm_label, "Tone curve between them (1.00 = straight)."))):
+                    sl.setToolTip(tip); sl.valueChanged.connect(self._lv_changed)
+                    vl.setMinimumWidth(QFontMetrics(vl.font()).horizontalAdvance("65535") + 6)
+                    vl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    lg.addWidget(QLabel(lab), 1 + i, 0); lg.addWidget(sl, 1 + i, 1); lg.addWidget(vl, 1 + i, 2)
+                self.optlv_btn = QPushButton("Optimize Levels")
+                self.optlv_btn.setToolTip("Set the black and white points to the ends of the histogram (as in the "
+                                          "main window).")
+                self.optlv_btn.clicked.connect(self._optimize_levels)
+                self.rstlv_btn = QPushButton("Reset Levels")
+                self.rstlv_btn.setToolTip("Back to the image's own range and opacity 100%.")
+                self.rstlv_btn.clicked.connect(self._reset_levels)
+                # v9.9.7: Opacity sits with the Levels (Reset Levels resets it too). No Brightness
+                # control: as in the main window, the black point, white point and gamma set how
+                # bright the image is (a band brightness that came from a saved file is still
+                # shown, and Reset Levels clears it); the slider stays, hidden, for that value
+                self.gain_label = QLabel("100%"); self.op_label = QLabel("100%")
+                for _w in (self.gain_slider, self.gain_label):
+                    _w.setParent(self); _w.hide()
+                for i, (lab, sl, vl) in enumerate((("Opacity:", self.op_slider, self.op_label),)):
+                    vl.setMinimumWidth(QFontMetrics(vl.font()).horizontalAdvance("65535") + 6)
+                    vl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    sl.valueChanged.connect(lambda v, _l=vl: _l.setText("%d%%" % int(v)))
+                    lg.addWidget(QLabel(lab), 4 + i, 0); lg.addWidget(sl, 4 + i, 1); lg.addWidget(vl, 4 + i, 2)
+                lbw = QWidget(); lbf = _FlowLayout(lbw, 6, 4); lbf.setContentsMargins(0, 0, 0, 0)
+                lbf.addWidget(self.optlv_btn); lbf.addWidget(self.rstlv_btn)
+                lg.addWidget(lbw, 6, 0, 1, 3)
+                g.addWidget(lvb, r0 + 3, 0, 1, 3)
+                # X / Y on one row, Size / Turn on the next: one row of four was wider than a
+                # narrow panel, which then cut off the right side of the whole page
+                ft = QGridLayout(); ft.setHorizontalSpacing(4); ft.setVerticalSpacing(4)
+                self.nx = QDoubleSpinBox(); self.ny = QDoubleSpinBox()
+                for w in (self.nx, self.ny):
+                    w.setRange(-100000, 100000); w.setDecimals(1); w.setSuffix(" px")
+                self.ns = QDoubleSpinBox(); self.ns.setRange(1.0, 2000.0); self.ns.setDecimals(1); self.ns.setSuffix(" %")
+                self.nt = QDoubleSpinBox(); self.nt.setRange(-360.0, 360.0); self.nt.setDecimals(2); self.nt.setSingleStep(0.1); self.nt.setSuffix(" °")
+                for i, (lab, w, tip) in enumerate((
+                        ("X", self.nx, "Center of the image (px)."), ("Y", self.ny, "Center of the image (px)."),
+                        ("Size", self.ns, "Size (100% = its own pixels)."), ("Turn", self.nt, "Turn (+ = clockwise)."))):
+                    w.setToolTip(tip); w.setKeyboardTracking(False)
+                    w.valueChanged.connect(self._nudge_changed)
+                    w.setMinimumWidth(40)
+                    ft.addWidget(QLabel(lab), i // 2, (i % 2) * 2); ft.addWidget(w, i // 2, (i % 2) * 2 + 1)
+                ft.setColumnStretch(1, 1); ft.setColumnStretch(3, 1)
+                g.addLayout(ft, r0 + 4, 0, 1, 3)        # below the Levels (v9.9.7)
+                for cb in (self.color_combo, self.bands_combo):
+                    cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+                    cb.setMinimumContentsLength(10)
+                psc = QScrollArea(); psc.setWidgetResizable(True); psc.setFrameShape(QFrame.NoFrame)
+                psc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+                psc.setWidget(pi)
+                self.stack.addWidget(psc)
+                # --- page 1: whole picture
+                pm = QGroupBox("Whole Picture")
+                gm = QGridLayout(pm); gm.setHorizontalSpacing(6); gm.setVerticalSpacing(5)
+                self.mode_combo = QComboBox()
+                for k, lab in self.GO.MERGE_MODES:
+                    self.mode_combo.addItem(lab, k)
+                self.mode_combo.setCurrentIndex(max(0, self.mode_combo.findData("normal")))
+                self.mode_combo.setToolTip(
+                    "Normal: each image over the ones below (images side by side, original colors).\n"
+                    "Stained gels / blots: each image darkens what is under it, on white (a blot over its gel).\n"
+                    "Fluorescence: colors add on black (Cy2 + Cy3 + Cy5 ...).")
+                self.mode_combo.currentIndexChanged.connect(self._mode_changed)
+                gm.addWidget(QLabel("Merge:"), 0, 0); gm.addWidget(self.mode_combo, 0, 1, 1, 3)
+                self.mcrop_btn = QPushButton("Crop"); self.mcrop_btn.setCheckable(True)
+                self.mcrop_btn.setToolTip("Crop the whole picture: drag its edges on the canvas, then press Enter "
+                                          "(double-clicking the background starts it too).")
+                self.mcrop_btn.clicked.connect(lambda on: self._start_master_crop() if on else self._end_master_crop())
+                self.mfit_btn = QPushButton("Fit All")
+                self.mfit_btn.setCheckable(True); self.mfit_btn.setChecked(True)
+                self.mfit_btn.setToolTip("On (the default): the picture is always just large enough for all the "
+                                         "images, and follows them as they move. Cropping the picture turns it "
+                                         "off; clicking it again fits all the images.")
+                self.mfit_btn.clicked.connect(self._fit_all_clicked)
+                self.mstraight_btn = QPushButton("Straighten")
+                self.mstraight_btn.setToolTip("Level all the images together, from the bands of the whole picture.")
+                self.mstraight_btn.clicked.connect(self._master_straighten)
+                self.mrotl_btn = QPushButton("Left 90°"); self.mrotl_btn.setToolTip("Turn the whole picture 90° to the left."); self.mrotl_btn.clicked.connect(lambda: self._master_turn(-90.0))
+                self.mrotr_btn = QPushButton("Right 90°"); self.mrotr_btn.setToolTip("Turn the whole picture 90° to the right."); self.mrotr_btn.clicked.connect(lambda: self._master_turn(90.0))
+                self.mfliph_btn = QPushButton("Flip ↔"); self.mfliph_btn.clicked.connect(lambda: self._master_flip(True))
+                self.mflipv_btn = QPushButton("Flip ↕"); self.mflipv_btn.clicked.connect(lambda: self._master_flip(False))
+                self.mgelcrop_btn = QPushButton("Crop All to Gels")
+                self.mgelcrop_btn.setToolTip("Crop every image that is not cropped yet to its gel or blot.")
+                self.mgelcrop_btn.clicked.connect(lambda: self._crop_to_gels(None))
+                mw_ = QWidget(); mf = _FlowLayout(mw_, 6, 5); mf.setContentsMargins(0, 0, 0, 0)
+                for b in (self.mcrop_btn, self.mfit_btn, self.mstraight_btn, self.mrotl_btn,
+                          self.mrotr_btn, self.mfliph_btn, self.mflipv_btn, self.mgelcrop_btn):
+                    mf.addWidget(b)
+                gm.addWidget(mw_, 1, 0, 1, 4)
+                self.gap_spin = QSpinBox(); self.gap_spin.setRange(0, 5000); self.gap_spin.setValue(20); self.gap_spin.setSuffix(" px")
+                self.gap_spin.setToolTip("Space between images placed side by side.")
+                self.margin_spin = QSpinBox(); self.margin_spin.setRange(0, 5000); self.margin_spin.setValue(0); self.margin_spin.setSuffix(" px")
+                self.margin_spin.setToolTip("Empty border around all the images (when the picture is not cropped).")
+                self.margin_spin.valueChanged.connect(lambda v: (self.master.__setitem__("margin", int(v)), self._live_changed(None)))
+                gm.addWidget(QLabel("Gap:"), 2, 0); gm.addWidget(self.gap_spin, 2, 1)
+                gm.addWidget(QLabel("Border:"), 2, 2); gm.addWidget(self.margin_spin, 2, 3)
+                self.arr_size = QCheckBox("Line Up matches ladder sizes")
+                self.arr_size.setChecked(True)
+                self.arr_size.setToolTip("Line Up by MW Marker also resizes each image so its ladder has the same "
+                                         "spacing as the Reference's (images from different imagers or scans).")
+
+                self.arr_crop = QCheckBox("Line Up crops images to their gels")
+                self.arr_crop.setChecked(True)
+                self.arr_crop.setToolTip("Line Up by MW Marker first crops each image that is not cropped yet to "
+                                         "its gel or blot, so the gels sit close together (Uncrop undoes it).")
+
+                self.arr_level = QCheckBox("Line Up straightens images")
+                self.arr_level.setChecked(True)
+                self.arr_level.setToolTip("Line Up by MW Marker first levels each tilted image from its bands "
+                                          "(more than 0.2°), so its ladder bands are horizontal.")
+                # v9.9.7: the Line Up choices are asked in the Line Up window (_ask_line_up);
+                # these hold the last answers
+                for _cb in (self.arr_size, self.arr_crop, self.arr_level):
+                    _cb.setParent(self); _cb.hide()
+                self.stack.addWidget(pm)
+                sv.addWidget(self.stack)
+                side.setMinimumWidth(360)
+                mid.addWidget(side)
+                mid.setStretchFactor(0, 4); mid.setStretchFactor(1, 1)
+                mid.setChildrenCollapsible(False)
+                root.addWidget(mid, 1)
+                self._splitter = mid
+
+                # ---- bottom bar: the hint on its own line, the buttons wrap
+                self.hint = QLabel("")
+                self.hint.setStyleSheet("color: #707070;")
+                self.hint.setWordWrap(True)
+                root.addWidget(self.hint)
+                bot = _FlowLayout(None, 6, 6)
+                self.cancel_bg_btn = QPushButton("Stop"); self.cancel_bg_btn.setVisible(False)
+                self.cancel_bg_btn.clicked.connect(self._bg_cancel)
+                bot.addWidget(self.cancel_bg_btn)
+                self.copy_btn = QPushButton("Copy"); self.copy_btn.setToolTip("Copy the picture to the clipboard (Ctrl+C).")
+                self.copy_btn.clicked.connect(self._copy)
+                # v9.9.7: no Save here -- Open in GBA shows the picture in the main window (as
+                # separate images); it is saved there
+                self.openmain_btn = QPushButton("Open in GBA")
+                self.openmain_btn.setToolTip("Show the picture in the main window, as separate images (Image 1, "
+                                             "Image 2 ...). Changes made here reach it when you press this again. "
+                                             "Save it there. Labels, MW markers, crop and Auto Gel Analysis work on it.")
+                self.openmain_btn.clicked.connect(lambda _=False: self._open_in_app())
+                close_btn = QPushButton("Close"); close_btn.clicked.connect(self.close)
+                for b in (self.copy_btn, self.openmain_btn, close_btn):
+                    bot.addWidget(b)
+                root.addLayout(bot)
+
+                for seq, fn in ((QKeySequence.Undo, self._do_undo), (QKeySequence.Redo, self._do_redo),
+                                (QKeySequence("Ctrl+Y"), self._do_redo), (QKeySequence.Copy, self._copy),
+                                (QKeySequence.Paste, self._paste),
+                                (QKeySequence("F"), lambda: self.view.fit())):
+                    sc = QShortcut(seq, self); sc.activated.connect(fn)
+
+            def showEvent(self, e):
+                super().showEvent(e)
+                if not getattr(self, "_shown_once", False):
+                    self._shown_once = True
+                    sp = self._splitter
+                    QTimer.singleShot(0, lambda: (sp.setSizes([max(500, self.width() - 400), 380]), self.view.fit()))
+
+            def resizeEvent(self, e):
+                super().resizeEvent(e)
+                if getattr(self, "_shown_once", False) and not self.rows:
+                    self.view.viewport().update()
+
+            def _status(self, text, hold_ms=0):
+                self.hint.setText(text)
+
+            def _default_hint(self):
+                if not self.rows:
+                    return "Add images or drop files here. They are placed left to right."
+                if self._crop_edit is not None:
+                    return "Crop: drag the edges or corners of the image. Enter or double-click to finish, Esc to cancel."
+                if self._master_edit:
+                    return "Crop the whole picture: drag its edges. Enter or double-click to finish."
+                return ("Drag an image to move it, a corner to resize, the round handle to turn. Double-click an "
+                        "image to crop it. Wheel zooms, drag the background to pan. Ctrl+Z undoes.")
+
+            # ================================================================ images
+            @staticmethod
+            def _qimage_to_array(q):
+                """QImage -> array at the picture's own bit depth: uint16 for 16-bit pictures,
+                uint8 for 8-bit ones (H x W grey, or H x W x 4 RGBA)."""
+                deep = q.format() in (QImage.Format_Grayscale16, QImage.Format_RGBA64,
+                                      QImage.Format_RGBX64, QImage.Format_RGBA64_Premultiplied)
+                w, h = q.width(), q.height()
+                if deep:
+                    q = q.convertToFormat(QImage.Format_RGBA64)
+                    a = np.frombuffer(q.constBits(), dtype=np.uint16, count=q.bytesPerLine() * h // 2)
+                    a = a.reshape(h, q.bytesPerLine() // 2)[:, :w * 4].reshape(h, w, 4).copy()
+                    full = 65535
+                else:
+                    q = q.convertToFormat(QImage.Format_RGBA8888)
+                    a = np.frombuffer(q.constBits(), dtype=np.uint8, count=q.bytesPerLine() * h)
+                    a = a.reshape(h, q.bytesPerLine())[:, :w * 4].reshape(h, w, 4).copy()
+                    full = 255
+                if np.all(a[..., 3] == full) and np.array_equal(a[..., 0], a[..., 1]) and np.array_equal(a[..., 1], a[..., 2]):
+                    return np.ascontiguousarray(a[..., 0])
+                return a
+
+            @staticmethod
+            def _is_grey(arr):
+                a = np.asarray(arr)
+                if a.ndim == 2:
+                    return True
+                if a.ndim == 3 and a.shape[2] >= 3:
+                    if a.shape[2] == 4 and not np.all(a[..., 3] == a[..., 3].max()):
+                        return False
+                    return bool(np.array_equal(a[..., 0], a[..., 1]) and np.array_equal(a[..., 1], a[..., 2]))
+                return a.ndim == 3 and a.shape[2] == 1
+
+            def _load_file(self, path):
+                arr = None
+                try:
+                    if path.lower().endswith((".tif", ".tiff")):
+                        import tifffile
+                        a = np.asarray(tifffile.imread(path))
+                        while a.ndim > 3:
+                            a = a[0]
+                        if a.ndim == 3 and a.shape[0] in (3, 4) and a.shape[2] not in (3, 4):
+                            a = np.moveaxis(a, 0, 2)
+                        if a.dtype not in (np.uint8, np.uint16):
+                            f = a.astype(np.float64)
+                            lo, hi = float(np.nanmin(f)), float(np.nanmax(f))
+                            a = ((f - lo) / max(1e-12, hi - lo) * 65535.0).astype(np.uint16)
+                        arr = a
+                except Exception:
+                    arr = None
+                if arr is None:
+                    q = QImage(path)
+                    if q.isNull():
+                        return None
+                    arr = self._qimage_to_array(q)
+                return arr
+
+            @staticmethod
+            def _resize(a, k):
+                import cv2
+                return cv2.resize(np.ascontiguousarray(a), None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+
+            def _make_row(self, arr, name, path=None, as_shown=False):
+                rgb, alpha = self.GO.to_float_rgb(arr)
+                H, W = rgb.shape[:2]
+                k = min(1.0, float(self.PIX_SIDE) / max(H, W))
+                small = rgb if k >= 1 else self._resize(rgb, k)
+                asmall = None if alpha is None else (alpha if k >= 1 else self._resize(alpha, k))
+                light = self.GO.bands_are_light(small.mean(axis=2), asmall)
+                # display range of the original colors: a raw 16-bit picture that uses a small part
+                # of its range is stretched to it (as the main window shows it); 8-bit / shown
+                # pictures as they are
+                lo, hi = 0.0, 1.0
+                if not as_shown and np.asarray(arr).dtype != np.uint8:
+                    g = small.mean(axis=2)
+                    v = g[asmall > 0.5] if asmall is not None and np.any(asmall > 0.5) else g.ravel()
+                    plo, phi = np.percentile(v, [0.05, 99.95])
+                    if phi - plo < 0.6 and phi > plo:
+                        lo, hi = float(plo), float(phi)
+                return {"name": name, "path": path, "arr": arr, "shape": (H, W), "small": small, "k": k,
+                        "alpha_small": asmall, "light0": light, "lohi": (lo, hi), "color": "original",
+                        "opacity": 100, "gain": 100, "bands": "auto", "show": True, "status": "",
+                        "ncc": None, "crop": None, "inverted": False, "lv": None, "auto_op": False,
+                        "cx": W / 2.0, "cy": H / 2.0, "s": 1.0, "th": 0.0, "q": 0, "fh": False,
+                        "_pm": None, "_pm_key": None, "_item": None,
+                        "M": np.eye(3), "deep": np.asarray(arr).dtype != np.uint8,
+                        "grey": self._is_grey(arr)}
+
+            def _add_array(self, arr, name, path=None, M=None, color=None, status=None, as_shown=False,
+                           place=None, refresh=True):
+                """Add an image. M (3x3, image px -> canvas px) places it exactly; otherwise it goes
+                where New images says (default: to the right of the others)."""
+                if arr is None:
+                    return False
+                if len(self.rows) >= self.MAX_IMAGES:
+                    QMessageBox.information(self, "Multi-Image Overlay", "Up to %d images can be merged." % self.MAX_IMAGES)
+                    return False
+                self._push_undo()
+                row = self._make_row(arr, name, path, as_shown=as_shown)
+                if color:
+                    row["color"] = color
+                # files show like the main window: light bands on dark are inverted to dark
+                # bands on light when Settings > Auto-invert is on (pictures from the main
+                # window come as they are shown there)
+                if not as_shown and row["light0"] and bool(getattr(self.app, 'auto_invert_polarity', True)):
+                    row["inverted"] = True
+                    lv = self._optimized_levels(row)        # v9.9.7: Invert -> Optimize Levels
+                    if lv is not None:
+                        row["lv"] = lv
+                row["inv0"] = row["inverted"]
+                side = place or (self.place_combo.currentData() or "right")
+                if M is not None:
+                    self._set_from_matrix(row, np.asarray(M, dtype=np.float64))
+                    row["status"] = status or "as on the canvas"
+                elif not self.rows:
+                    row["status"] = status or "reference"
+                else:
+                    if side == "overlap":
+                        self._fit_on_reference(row)
+                        row["status"] = "on the Reference"
+                    else:
+                        self._place_beside_row(row, side)
+                        row["status"] = "placed " + {"right": "on the right", "below": "below",
+                                                     "left": "on the left", "above": "above"}[side]
+                    if status:
+                        row["status"] = status
+                row["G0"] = self._geom(row)
+                self.rows.append(row)
+                self._new_item(row)
+                if refresh:
+                    self._refresh_all(select=len(self.rows) - 1)
+                    self.view.fit()
+                return True
+
+            def _fit_on_reference(self, row):
+                """On top of the Reference: the same size when the two agree within 10 %, else fitted
+                into it, centered."""
+                ref = self.rows[0]
+                RH, RW = ref["shape"]; H, W = row["shape"]
+                s = ref["s"] if (abs(H / RH - 1) < 0.1 and abs(W / RW - 1) < 0.1) else ref["s"] * min(RW / W, RH / H)
+                c = self._crop_center_world(ref)
+                row.update(cx=float(c[0]), cy=float(c[1]), s=float(s), th=ref["th"], q=0, fh=False)
+
+            def _place_beside_row(self, row, side):
+                f = self._union_frame(exclude=row)
+                if f is None:
+                    return
+                g = float(self.gap_spin.value())
+                row["s"] = 1.0
+                if self.rows:
+                    # images of very different pixel sizes: shown at the Reference's height
+                    RH = self._footprint(self.rows[0])[3] - self._footprint(self.rows[0])[1]
+                    H = row["shape"][0]
+                    if H > 0 and (H / RH > 2.5 or H / RH < 0.4):
+                        row["s"] = RH / float(H)
+                fb = self._footprint(row)
+                if side == "right":
+                    dx, dy = f[2] + g - fb[0], f[1] - fb[1]
+                elif side == "left":
+                    dx, dy = f[0] - g - fb[2], f[1] - fb[1]
+                elif side == "below":
+                    dx, dy = f[0] - fb[0], f[3] + g - fb[1]
+                else:
+                    dx, dy = f[0] - fb[0], f[1] - g - fb[3]
+                row["cx"] += dx; row["cy"] += dy
+                self._update_matrix(row)
+
+            def _add_files_dialog(self):
+                try:
+                    start = self.app._image_dialog_start_dir()
+                except Exception:
+                    start = os.path.expanduser("~")
+                paths, _ = QFileDialog.getOpenFileNames(self, "Add Images", start,
+                                                        "Image Files (*.tif *.tiff *.png *.jpg *.jpeg *.bmp)")
+                self._add_paths(paths)
+
+            def _add_paths(self, paths):
+                QApplication.setOverrideCursor(Qt.WaitCursor)
+                bad = []
+                n0 = len(self.rows)
+                try:
+                    for p in paths or []:
+                        arr = self._load_file(p)
+                        if arr is None:
+                            bad.append(os.path.basename(p)); continue
+                        if not self._add_array(arr, os.path.basename(p), p, refresh=False):
+                            break
+                        self.rows[-1]["src_M"] = np.eye(3)      # its pixels are the file's own
+                        self._apply_saved_settings(self.rows[-1], p)
+                        try:
+                            gba_remember_dir(p)
+                        except Exception:
+                            pass
+                finally:
+                    QApplication.restoreOverrideCursor()
+                if len(self.rows) != n0:
+                    self._refresh_all(select=len(self.rows) - 1)
+                    self.view.fit()
+                if bad:
+                    QMessageBox.warning(self, "Multi-Image Overlay", "Could not read:\n" + "\n".join(bad))
+
+            def _apply_saved_settings(self, row, path):
+                """v9.9.7: an image saved by GBA keeps its Invert and Levels (its _config.txt),
+                as when it is opened on its own in the main window; they used to be lost when
+                several images were loaded together (each showed with automatic settings)."""
+                try:
+                    adj = self.app._saved_adjustments_for_file(path)
+                except Exception:
+                    adj = None
+                if not adj:
+                    return False
+                mx = 65535.0 if np.asarray(row["arr"]).dtype == np.uint16 else 255.0
+                if "is_inverted" in adj:
+                    row["inverted"] = bool(adj["is_inverted"])
+                    row["inv0"] = row["inverted"]
+                lg = adj.get("levels_gamma")
+                if isinstance(lg, dict):
+                    lg = gba_fit_saved_levels(lg, int(mx))
+                    try:
+                        lo = max(0.0, min(1.0, float(lg.get("black_point", 0)) / mx))
+                        hi = max(0.0, min(1.0, float(lg.get("white_point", mx)) / mx))
+                        gm = max(0.1, min(5.0, float(lg.get("gamma", 100)) / 100.0))
+                        if hi <= lo:
+                            hi = min(1.0, lo + 1.0 / mx)
+                        if lo > 0.0 or hi < 1.0 or abs(gm - 1.0) > 1e-6:
+                            row["lv"] = (lo, hi, gm)
+                        # the saved Levels are the display range: no automatic stretch on top
+                        row["lohi"] = (0.0, 1.0)
+                    except Exception:
+                        log_traceback()
+                row["_pm"] = None
+                row["status"] = ((row.get("status") or "") + ", its saved Levels").lstrip(", ")
+                return True
+
+            def _add_current(self):
+                """Load Current Image (v9.9.7): the main window's image(s), each as its own image
+                with its own settings, where they are on its canvas. They take the place of the
+                images loaded from the main window before (no copies of the same picture); images
+                added from files stay. One undo step."""
+                a = self.app
+                img = getattr(a, 'image', None)
+                if img is None or img.isNull():
+                    QMessageBox.information(self, "Multi-Image Overlay", "No image is open in the main window.")
+                    return False
+                if self._bg is not None:
+                    self._status("Wait until the current step has finished, then load the current image.")
+                    return False
+                self._push_undo()
+                self._undo_hold = True
+                try:
+                    old = [r for r in self.rows if r.get("from_main")]
+                    keep = [r for r in self.rows if not r.get("from_main")]
+                    for r in old:
+                        if r is self._crop_edit:
+                            self._crop_edit = None
+                        if r.get("_item") is not None:
+                            self.view._scene.removeItem(r["_item"]); r["_item"] = None
+                    self.rows = []
+                    if old and not keep:
+                        self.master["crop"] = None
+                    a._multi_overlay_seed(self)
+                    new = list(self.rows)
+                    self.rows = new + keep               # the main window's images first (the base)
+                finally:
+                    self._undo_hold = False
+                if not new:
+                    self._refresh_all(select=None)
+                    return False
+                self._live_mark_seeded()
+                self._refresh_all(select=0)
+                self.view.fit()
+                self._status("Loaded %d image%s from the main window%s." % (
+                    len(new), "" if len(new) == 1 else "s", " (in place of the earlier copies)" if old else ""))
+                return True
+
+            def _mime_paths(self, md):
+                """Image files in a drop / on the clipboard (all of them; the main window's
+                reader, so the same payloads work here as there)."""
+                return [p for p in self.app._droppable_images(md) if os.path.isfile(p)]
+
+            def _add_from_mime(self, md, what):
+                """Add every image file of `md`, else its picture (a copied or dragged image)."""
+                if self._bg is not None:
+                    self._status("Wait until the current step has finished (or press Stop), then add the images.")
+                    return
+                ps = self._mime_paths(md)
+                if ps:
+                    self._add_paths(ps); return
+                img = None
+                if md is QApplication.clipboard().mimeData():
+                    img = self.app._clipboard_qimage()      # the main window's clipboard reader
+                elif md is not None and md.hasImage():
+                    img = QImage(md.imageData())
+                if img is None or img.isNull():
+                    self._status("There is no image to add (%s)." % what.lower())
+                    return
+                self._add_array(self._qimage_to_array(img), "%s %d" % (what, len(self.rows) + 1))
+                self.view.fit()
+
+            def _paste(self):
+                self._add_from_mime(QApplication.clipboard().mimeData(), "Pasted image")
+
+            def dragEnterEvent(self, e):
+                md = e.mimeData()
+                if md.hasUrls() or md.hasImage() or md.hasText():
+                    e.acceptProposedAction()
+
+            def dragMoveEvent(self, e):
+                self.dragEnterEvent(e)
+
+            def dropEvent(self, e):
+                md = e.mimeData()
+                # keep what was dropped: the drag's data is gone once the event returns
+                ps = self._mime_paths(md)
+                img = QImage(md.imageData()) if not ps and md.hasImage() else None
+                e.acceptProposedAction()
+                if ps:
+                    QTimer.singleShot(0, lambda: self._add_paths(ps) if self._bg is None else
+                                      self._status("Wait until the current step has finished, then drop the images."))
+                elif img is not None and not img.isNull():
+                    holder = QMimeData(); holder.setImageData(img)
+                    QTimer.singleShot(0, lambda: self._add_from_mime(holder, "Dropped image"))
+
+            # ================================================================ geometry
+            @staticmethod
+            def _geom(row):
+                return {k: row[k] for k in ("cx", "cy", "s", "th", "q", "fh")}
+
+            def _set_geom(self, row, base=None, **kw):
+                if base is not None:
+                    for k, v in base.items():
+                        row[k] = v
+                for k, v in kw.items():
+                    row[k] = v
+                self._update_matrix(row)
+
+            @staticmethod
+            def _matrix_of(row):
+                H, W = row["shape"]
+                phi = np.radians(row["th"] + 90.0 * row["q"])
+                c, sn = np.cos(phi), np.sin(phi)
+                s = row["s"]
+                L = np.array([[c * s, -sn * s], [sn * s, c * s]]) @ np.diag([-1.0 if row["fh"] else 1.0, 1.0])
+                t = np.array([row["cx"], row["cy"]]) - L @ np.array([W / 2.0, H / 2.0])
+                M = np.eye(3)
+                M[:2, :2] = L; M[:2, 2] = t
+                return M
+
+            def _update_matrix(self, row):
+                row["M"] = self._matrix_of(row)
+                it = row.get("_item")
+                if it is not None:
+                    it.setTransform(_mio_qtransform(row["M"]))
+
+            def _set_from_matrix(self, row, M):
+                """Parameters from any similarity matrix (image px -> canvas px), mirrors included."""
+                H, W = row["shape"]
+                L = np.array(M[:2, :2], dtype=np.float64)
+                fh = bool(np.linalg.det(L) < 0)
+                if fh:
+                    L = L @ np.diag([-1.0, 1.0])
+                s = float(np.sqrt(abs(np.linalg.det(L))))
+                phi = float(np.degrees(np.arctan2(L[1, 0], L[0, 0])))
+                q = int(round(phi / 90.0))
+                c = M @ np.array([W / 2.0, H / 2.0, 1.0])
+                row.update(cx=float(c[0]), cy=float(c[1]), s=s, th=phi - 90.0 * q, q=q % 4, fh=fh)
+                self._update_matrix(row)
+
+            def _apply_world(self, D, rows=None):
+                """Move images by the canvas transform D (canvas px -> canvas px)."""
+                for r in (self.rows if rows is None else rows):
+                    self._set_from_matrix(r, D @ r["M"])
+
+            @staticmethod
+            def _rot_about(P, deg):
+                c, sn = np.cos(np.radians(deg)), np.sin(np.radians(deg))
+                return np.array([[c, -sn, P[0] - c * P[0] + sn * P[1]], [sn, c, P[1] - sn * P[0] - c * P[1]], [0, 0, 1.0]])
+
+            def _crop_corners(self, row):
+                H, W = row["shape"]
+                x0, y0, x1, y1 = row.get("crop") or (0.0, 0.0, float(W), float(H))
+                return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+
+            @staticmethod
+            def _to_world(row, q):
+                v = row["M"] @ np.array([q[0], q[1], 1.0])
+                return (float(v[0]), float(v[1]))
+
+            @staticmethod
+            def _to_image(row, w):
+                v = np.linalg.inv(row["M"]) @ np.array([w[0], w[1], 1.0])
+                return (float(v[0]), float(v[1]))
+
+            def _crop_center_world(self, row):
+                c = self._crop_corners(row)
+                return self._to_world(row, ((c[0][0] + c[2][0]) / 2.0, (c[0][1] + c[2][1]) / 2.0))
+
+            def _footprint(self, row, M=None):
+                """Box (x0, y0, x1, y1) the image covers on the canvas (its crop only)."""
+                if M is None:
+                    M = row.get("M")
+                    if M is None:
+                        M = self._matrix_of(row)
+                pts = np.array([[x, y, 1.0] for x, y in self._crop_corners(row)]).T
+                q = M @ pts
+                return (float(q[0].min()), float(q[1].min()), float(q[0].max()), float(q[1].max()))
+
+            def _union_frame(self, exclude=None):
+                boxes = [self._footprint(r) for r in self.rows if r["show"] and r is not exclude]
+                if not boxes:
+                    return None
+                b = np.array(boxes)
+                return (float(b[:, 0].min()), float(b[:, 1].min()), float(b[:, 2].max()), float(b[:, 3].max()))
+
+            def _frame(self):
+                """The picture: the Whole Picture crop, or just large enough for every shown image
+                (plus the border), in whole canvas pixels."""
+                c = self.master.get("crop")
+                if c is None:
+                    f = self._union_frame()
+                    if f is None:
+                        return None
+                    m = float(self.master.get("margin", 0))
+                    f = (f[0] - m, f[1] - m, f[2] + m, f[3] + m)
+                else:
+                    f = c
+                x0, y0 = np.floor(f[0] + 1e-6), np.floor(f[1] + 1e-6)
+                x1, y1 = np.ceil(f[2] - 1e-6), np.ceil(f[3] - 1e-6)
+                return (float(x0), float(y0), float(max(x1, x0 + 1)), float(max(y1, y0 + 1)))
+
+            # backward-compatible name
+            def _view_frame(self):
+                return self._frame()
+
+            def _row_at(self, p):
+                """Topmost shown image under canvas point p (inside its crop), or None."""
+                for i in range(len(self.rows) - 1, -1, -1):
+                    row = self.rows[i]
+                    if not row["show"]:
+                        continue
+                    H, W = row["shape"]
+                    q = self._to_image(row, p)
+                    x0, y0, x1, y1 = row.get("crop") or (0.0, 0.0, float(W), float(H))
+                    if row is self._crop_edit:
+                        x0, y0, x1, y1 = 0.0, 0.0, float(W), float(H)
+                    if x0 <= q[0] <= x1 and y0 <= q[1] <= y1:
+                        return i
+                return None
+
+            def _snap(self, row, tol):
+                """Snap a dragged image's edges / center to the other images' (and the picture's)
+                within tol canvas px. Returns (dx, dy, guides)."""
+                fb = self._footprint(row)
+                xs_m = (fb[0], (fb[0] + fb[2]) / 2.0, fb[2]); ys_m = (fb[1], (fb[1] + fb[3]) / 2.0, fb[3])
+                others = [self._footprint(r) for r in self.rows if r["show"] and r is not row]
+                if self.master.get("crop") is not None:
+                    others.append(tuple(self.master["crop"]))
+                best_x, best_y = None, None
+                for o in others:
+                    for xo in (o[0], (o[0] + o[2]) / 2.0, o[2]):
+                        for xm in xs_m:
+                            d = xo - xm
+                            if abs(d) <= tol and (best_x is None or abs(d) < abs(best_x[0])):
+                                best_x = (d, xo, o)
+                    for yo in (o[1], (o[1] + o[3]) / 2.0, o[3]):
+                        for ym in ys_m:
+                            d = yo - ym
+                            if abs(d) <= tol and (best_y is None or abs(d) < abs(best_y[0])):
+                                best_y = (d, yo, o)
+                guides = []
+                dx = best_x[0] if best_x else 0.0
+                dy = best_y[0] if best_y else 0.0
+                if best_x:
+                    o = best_x[2]
+                    guides.append(((best_x[1], min(o[1], fb[1] + dy)), (best_x[1], max(o[3], fb[3] + dy))))
+                if best_y:
+                    o = best_y[2]
+                    guides.append(((min(o[0], fb[0] + dx), best_y[1]), (max(o[2], fb[2] + dx), best_y[1])))
+                return dx, dy, guides
+
+            # ================================================================ display
+            def _composition(self):
+                m = self.mode_combo.currentData() or "normal"
+                return {"fluorescence": QPainter.CompositionMode_Plus,
+                        "stained": QPainter.CompositionMode_Multiply}.get(m, QPainter.CompositionMode_SourceOver)
+
+            def _bg_rgb(self):
+                return (0.0, 0.0, 0.0) if (self.mode_combo.currentData() or "normal") == "fluorescence" else (1.0, 1.0, 1.0)
+
+            def _bg_qcolor(self):
+                r, g, b = self._bg_rgb()
+                return QColor(int(r * 255), int(g * 255), int(b * 255))
+
+            def _tile(self, row, rgb, alpha, mode, kr):
+                """(color float HxWx3, coverage HxW) of one image, as it is shown: its colors (or its
+                bands in a display color), opacity and crop. Used by the canvas and the export."""
+                if row.get("inverted"):
+                    rgb = 1.0 - rgb
+                col = self.GO.CHANNEL_RGB.get(row.get("color"))
+                lv = row.get("lv")              # Levels set by the user (black, white, gamma; 0..1 as shown)
+                if col is None:
+                    if lv:
+                        # set by the user: on screen and in the saved picture alike
+                        lo, hi, gm = float(lv[0]), float(lv[1]), float(lv[2])
+                    else:
+                        # the stretch of faint 16-bit files is for the screen only: saved
+                        # pictures keep the pixel values
+                        lo, hi = (0.0, 1.0) if self._raw_export else (row.get("lohi") or (0.0, 1.0))
+                        if row.get("inverted"):
+                            lo, hi = 1.0 - hi, 1.0 - lo
+                        gm = 1.0
+                    hi = lo + (hi - lo) / max(0.05, row["gain"] / 100.0)
+                    tile = np.clip((rgb - lo) / max(1e-6, hi - lo), 0.0, 1.0).astype(np.float32)
+                    if abs(gm - 1.0) > 0.01:
+                        tile = np.power(tile, gm).astype(np.float32)
+                else:
+                    if lv:
+                        rgb = self._levels(rgb, lv)
+                    inv = self._row_dark_bands(row)
+                    sig = self.GO.signal(rgb, alpha, invert=inv, gain=row["gain"] / 100.0)
+                    if self.GO.channel_kind(row.get("color")) == "stain" and mode != "fluorescence":
+                        # a stain looks like the stained gel (its own background, dye-like depth)
+                        tile = self.GO.stain_colorize(sig, row.get("color"))
+                    else:
+                        tile = self.GO.colorize(sig, col, "white" if mode == "stained" else "black").astype(np.float32)
+                h, w = rgb.shape[:2]
+                a = np.ones((h, w), np.float32) if alpha is None else (alpha > 0.5).astype(np.float32)
+                if row.get("crop") is not None:
+                    x0, y0, x1, y1 = row["crop"]
+                    cm = np.zeros((h, w), np.float32)
+                    cm[max(0, int(round(y0 * kr))):max(0, int(round(y1 * kr))),
+                       max(0, int(round(x0 * kr))):max(0, int(round(x1 * kr)))] = 1.0
+                    if row is not self._crop_edit:
+                        a = a * cm
+                a = a * (row["opacity"] / 100.0)
+                return tile, a
+
+            @staticmethod
+            def _row_dark_bands(row):
+                """True when the bands of `row` are dark in the picture as shown (after Invert):
+                its Bands setting, or Auto: the bands as the picture was loaded (its own
+                polarity, or the one set on load); ticking Invert then swaps them."""
+                inv = {"dark": True, "light": False}.get(row.get("bands"))
+                if inv is None:
+                    inv = not (bool(row["light0"]) != bool(row.get("inv0", False)))
+                return bool(inv)
+
+            @staticmethod
+            def _levels(a, lv):
+                """Black point, white point, gamma (0..1) on an image 0..1: the main window's
+                tone curve ((v - black) / (white - black)) ** gamma."""
+                lo, hi, gm = float(lv[0]), float(lv[1]), float(lv[2])
+                t = np.clip((a - lo) / max(1e-6, hi - lo), 0.0, 1.0)
+                return (np.power(t, gm) if abs(gm - 1.0) > 0.01 else t).astype(np.float32)
+
+            def _levels_shown(self, row):
+                """(black, white, gamma) 0..1 the image is shown with now: its own Levels, else the
+                automatic display range of faint 16-bit files (flipped when inverted)."""
+                if row.get("lv"):
+                    return tuple(float(v) for v in row["lv"])
+                lo, hi = row.get("lohi") or (0.0, 1.0)
+                if row.get("inverted"):
+                    lo, hi = 1.0 - hi, 1.0 - lo
+                return (float(lo), float(hi), 1.0)
+
+            def _pixmap(self, row):
+                mode = self.mode_combo.currentData() or "normal"
+                key = (mode, row.get("color"), row["opacity"], row["gain"], row.get("bands"), row.get("inverted"),
+                       row.get("lv"))
+                if row.get("_pm") is not None and row.get("_pm_key") == key:
+                    return row["_pm"]
+                try:
+                    saved = row.get("crop")
+                    row["crop"] = None                     # the crop is drawn by the item itself
+                    tile, a = self._tile(row, row["small"], row.get("alpha_small"), mode, row["k"])
+                    row["crop"] = saved
+                    pre = np.clip(tile * a[:, :, None], 0.0, 1.0)
+                    h, w = a.shape
+                    buf = np.empty((h, w, 4), np.uint8)
+                    buf[..., 0] = (pre[..., 2] * 255.0 + 0.5).astype(np.uint8)
+                    buf[..., 1] = (pre[..., 1] * 255.0 + 0.5).astype(np.uint8)
+                    buf[..., 2] = (pre[..., 0] * 255.0 + 0.5).astype(np.uint8)
+                    buf[..., 3] = (np.clip(a, 0, 1) * 255.0 + 0.5).astype(np.uint8)
+                    q = QImage(buf.data, w, h, w * 4, QImage.Format_ARGB32_Premultiplied).copy()
+                    row["_pm"] = QPixmap.fromImage(q)
+                    row["_pm_key"] = key
+                except Exception:
+                    log_traceback()
+                    row["_pm"] = None
+                return row["_pm"]
+
+            def _thumb(self, row):
+                pm = self._pixmap(row)
+                if pm is None:
+                    return QIcon()
+                t = pm.scaled(112, 80, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                bg = QPixmap(t.size()); bg.fill(self._bg_qcolor())
+                p = QPainter(bg)
+                p.setCompositionMode(self._composition())
+                p.drawPixmap(0, 0, t)
+                p.end()
+                return QIcon(bg)
+
+            def _new_item(self, row):
+                it = _MioItem(self, row)
+                row["_item"] = it
+                self.view._scene.addItem(it)
+                it.setTransform(_mio_qtransform(row["M"]))
+
+            def _refresh_items(self):
+                """Scene items in list order (z), shown / hidden."""
+                for z, row in enumerate(self.rows):
+                    it = row.get("_item")
+                    try:
+                        gone = it is not None and it.scene() is not self.view._scene
+                    except RuntimeError:
+                        gone = True
+                    if gone:
+                        # its picture was taken off the canvas while the row was set aside
+                        # (Load Current Image re-reads the main window's images): put it back
+                        row["_item"] = it = None
+                    if it is None:
+                        self._new_item(row); it = row["_item"]
+                    it.setZValue(z)
+                    it.setVisible(bool(row["show"]))
+                    it.setTransform(_mio_qtransform(row["M"]))
+                    it.prepareGeometryChange()
+                    it.update()
+                live = {id(r.get("_item")) for r in self.rows}
+                for it in list(self.view._scene.items()):
+                    if id(it) not in live:
+                        self.view._scene.removeItem(it)
+                self.view.viewport().update()
+
+            def _refresh_list(self, select=None):
+                self._busy = True
+                try:
+                    self.list.clear()
+                    it = QListWidgetItem("Whole Picture")
+                    it.setToolTip("The merged picture: crop, turn and straighten it as one image.")
+                    f = it.font(); f.setBold(True); it.setFont(f)
+                    self.list.addItem(it)
+                    for i, row in enumerate(self.rows):
+                        tag = "Reference · " if i == 0 else ""
+                        li = QListWidgetItem(self._thumb(row), "%s%s\n%s" % (tag, row["name"], self._status_text(row)))
+                        li.setFlags(li.flags() | Qt.ItemIsUserCheckable)
+                        li.setCheckState(Qt.Checked if row["show"] else Qt.Unchecked)
+                        li.setToolTip(row.get("path") or row["name"])
+                        self.list.addItem(li)
+                    if select is not None:
+                        self.sel = select if (select is not None and 0 <= select < len(self.rows)) else None
+                    self.list.setCurrentRow(0 if self.sel is None else self.sel + 1)
+                finally:
+                    self._busy = False
+
+            def _status_text(self, row):
+                extra = []
+                if row.get("inverted"):
+                    extra.append("inverted")
+                if row.get("crop") is not None:
+                    extra.append("cropped")
+                st = row.get("status") or ""
+                return st + ("" if not extra else (" (" if st else "(") + ", ".join(extra) + ")")
+
+            def _refresh_all(self, select=None):
+                self._refresh_items()
+                self._refresh_list(select=select)
+                self._sync_panel()
+                self._update_buttons()
+                self._status(self._default_hint())
+
+            def _live_changed(self, row):
+                """Cheap update while dragging: the transform is already set; repaint."""
+                self.view.viewport().update()
+                if row is not None and self.sel is not None and self.sel < len(self.rows) and self.rows[self.sel] is row:
+                    self._sync_spins()
+
+            def _commit(self, snap, status=None, row=None):
+                """End of a hand change: one undo step, status, list."""
+                if snap is not None and self._state_differs(snap):
+                    self._undo.append(snap); self._redo.clear()
+                    if row is not None and status:
+                        row["status"] = status
+                self._after_change()
+
+            def _after_change(self, refit=False):
+                self._refresh_items()
+                if self.sel is not None and self.sel < len(self.rows):
+                    li = self.list.item(self.sel + 1)
+                    if li is not None:
+                        row = self.rows[self.sel]
+                        self._busy = True
+                        li.setText("%s%s\n%s" % ("Reference · " if self.sel == 0 else "", row["name"], self._status_text(row)))
+                        self._busy = False
+                self._sync_panel()
+                self._update_buttons()
+                if refit:
+                    self.view.fit()
+
+            def _zoom_changed(self):
+                self.zoom_label.setText("%d%%" % int(round(self.view.scale_now() * 100)))
+
+            def _sync_auto_opacity(self):
+                """Auto Overlap shows overlapped images at 50 % in their own colors (Normal) to see
+                through them; colors add (Fluorescence) or darken (Stained) instead, where half
+                opacity only dims an image: those images are shown at 100 % there and at 50 %
+                again in Normal. An opacity the user set is left alone."""
+                full = (self.mode_combo.currentData() or "normal") != "normal"
+                for r in self.rows:
+                    if r.get("auto_op"):
+                        v = 100 if full else 50
+                        if r["opacity"] != v:
+                            r["opacity"] = v; r["_pm"] = None
+
+            def _mode_changed(self, *_a):
+                if self._busy:
+                    return
+                self._push_undo()
+                self._sync_auto_opacity()
+                for r in self.rows:
+                    r["_pm"] = None
+                self._refresh_all(select=self.sel)
+
+            # ================================================================ selection / panel
+            def _sel(self):
+                return self.sel
+
+            def select(self, i):
+                if self._crop_edit is not None and (i is None or self.rows[i] is not self._crop_edit):
+                    self._end_crop(apply=True)
+                self.sel = i if (i is not None and 0 <= i < len(self.rows)) else None
+                self._busy = True
+                try:
+                    self.list.setCurrentRow(0 if self.sel is None else self.sel + 1)
+                finally:
+                    self._busy = False
+                self._sync_panel()
+                self._update_buttons()
+                self.view.viewport().update()
+
+            def _list_row_changed(self, r):
+                if self._busy:
+                    return
+                self.select(None if r <= 0 else r - 1)
+
+            def _list_item_changed(self, li):
+                if self._busy:
+                    return
+                r = self.list.row(li) - 1
+                if 0 <= r < len(self.rows):
+                    v = li.checkState() == Qt.Checked
+                    if v != self.rows[r]["show"]:
+                        self._push_undo()
+                        self.rows[r]["show"] = v
+                        self._refresh_items(); self._update_buttons()
+
+            def _sync_spins(self):
+                s = self.sel
+                if s is None or s >= len(self.rows):
+                    return
+                row = self.rows[s]
+                self._busy = True
+                try:
+                    c = self._crop_center_world(row)
+                    self.nx.setValue(c[0]); self.ny.setValue(c[1])
+                    self.ns.setValue(row["s"] * 100.0)
+                    self.nt.setValue(row["th"] + 90.0 * row["q"])
+                finally:
+                    self._busy = False
+
+            def _sync_panel(self):
+                s = self.sel
+                self.stack.setCurrentIndex(1 if s is None else 0)
+                self._busy = True
+                try:
+                    self.mcrop_btn.setChecked(self._master_edit)
+                    if s is not None and s < len(self.rows):
+                        row = self.rows[s]
+                        nm = row["name"] if len(row["name"]) <= 44 else row["name"][:20] + "..." + row["name"][-20:]
+                        self._sel_group.setTitle(("Reference: " if s == 0 else "Selected: ") + nm)
+                        self.color_combo.setCurrentIndex(max(0, self.color_combo.findData(row.get("color") or "original")))
+                        self.op_slider.setValue(int(row["opacity"]))
+                        self.gain_slider.setValue(int(row["gain"]))
+                        self.inv_cb.setChecked(bool(row.get("inverted")))
+                        self.bands_combo.setCurrentIndex(max(0, self.bands_combo.findData(row.get("bands") or "auto")))
+                        self.bands_combo.setEnabled(self.GO.CHANNEL_RGB.get(row.get("color")) is not None)
+                        self.crop_btn.setChecked(self._crop_edit is row)
+                        self._sync_levels(row)
+                finally:
+                    self._busy = False
+                self._sync_spins()
+
+            def _lv_max(self, row):
+                return 65535 if np.asarray(row["arr"]).dtype == np.uint16 else 255
+
+            def _sync_levels(self, row):
+                """Levels sliders, value labels and histogram of `row` (signals blocked)."""
+                mx = self._lv_max(row)
+                b, w, gm = self._levels_shown(row)
+                for sl in (self.bp_slider, self.wp_slider, self.gm_slider):
+                    sl.blockSignals(True)
+                try:
+                    self.bp_slider.setRange(0, mx); self.wp_slider.setRange(0, mx)
+                    self.bp_slider.setValue(int(round(b * mx))); self.wp_slider.setValue(int(round(w * mx)))
+                    self.gm_slider.setValue(int(round(gm * 100)))
+                finally:
+                    for sl in (self.bp_slider, self.wp_slider, self.gm_slider):
+                        sl.blockSignals(False)
+                self.bp_label.setText(str(self.bp_slider.value())); self.wp_label.setText(str(self.wp_slider.value()))
+                self.gm_label.setText("%.2f" % (self.gm_slider.value() / 100.0))
+                key = bool(row.get("inverted"))
+                if row.get("_hist_key") != key:
+                    g = row["small"].mean(axis=2)
+                    a = row.get("alpha_small")
+                    v = g[a > 0.5] if a is not None and np.any(a > 0.5) else g.ravel()
+                    if key:
+                        v = 1.0 - v
+                    row["_hist"] = np.histogram(v, bins=256, range=(0.0, 1.0))[0]
+                    row["_hist_key"] = key
+                self.lv_hist.set_data(row["_hist"], b, w)
+
+            def _set_levels(self, lv):
+                if self.sel is None or self.sel >= len(self.rows):
+                    return
+                self._set_prop("lv", lv)
+                self._busy = True
+                try:
+                    self._sync_levels(self.rows[self.sel])
+                finally:
+                    self._busy = False
+
+            def _reset_levels(self):
+                """Reset Levels: the image's own range, band brightness 100% and opacity 100%, one
+                undo step."""
+                if self.sel is None or self.sel >= len(self.rows):
+                    return
+                row = self.rows[self.sel]
+                if row.get("lv") is None and int(row.get("gain", 100)) == 100 and int(row.get("opacity", 100)) == 100:
+                    return
+                self._spin_commit()
+                self._undo.append(self._snapshot()); self._redo.clear()
+                row["lv"] = None; row["gain"] = 100; row["opacity"] = 100; row["auto_op"] = False
+                row["_pm"] = None
+                self._busy = True
+                try:
+                    self.gain_slider.setValue(100); self.op_slider.setValue(100)
+                    self._sync_levels(row)
+                finally:
+                    self._busy = False
+                if row.get("_item") is not None:
+                    row["_item"].update()
+                li = self.list.item(self.sel + 1)
+                if li is not None:
+                    self._busy = True; li.setIcon(self._thumb(row)); self._busy = False
+                self._after_change()
+
+            def _lv_changed(self, *_a):
+                if self._busy or self.sel is None or self.sel >= len(self.rows):
+                    return
+                row = self.rows[self.sel]
+                mx = float(self._lv_max(row))
+                b, w = self.bp_slider.value(), self.wp_slider.value()
+                if w <= b:                      # the two points never cross
+                    if self.sender() is self.bp_slider:
+                        b = max(0, w - 1)
+                    else:
+                        w = min(int(mx), b + 1)
+                self._set_levels((b / mx, w / mx, self.gm_slider.value() / 100.0))
+
+            def _optimized_levels(self, row):
+                """(black, white, gamma) fractions at the feet of `row`'s histogram as shown
+                (after its Invert), gamma kept; None when there is no clear range."""
+                try:
+                    arr = np.asarray(row["arr"])
+                    # v9.9.7: a cropped image is optimized on the part that is shown (a photo
+                    # cropped to its gel: the bench and light box around it no longer count)
+                    cr = row.get("crop")
+                    if cr is not None:
+                        H_, W_ = row["shape"]
+                        fy, fx = arr.shape[0] / float(H_), arr.shape[1] / float(W_)
+                        x0, y0, x1, y1 = (int(round(cr[0] * fx)), int(round(cr[1] * fy)),
+                                          int(round(cr[2] * fx)), int(round(cr[3] * fy)))
+                        x0, y0 = max(0, x0), max(0, y0)
+                        x1, y1 = min(arr.shape[1], x1), min(arr.shape[0], y1)
+                        if x1 - x0 >= 8 and y1 - y0 >= 8:
+                            arr = arr[y0:y1, x0:x1]
+                    res = self.app._levels_feet_from_array(arr, inverted=bool(row.get("inverted")))
+                except Exception:
+                    log_traceback(); res = None
+                if not res:
+                    return None
+                b, w = res
+                if not w > b:
+                    return None
+                mx = float(self._lv_max(row))
+                return (float(b) / mx, float(w) / mx, float(self._levels_shown(row)[2]))
+
+            def _optimize_levels(self):
+                """Black and white points at the feet of the histogram: the main window's
+                Optimize Levels (same rule, on the image as shown: its crop)."""
+                if self.sel is None or self.sel >= len(self.rows):
+                    return
+                lv = self._optimized_levels(self.rows[self.sel])
+                if lv is None:
+                    self._status("Optimize Levels: no clear histogram range in this image."); return
+                self._set_levels(lv)
+                self._spin_commit()
+
+            def _update_buttons(self):
+                n = len(self.rows)
+                s = self.sel
+                busy = self._bg is not None
+                for b in (self.copy_btn, self.openmain_btn):
+                    b.setEnabled(n >= 1 and not busy)
+                self.align_all_btn.setEnabled(n >= 2 and not busy)
+                self.lineup_btn.setEnabled(sum(1 for r in self.rows if r["show"]) >= 2 and not busy)
+                self.align_one_btn.setEnabled(n >= 2 and bool(s) and not busy)
+                row = self.rows[s] if s is not None and s < n else None
+                self.uncrop_btn.setEnabled(bool(row and row.get("crop") is not None))
+                self.up_btn.setEnabled(bool(s) and not busy)
+                self.dn_btn.setEnabled(s is not None and s < n - 1 and not busy)
+                self.ref_btn.setEnabled(bool(s))
+                self.rm_btn.setEnabled(s is not None)
+                self.undo_btn.setEnabled(bool(self._undo) and not busy)
+                self.redo_btn.setEnabled(bool(self._redo) and not busy)
+                self.mfit_btn.setEnabled(True)
+                self.mfit_btn.setChecked(self.master.get("crop") is None)
+                for b in (self.mstraight_btn, self.mrotl_btn, self.mrotr_btn, self.mfliph_btn, self.mflipv_btn,
+                          self.mcrop_btn, self.mgelcrop_btn):
+                    b.setEnabled(n >= 1 and not busy)
+                self.gelcrop_btn.setEnabled(row is not None and not busy)
+                img = getattr(self.app, 'image', None)
+                self.add_cur_btn.setEnabled(img is not None and not img.isNull())
+
+            def _set_prop(self, key, val):
+                if self._busy or self.sel is None or self.sel >= len(self.rows):
+                    return
+                row = self.rows[self.sel]
+                if row.get(key) == val:
+                    return
+                snap = self._snapshot()
+                row[key] = val
+                row["_pm"] = None
+                if key == "opacity":
+                    row["auto_op"] = False          # the user's own opacity is kept as it is
+                if key == "inverted":
+                    # v9.9.7: Invert runs Optimize Levels on the image (same undo step), and the
+                    # histogram shows the inverted image at once
+                    lv = self._optimized_levels(row)
+                    if lv is not None:
+                        row["lv"] = lv
+                    self._busy = True
+                    try:
+                        self._sync_levels(row)
+                    finally:
+                        self._busy = False
+                # sliders send many values: one undo step per burst
+                if key in ("opacity", "gain", "lv"):
+                    if self._spin_snap is None:
+                        self._spin_snap = snap
+                    self._spin_timer.start()
+                else:
+                    self._undo.append(snap); self._redo.clear()
+                if key == "color":
+                    self._follow_colors()
+                    self.bands_combo.setEnabled(self.GO.CHANNEL_RGB.get(val) is not None)
+                row["_item"].update()
+                li = self.list.item(self.sel + 1)
+                if li is not None and key not in ("opacity", "gain", "lv"):
+                    self._busy = True
+                    li.setIcon(self._thumb(row))
+                    li.setText("%s%s\n%s" % ("Reference · " if self.sel == 0 else "", row["name"], self._status_text(row)))
+                    self._busy = False
+                self._update_buttons()
+                self.view.viewport().update()
+
+            def _set(self, i, key, val):
+                """Set a property of image i (kept for scripts and tests)."""
+                old = self.sel
+                self.sel = i
+                try:
+                    self._set_prop(key, val)
+                finally:
+                    self.sel = old
+
+            def _spin_commit(self):
+                if self._spin_snap is not None:
+                    if self._state_differs(self._spin_snap):
+                        self._undo.append(self._spin_snap); self._redo.clear()
+                    self._spin_snap = None
+                    self._update_buttons()
+                    if self.sel is not None and self.sel < len(self.rows):
+                        li = self.list.item(self.sel + 1)
+                        if li is not None:
+                            self._busy = True; li.setIcon(self._thumb(self.rows[self.sel])); self._busy = False
+
+            def _follow_colors(self):
+                """Merge follows the colors: only stain colors -> Stained, only fluorescence colors ->
+                Fluorescence, back to Normal when every image shows its own colors."""
+                kinds = {self.GO.channel_kind(r["color"]) for r in self.rows if r["show"]}
+                cur = self.mode_combo.currentData()
+                want = None
+                if kinds == {"stain"} and cur != "stained":
+                    want = "stained"
+                elif kinds == {"fluor"} and cur != "fluorescence":
+                    want = "fluorescence"
+                elif kinds == {None} and cur != "normal":
+                    want = "normal"
+                if want:
+                    self._busy = True
+                    self.mode_combo.setCurrentIndex(max(0, self.mode_combo.findData(want)))
+                    self._busy = False
+                    self._sync_auto_opacity()
+                    for r in self.rows:
+                        r["_pm"] = None
+                    if self.sel is not None and self.sel < len(self.rows):
+                        self._busy = True
+                        try:
+                            self.op_slider.setValue(int(self.rows[self.sel]["opacity"]))
+                        finally:
+                            self._busy = False
+                    self.view.viewport().update()
+
+            def _nudge_changed(self, *_a):
+                s = self.sel
+                if self._busy or s is None or s >= len(self.rows):
+                    return
+                if self._spin_snap is None:
+                    self._spin_snap = self._snapshot()
+                self._spin_timer.start()
+                row = self.rows[s]
+                tot = self.nt.value()
+                q = row["q"]
+                th = tot - 90.0 * q
+                row["s"] = self.ns.value() / 100.0
+                row["th"] = th
+                self._update_matrix(row)
+                c = self._crop_center_world(row)
+                row["cx"] += self.nx.value() - c[0]; row["cy"] += self.ny.value() - c[1]
+                self._update_matrix(row)
+                row["status"] = "adjusted by hand" if s else row["status"]
+                self.view.viewport().update()
+
+            def _nudge(self, dx, dy):
+                s = self.sel
+                if s is None:
+                    return
+                if self._spin_snap is None:
+                    self._spin_snap = self._snapshot()
+                self._spin_timer.start()
+                row = self.rows[s]
+                row["cx"] += dx; row["cy"] += dy
+                self._update_matrix(row)
+                self._sync_spins()
+                self.view.viewport().update()
+
+            def _scale_selected(self, f):
+                s = self.sel
+                if s is None:
+                    return
+                self._push_undo()
+                row = self.rows[s]
+                c = np.array(self._crop_center_world(row))
+                cc = c + (np.array([row["cx"], row["cy"]]) - c) * f
+                self._set_geom(row, s=row["s"] * f, cx=float(cc[0]), cy=float(cc[1]))
+                self._after_change()
+
+            # ================================================================ undo
+            def _snapshot(self):
+                return {"rows": [(r, {k: r[k] for k in self.STATE_KEYS}) for r in self.rows],
+                        "master": dict(self.master), "mode": self.mode_combo.currentData(),
+                        "sel": self.sel}
+
+            def _state_differs(self, snap):
+                # rows compared by identity: a row replaced (a turn put into its pixels) is a
+                # change; comparing the rows' contents compared their pixel arrays (an error
+                # when their sizes differ)
+                old = [r for r, _v in snap["rows"]]
+                if len(old) != len(self.rows) or any(a is not b for a, b in zip(old, self.rows)) \
+                        or snap["master"] != self.master or snap["mode"] != self.mode_combo.currentData():
+                    return True
+                for r, v in snap["rows"]:
+                    for k in self.STATE_KEYS:
+                        a, b = v.get(k), r.get(k)
+                        if isinstance(a, float) or isinstance(b, float):
+                            try:
+                                if abs(float(a) - float(b)) > 1e-9:
+                                    return True
+                            except (TypeError, ValueError):
+                                return True
+                        elif isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
+                            try:
+                                if not np.array_equal(np.asarray(a), np.asarray(b)):
+                                    return True
+                            except Exception:
+                                return True
+                        elif a != b:
+                            return True
+                return False
+
+            # Undo keeps removed images alive (their pixels); at most this much of them
+            UNDO_DEAD_BYTES = 150 * 1024 * 1024
+
+            @staticmethod
+            def _row_bytes(r):
+                n = 0
+                for k in ("arr", "small", "alpha_small"):
+                    v = r.get(k)
+                    if isinstance(v, np.ndarray):
+                        n += v.nbytes
+                return n
+
+            def _trim_undo_memory(self):
+                """v9.9.7: undo steps that are the only holders of removed images are dropped
+                (oldest first) once those images take more than UNDO_DEAD_BYTES; the last 3
+                steps always stay."""
+                try:
+                    live = {id(r) for r in self.rows}
+                    while len(self._undo) > 3:
+                        dead = {}
+                        for snap in list(self._undo) + list(self._redo):
+                            for r, _v in snap["rows"]:
+                                if id(r) not in live:
+                                    dead[id(r)] = r
+                        if sum(self._row_bytes(r) for r in dead.values()) <= self.UNDO_DEAD_BYTES:
+                            break
+                        if self._redo:
+                            self._redo.pop(0)
+                        else:
+                            del self._undo[0]
+                except Exception:
+                    log_traceback()
+
+            def closeEvent(self, e):
+                # the images stay for the next time the window opens; their screen copies and
+                # the memory they used go back to the system
+                try:
+                    for r in self.rows:
+                        r["_pm"] = None
+                    # undo steps that would bring back images removed earlier hold their
+                    # pixels: they go when the window closes (the images on it stay)
+                    live = {id(r) for r in self.rows}
+                    self._undo = [sn for sn in self._undo if all(id(r) in live for r, _v in sn["rows"])]
+                    self._redo = [sn for sn in self._redo if all(id(r) in live for r, _v in sn["rows"])]
+                    self._update_buttons()
+                except Exception:
+                    log_traceback()
+                super().closeEvent(e)
+                QTimer.singleShot(0, gba_release_memory)
+
+            def _push_undo(self):
+                if getattr(self, '_undo_hold', False):
+                    return                           # part of a step already recorded
+                self._undo.append(self._snapshot())
+                if len(self._undo) > 200:
+                    del self._undo[0]
+                self._redo.clear()
+                self._trim_undo_memory()
+
+            def _restore(self, snap):
+                self._crop_edit = None; self._master_edit = False
+                self.rows = [r for r, _v in snap["rows"]]
+                for r, v in snap["rows"]:
+                    for k in self.STATE_KEYS:
+                        r[k] = v[k]
+                    r["_pm"] = None
+                    self._update_matrix(r)
+                self.master = dict(snap["master"])
+                self._busy = True
+                self.mode_combo.setCurrentIndex(max(0, self.mode_combo.findData(snap["mode"])))
+                self.margin_spin.setValue(int(self.master.get("margin", 0)))
+                self._busy = False
+                sel = snap.get("sel")
+                self.sel = sel if sel is not None and sel < len(self.rows) else None
+                self._refresh_all(select=self.sel)
+
+            def _do_undo(self):
+                if self._bg is not None:
+                    return
+                self._spin_commit()
+                if not self._undo:
+                    return
+                self._redo.append(self._snapshot())
+                self._restore(self._undo.pop())
+
+            def _do_redo(self):
+                if self._bg is not None or not self._redo:
+                    return
+                self._undo.append(self._snapshot())
+                self._restore(self._redo.pop())
+
+            # ================================================================ list operations
+            def _remove_selected(self):
+                s = self.sel
+                if s is None:
+                    return
+                self._push_undo()
+                row = self.rows.pop(s)
+                if row is self._crop_edit:
+                    self._crop_edit = None
+                if row.get("_item") is not None:
+                    self.view._scene.removeItem(row["_item"])
+                    row["_item"] = None
+                if not self.rows:
+                    # v9.9.7: an empty canvas has no picture to crop; a crop kept from the
+                    # removed images would cut images added later
+                    self.master["crop"] = None
+                self._refresh_all(select=min(s, len(self.rows) - 1) if self.rows else None)
+
+            def _move(self, d):
+                s = self.sel
+                if s is None or not (0 <= s + d < len(self.rows)):
+                    return
+                self._push_undo()
+                self.rows[s], self.rows[s + d] = self.rows[s + d], self.rows[s]
+                self._refresh_all(select=s + d)
+
+            def _gel_box(self, row):
+                """(x0, y0, x1, y1) in image px: the gel or blot of the image (its bands and ladders,
+                with a margin), or None when that is (nearly) the whole image."""
+                import gba_ai_gel as _G
+                a = self._reg_array(row)
+                b = _G._reg_band_box(a, pad=0.15)
+                if b is None:
+                    return None
+                h, w = a.shape[:2]
+                if (b[2] - b[0]) * (b[3] - b[1]) > 0.9 * w * h:
+                    return None
+                # the whole MW ladder stays in: from where its largest size is expected to its
+                # smallest (a faint top band is easily missed by the band area), plus a margin
+                try:
+                    lads = _G.find_mw_ladders(a, self._ladder_sizes())
+                except Exception:
+                    log_traceback(); lads = []
+                b = list(b)
+                for L in lads:
+                    ex = sorted((L.get("expected") or {}).values())
+                    if len(ex) >= 2:
+                        m = 0.06 * (ex[-1] - ex[0]) + 4
+                        b[1] = min(b[1], ex[0] - m); b[3] = max(b[3], ex[-1] + m)
+                    b[0] = min(b[0], L["x"] - 0.04 * w - 4); b[2] = max(b[2], L["x"] + 0.04 * w + 4)
+                k = row["k"]
+                H, W = row["shape"]
+                return (max(0.0, b[0] / k), max(0.0, b[1] / k), min(float(W), b[2] / k), min(float(H), b[3] / k))
+
+            def _crop_to_gels(self, idx=None, undo=True):
+                """Crop the images (indices; None = every image not cropped yet) to their gels.
+                Returns how many were cropped."""
+                if self._crop_edit is not None:
+                    self._end_crop(apply=True)
+                rows = [r for r in self.rows if r.get("crop") is None] if idx is None else \
+                    [self.rows[i] for i in idx if i is not None and 0 <= i < len(self.rows)]
+                if undo:
+                    self._push_undo()
+                n = 0
+                for row in rows:
+                    try:
+                        b = self._gel_box(row)
+                    except Exception:
+                        log_traceback(); b = None
+                    if b is None:
+                        continue
+                    # keep the center where it is on the canvas
+                    row["crop"] = b
+                    n += 1
+                if n == 0 and undo and self._undo:
+                    self._undo.pop()
+                if n:
+                    self._after_change()
+                if undo:
+                    self._status("Cropped %d image%s to %s gel%s." % (n, "" if n == 1 else "s", "its" if n == 1 else "their",
+                                                                    "" if n == 1 else "s") if n else
+                                 "No gel was found that is smaller than its image: nothing was cropped.")
+                return n
+
+            def _make_reference(self):
+                s = self.sel
+                if not s:
+                    return
+                self._push_undo()
+                self.rows.insert(0, self.rows.pop(s))
+                self._refresh_all(select=0)
+
+            def _reset_alignment(self):
+                s = self.sel
+                if s is None:
+                    return
+                self._push_undo()
+                row = self.rows[s]
+                self._set_geom(row, row.get("G0") or self._geom(row))
+                row.update(crop=None, inverted=bool(row.get("inv0", False)), _pm=None)
+                row["status"] = "reference" if s == 0 else "as added"
+                self._after_change()
+                self._refresh_list(select=s)
+
+            # ================================================================ image tools
+            def _rotate90(self, direction):
+                s = self.sel
+                if s is None:
+                    return
+                self._push_undo()
+                row = self.rows[s]
+                c = self._crop_center_world(row)
+                self._set_from_matrix(row, self._rot_about(c, 90.0 * direction) @ row["M"])
+                self._after_change()
+
+            def _flip(self, horizontal):
+                """Mirror the image in place (left-right or top-bottom as it is shown)."""
+                s = self.sel
+                if s is None:
+                    return
+                self._push_undo()
+                row = self.rows[s]
+                c = self._crop_center_world(row)
+                F = np.array([[-1.0, 0, 2 * c[0]], [0, 1.0, 0], [0, 0, 1.0]]) if horizontal else \
+                    np.array([[1.0, 0, 0], [0, -1.0, 2 * c[1]], [0, 0, 1.0]])
+                self._set_from_matrix(row, F @ row["M"])
+                self._after_change()
+
+            def _reg_array(self, row):
+                """Picture for matching: the display copy, transparent parts filled with the median."""
+                a = row["small"].astype(np.float32)
+                al = row.get("alpha_small")
+                if al is not None and np.any(al <= 0.5) and np.any(al > 0.5):
+                    a = a.copy(); a[al <= 0.5] = np.median(a[al > 0.5], axis=0)
+                if row.get("inverted"):
+                    a = 1.0 - a
+                return a
+
+            def _fluor_note(self):
+                """Status line when a fluorescence color is picked for an image with dark bands:
+                it is shown inverted (light bands on black); its pixels are not changed."""
+                try:
+                    if self.sel is None:
+                        return
+                    row = self.rows[self.sel]
+                    if self.GO.channel_kind(row.get("color")) == "fluor" and self._row_dark_bands(row):
+                        self._status(self.GO.FLUOR_NOTE)
+                except Exception:
+                    log_traceback()
+
+            def _shown_copy(self, row, side=1200, M=None):
+                """The image as it is shown (turned, flipped; its crop), on a level copy of at most
+                `side` px, and the matrix copy px -> canvas px. M: as it would be shown with this
+                matrix instead of its own."""
+                import cv2
+                a = self._reg_array(row)
+                kr = row["k"]
+                if M is None:
+                    M = row["M"]
+                A = M @ np.diag([1.0 / kr, 1.0 / kr, 1.0])          # small px -> canvas
+                fb = self._footprint(row, M)
+                g = min(4.0, float(side) / max(1.0, fb[2] - fb[0], fb[3] - fb[1]))
+                Wc = np.array([[g, 0, -g * fb[0]], [0, g, -g * fb[1]], [0, 0, 1.0]]) @ A
+                w = max(8, int(np.ceil((fb[2] - fb[0]) * g))); h = max(8, int(np.ceil((fb[3] - fb[1]) * g)))
+                if row.get("crop") is not None:
+                    x0, y0, x1, y1 = (int(round(v * kr)) for v in row["crop"])
+                    med = np.median(a[max(0, y0):max(1, y1), max(0, x0):max(1, x1)].reshape(-1, a.shape[-1]), axis=0)
+                    m = np.zeros(a.shape[:2], bool); m[max(0, y0):max(0, y1), max(0, x0):max(0, x1)] = True
+                    a = a.copy(); a[~m] = med
+                else:
+                    med = np.median(a.reshape(-1, a.shape[-1]), axis=0)
+                out = cv2.warpAffine(np.ascontiguousarray(a), Wc[:2].astype(np.float32), (w, h), flags=cv2.INTER_AREA
+                                     if g < 1 else cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
+                                     borderValue=tuple(float(v) for v in med))
+                return out, np.linalg.inv(np.array([[g, 0, -g * fb[0]], [0, g, -g * fb[1]], [0, 0, 1.0]]))
+
+            def _auto_straighten(self):
+                """Level the selected image from its bands (gba_ai_gel.estimate_rotation, measured
+                on the image as it is shown)."""
+                s = self.sel
+                if s is None:
+                    return
+                row = self.rows[s]
+                try:
+                    import gba_ai_gel as _G
+                    QApplication.setOverrideCursor(Qt.WaitCursor)
+                    try:
+                        img, _B = self._shown_copy(row, side=1600)
+                        t = float(_G.estimate_rotation(img)["angle_deg"])
+                    finally:
+                        QApplication.restoreOverrideCursor()
+                except Exception:
+                    log_traceback()
+                    QMessageBox.warning(self, "Multi-Image Overlay", "The tilt could not be measured.")
+                    return
+                if abs(t) < 0.05:
+                    self._status("%s is already level." % row["name"])
+                    return
+                self._push_undo()
+                # + = clockwise; turning by d changes the measured tilt from t to t - d
+                self._set_from_matrix(row, self._rot_about(self._crop_center_world(row), t) @ row["M"])
+                row["status"] = "straightened (%+.2f°)" % t
+                self._after_change()
+                self._status("%s leveled: turned %+.2f°." % (row["name"], t))
+
+            def _start_crop(self):
+                s = self.sel
+                if s is None:
+                    self.crop_btn.setChecked(False)
+                    return
+                if self._master_edit:
+                    self._end_master_crop()
+                row = self.rows[s]
+                self._crop_edit = row
+                self._crop_before = self._snapshot()
+                row["_item"].prepareGeometryChange()
+                self._sync_panel()
+                self._status(self._default_hint())
+                self.view.viewport().update()
+
+            def _end_crop(self, apply=True):
+                row = self._crop_edit
+                if row is None:
+                    return
+                snap = self._crop_before
+                self._crop_edit = None
+                self._crop_before = None
+                if not apply and snap is not None:
+                    for r, v in snap["rows"]:
+                        if r is row:
+                            row["crop"] = v["crop"]
+                H, W = row["shape"]
+                c = row.get("crop")
+                if c is not None and c[0] <= 0.5 and c[1] <= 0.5 and c[2] >= W - 0.5 and c[3] >= H - 0.5:
+                    row["crop"] = None
+                if row.get("_item") is not None:
+                    row["_item"].prepareGeometryChange()
+                if apply and snap is not None and self._state_differs(snap):
+                    self._undo.append(snap); self._redo.clear()
+                self._after_change()
+                self._refresh_list(select=self.sel)
+                self._status(self._default_hint())
+
+            def _crop_selected(self, r):
+                """Crop the selected image to the canvas rectangle r (its part inside)."""
+                s = self.sel
+                if s is None:
+                    return
+                row = self.rows[s]; H, W = row["shape"]
+                pts = [self._to_image(row, q) for q in ((r[0], r[1]), (r[2], r[1]), (r[2], r[3]), (r[0], r[3]))]
+                xs = [p[0] for p in pts]; ys = [p[1] for p in pts]
+                x0, y0 = max(0.0, min(xs)), max(0.0, min(ys)); x1, y1 = min(float(W), max(xs)), min(float(H), max(ys))
+                if row.get("crop") is not None:
+                    o = row["crop"]
+                    x0, y0, x1, y1 = max(x0, o[0]), max(y0, o[1]), min(x1, o[2]), min(y1, o[3])
+                if x1 - x0 < 4 or y1 - y0 < 4:
+                    self._status("The rectangle does not cover the selected image.")
+                    return
+                self._push_undo()
+                row["crop"] = (x0, y0, x1, y1)
+                row["_item"].prepareGeometryChange()
+                self._after_change()
+                self._refresh_list(select=s)
+
+            def _uncrop(self):
+                s = self.sel
+                if s is not None and self.rows[s].get("crop") is not None:
+                    self._push_undo()
+                    self.rows[s]["crop"] = None
+                    self.rows[s]["_item"].prepareGeometryChange()
+                    self._after_change()
+                    self._refresh_list(select=s)
+
+            # ---------------------------------------------------------------- whole picture
+            def _start_master_crop(self):
+                if not self.rows:
+                    self.mcrop_btn.setChecked(False)
+                    return
+                if self._crop_edit is not None:
+                    self._end_crop(apply=True)
+                self.select(None)
+                self._master_before = self._snapshot()
+                if self.master.get("crop") is None:
+                    self.master["crop"] = tuple(self._frame())
+                self._master_edit = True
+                self._sync_panel()
+                self._status(self._default_hint())
+                self.view.viewport().update()
+
+            def _end_master_crop(self):
+                if not self._master_edit:
+                    return
+                self._master_edit = False
+                snap = getattr(self, "_master_before", None)
+                u = self._union_frame()
+                c = self.master.get("crop")
+                if c is not None and u is not None and c[0] <= u[0] + 0.5 and c[1] <= u[1] + 0.5 \
+                        and c[2] >= u[2] - 0.5 and c[3] >= u[3] - 0.5 and not self.master.get("margin"):
+                    self.master["crop"] = None         # not smaller than the images: no crop
+                if snap is not None and self._state_differs(snap):
+                    self._undo.append(snap); self._redo.clear()
+                self._sync_panel(); self._update_buttons()
+                self._status(self._default_hint())
+                self.view.viewport().update()
+
+            def _fit_all_clicked(self, _on=False):
+                """Fit All is on while the picture is not cropped; clicking it then keeps it on."""
+                if self.master.get("crop") is not None:
+                    self._master_uncrop()
+                self.mfit_btn.setChecked(self.master.get("crop") is None)
+
+            def _master_uncrop(self):
+                if self.master.get("crop") is None:
+                    return
+                self._push_undo()
+                self.master["crop"] = None
+                self._master_edit = False
+                self._after_change(refit=True)
+
+            def _master_transform(self, D):
+                """Turn / flip every image and the picture crop together by D (canvas px)."""
+                self._push_undo()
+                self._apply_world(D)
+                c = self.master.get("crop")
+                if c is not None:
+                    pts = np.array([[c[0], c[1], 1], [c[2], c[1], 1], [c[2], c[3], 1], [c[0], c[3], 1]], float).T
+                    q = D @ pts
+                    self.master["crop"] = (float(q[0].min()), float(q[1].min()), float(q[0].max()), float(q[1].max()))
+                self._after_change(refit=True)
+
+            def _frame_center(self):
+                F = self._frame()
+                return ((F[0] + F[2]) / 2.0, (F[1] + F[3]) / 2.0)
+
+            def _master_turn(self, deg):
+                if self.rows:
+                    self._master_transform(self._rot_about(self._frame_center(), deg))
+
+            def _master_flip(self, horizontal):
+                if not self.rows:
+                    return
+                c = self._frame_center()
+                F = np.array([[-1.0, 0, 2 * c[0]], [0, 1.0, 0], [0, 0, 1.0]]) if horizontal else \
+                    np.array([[1.0, 0, 0], [0, -1.0, 2 * c[1]], [0, 0, 1.0]])
+                self._master_transform(F)
+
+            def _master_straighten(self):
+                """Level the whole picture from its bands (all the images turn together)."""
+                if not self.rows:
+                    return
+                try:
+                    import gba_ai_gel as _G
+                    QApplication.setOverrideCursor(Qt.WaitCursor)
+                    try:
+                        m = self._merge(full=False)
+                        t = float(_G.estimate_rotation(m)["angle_deg"])
+                    finally:
+                        QApplication.restoreOverrideCursor()
+                except Exception:
+                    log_traceback()
+                    QMessageBox.warning(self, "Multi-Image Overlay", "The tilt could not be measured.")
+                    return
+                if abs(t) < 0.05:
+                    self._status("The picture is already level.")
+                    return
+                self._master_transform(self._rot_about(self._frame_center(), t))
+                self._status("Whole picture leveled: turned %+.2f°." % t)
+
+            # ================================================================ background work
+            def _run_bg(self, label, jobs, fn, done, wait=False):
+                """Run fn(job) for every job in a worker thread (the window stays responsive); then
+                done(results) in the window. `wait` blocks until finished (scripts, tests)."""
+                if self._bg is not None:
+                    return False
+                st = {"cancel": False, "results": [], "n": len(jobs), "done": False, "label": label, "fin": done}
+
+                def work():
+                    for j in jobs:
+                        if st["cancel"]:
+                            break
+                        try:
+                            r = fn(j)
+                        except Exception:
+                            log_traceback(); r = None
+                        st["results"].append((j, r))
+                    st["done"] = True
+
+                self._bg = st
+                th = _mio_threading.Thread(target=work, daemon=True)
+                st["thread"] = th
+                th.start()
+                self.cancel_bg_btn.setVisible(True)
+                self._update_buttons()
+                self._status("%s (0 of %d)..." % (label, len(jobs)))
+                QApplication.setOverrideCursor(Qt.BusyCursor)
+                if wait:
+                    th.join()
+                    self._bg_poll()
+                else:
+                    self._bg_timer.start()
+                return True
+
+            def _wait_bg(self, timeout=600.0):
+                st = self._bg
+                if st is None:
+                    return
+                st["thread"].join(timeout)
+                self._bg_poll()
+
+            def _bg_cancel(self):
+                if self._bg is not None:
+                    self._bg["cancel"] = True
+
+            def _bg_poll(self):
+                st = self._bg
+                if st is None:
+                    self._bg_timer.stop(); return
+                if not st["done"]:
+                    self._status("%s (%d of %d)... Stop cancels." % (st["label"], len(st["results"]) + 1, st["n"]))
+                    return
+                self._bg_timer.stop()
+                self._bg = None
+                QApplication.restoreOverrideCursor()
+                self.cancel_bg_btn.setVisible(False)
+                try:
+                    st["fin"](st["results"], st["cancel"])
+                except Exception:
+                    log_traceback()
+                self._update_buttons()
+
+            # ---------------------------------------------------------------- Auto Overlap
+            def _auto_align(self, only=None, wait=False):
+                """Lay images on the Reference: MW ladders first (gba_ai_gel ladder match), then the
+                pictures themselves (gba_ai_gel.overlap_transform). Different gels share only their
+                ladders: when the pictures do not match well, the ladder match is used."""
+                if len(self.rows) < 2:
+                    return
+                try:
+                    import gba_ai_gel as _G
+                except Exception:
+                    log_traceback()
+                    QMessageBox.warning(self, "Multi-Image Overlay", "The image matching is not available.")
+                    return
+                if self._crop_edit is not None:
+                    self._end_crop(apply=True)
+                ref = self.rows[0]
+                idx = [only] if only else list(range(1, len(self.rows)))
+                B = self._reg_array(ref)
+                jobs = [(self.rows[i], self._reg_array(self.rows[i])) for i in idx]
+
+                sizes = self._ladder_sizes()
+
+                def fn(job):
+                    row, A = job
+                    return _G.overlap_ladder_first(A, B, sizes=sizes)
+
+                snap = self._snapshot()
+
+                def done(results, cancelled):
+                    weak = []
+                    Mref = ref["M"] @ np.diag([1.0 / ref["k"], 1.0 / ref["k"], 1.0])
+                    for (row, _A), r in results:
+                        if row not in self.rows:
+                            continue
+                        if not r or "matrix" not in r:
+                            row["status"] = "could not be matched"; weak.append(row["name"]); continue
+                        nlad = int(r.get("bands", 0) or 0)
+                        Mt = np.asarray(r["matrix"], dtype=np.float64)
+                        self._set_from_matrix(row, Mref @ Mt @ np.diag([row["k"], row["k"], 1.0]))
+                        row["ncc"] = float(r.get("ncc", 0.0))
+                        how = r.get("method")
+                        by_size = bool((r.get("match") or {}).get("by_size"))
+                        if how == "ladders":
+                            row["status"] = ("overlapped by MW marker (%d sizes)" if by_size else
+                                             "overlapped by MW marker (%d bands)") % nlad
+                        elif how == "ladders+pictures":
+                            row["status"] = "overlapped by MW marker and picture (%d bands, match %.2f)" % (nlad, row["ncc"])
+                        elif r.get("confidence") == "low":
+                            row["status"] = "overlapped by picture, uncertain (%.2f)" % row["ncc"]; weak.append(row["name"])
+                        else:
+                            row["status"] = "overlapped by picture (match %.2f)" % row["ncc"]
+                    if self._state_differs(snap):
+                        self._undo.append(snap); self._redo.clear()
+                    if self.mode_combo.currentData() == "normal":
+                        # overlapped images: see through them
+                        for (row, _A), _r in results:
+                            if row in self.rows and row is not ref and row["opacity"] == 100:
+                                row["opacity"] = 50; row["auto_op"] = True; row["_pm"] = None
+                    self._refresh_all(select=self.sel)
+                    self.view.fit()
+                    if cancelled:
+                        self._status("Auto Overlap stopped.")
+                    if weak:
+                        QMessageBox.information(
+                            self, "Multi-Image Overlay",
+                            "Check these images; they have little in common with the Reference, so their "
+                            "overlap is uncertain:\n" + "\n".join(weak) +
+                            "\n\nDrag them on the canvas, or use Line Up by MW Marker to put them side by side.")
+
+                self._run_bg("Auto Overlap", jobs, fn, done, wait=wait)
+
+            # ---------------------------------------------------------------- Line Up by MW Marker
+            def _ladder_sizes(self):
+                """The ladder of the main window (Settings / MW preset), or Precision Plus."""
+                try:
+                    v = [float(x) for x in (getattr(self.app, 'marker_values', None) or [])]
+                    if len(v) >= 3 and all(x > 0 for x in v):
+                        return sorted(v, reverse=True)
+                except (TypeError, ValueError):
+                    pass
+                return [250.0, 150.0, 100.0, 75.0, 50.0, 37.0, 25.0, 20.0, 15.0, 10.0]
+
+            def _mw_ladders_world(self, row, M=None, sizes=None):
+                """The image's ladder lanes with the size of their bands, on the canvas:
+                [{"x", "bands", "mw": {size: y}, "side"}] (gba_ai_gel.find_mw_ladders on the
+                image as it is shown, or with matrix M)."""
+                import gba_ai_gel as _G
+                img, B = self._shown_copy(row, M=M)
+                out = []
+                for L in _G.find_mw_ladders(img, sizes or self._ladder_sizes()) or []:
+                    w = lambda y: B @ np.array([L["x"], y, 1.0])
+                    out.append({"x": float(w(0.0)[0]), "side": L.get("side", "left"),
+                                "bands": sorted(float(w(y)[1]) for y in L["bands"]),
+                                "mw": {k: float(w(y)[1]) for k, y in L["mw"].items()}})
+                out.sort(key=lambda L: L["x"])
+                return out
+
+            def _ladders_world(self, row, M=None):
+                """The image's MW ladder lanes on the canvas: [{"x", "bands": [y...], "side"}]
+                (gba_ai_gel.find_ladders on the image as it is shown, or with matrix M)."""
+                import gba_ai_gel as _G
+                img, B = self._shown_copy(row, M=M)
+                lads = _G.find_ladders(img)
+                out = []
+                for L in lads or []:
+                    pts = [B @ np.array([L["x"], y, 1.0]) for y in L["bands"]]
+                    if len(pts) >= 3:
+                        pts = np.array(pts)
+                        out.append({"x": float(np.median(pts[:, 0])), "bands": sorted(float(v) for v in pts[:, 1]),
+                                    "side": L.get("side", "left")})
+                out.sort(key=lambda L: L["x"])
+                return out
+
+            @staticmethod
+            def _ladder_pair_tilt(mw, min_sizes=4):
+                """Turn (degrees, + = clockwise, as _rot_about) that puts the same sizes of an
+                image's left and right MW ladders at the same height, or None (fewer than two
+                ladders, fewer than `min_sizes` sizes in both, or sizes that disagree)."""
+                lt = [L for L in mw or [] if L.get("side") == "left"]
+                rt = [L for L in mw or [] if L.get("side") == "right"]
+                if not lt or not rt:
+                    return None
+                a, b = lt[0], rt[-1]
+                dx = b["x"] - a["x"]
+                com = sorted(set(a["mw"]) & set(b["mw"]))
+                if len(com) < min_sizes or dx <= 0:
+                    return None
+                dy = np.array([b["mw"][k] - a["mw"][k] for k in com], float)
+                med = float(np.median(dy))
+                span = max(1e-6, float(np.ptp([a["mw"][k] for k in com])))
+                if float(np.median(np.abs(dy - med))) > 0.03 * span:
+                    return None
+                return float(-np.degrees(np.arctan2(med, dx)))
+
+            def _ask_line_up(self):
+                """Line Up by MW Marker: a window with what to do first (straighten, crop to the
+                gel, match ladder sizes), then Line Up. Returns True when it ran."""
+                d = ManagedDialog(self)
+                d.setWindowTitle("Line Up by MW Marker")
+                lay = QVBoxLayout(d); lay.setSpacing(8); lay.setContentsMargins(16, 14, 16, 12)
+                lab = QLabel("The images are put side by side from the first one (the Reference), "
+                             "with the same MW marker sizes at the same height. First:")
+                lab.setWordWrap(True); lay.addWidget(lab)
+                cb_level = QCheckBox("Auto Straighten each image (as Straighten does)")
+                cb_level.setToolTip("Each tilted image is leveled from its bands first, so its ladder bands are "
+                                    "horizontal.")
+                cb_crop = QCheckBox("Crop each image to its gel")
+                cb_crop.setToolTip("Each image that is not cropped yet is cropped to its gel or blot (the crop turns "
+                                   "with the image when it is straightened), so the gels sit close together. "
+                                   "Uncrop undoes it.")
+                cb_size = QCheckBox("Match ladder sizes (resize)")
+                cb_size.setToolTip("Each image is resized so its ladder has the same spacing as the Reference's "
+                                   "(images from different imagers or scans).")
+                for cb, src in ((cb_level, self.arr_level), (cb_crop, self.arr_crop), (cb_size, self.arr_size)):
+                    cb.setChecked(src.isChecked()); lay.addWidget(cb)
+                bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+                bb.button(QDialogButtonBox.Ok).setText("Line Up")
+                bb.accepted.connect(d.accept); bb.rejected.connect(d.reject)
+                lay.addWidget(bb)
+                self._line_up_dialog_widgets = (cb_level, cb_crop, cb_size)      # tests
+                if d.exec() != QDialog.Accepted:
+                    return False
+                self.arr_level.setChecked(cb_level.isChecked())
+                self.arr_crop.setChecked(cb_crop.isChecked())
+                self.arr_size.setChecked(cb_size.isChecked())
+                self._line_up()
+                return True
+
+            # Line Up: a turn at least this large goes into the image's pixels (so its crop to
+            # the gel is level); smaller ones only turn it (no resampling of the pixels)
+            BAKE_TURN_MIN_DEG = 1.0
+
+            def _bake_turn(self, row, t):
+                """A new row: `row`'s pixels turned by its tilt t (degrees, + = clockwise on the
+                canvas) so the image itself is level; it shows exactly where the turned image
+                would (canvas matrix adjusted), its corners outside the old picture are
+                transparent, and its settings (color, Levels, Invert ...) are kept. A crop is
+                carried over as the box around it."""
+                import cv2
+                arr = np.asarray(row["arr"])
+                H, W = row["shape"]
+                mx = 65535 if arr.dtype == np.uint16 else 255
+                if arr.ndim == 2:
+                    a4 = np.dstack([arr, arr, arr, np.full(arr.shape, mx, arr.dtype)])
+                elif arr.shape[2] == 3:
+                    a4 = np.dstack([arr, np.full(arr.shape[:2], mx, arr.dtype)])
+                else:
+                    a4 = arr
+                # the same canvas turn in the image's own px (a mirrored image turns the other way)
+                a = float(t) * (-1.0 if row.get("fh") else 1.0)
+                c, sn = abs(np.cos(np.radians(a))), abs(np.sin(np.radians(a)))
+                nW, nH = int(np.ceil(W * c + H * sn)), int(np.ceil(W * sn + H * c))
+                R = self._rot_about((W / 2.0, H / 2.0), a)
+                R = np.array([[1, 0, (nW - W) / 2.0], [0, 1, (nH - H) / 2.0], [0, 0, 1.0]]) @ R
+                out = cv2.warpAffine(np.ascontiguousarray(a4), R[:2].astype(np.float64), (nW, nH),
+                                     flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
+                new = self._make_row(out, row["name"], row.get("path"), as_shown=False)
+                for k in ("color", "opacity", "gain", "bands", "show", "inverted", "inv0", "light0", "lv",
+                          "auto_op", "ncc"):
+                    if k in row:
+                        new[k] = row[k]
+                new["lohi"] = row.get("lohi", new["lohi"])
+                new["deep"] = row.get("deep", new["deep"])
+                if row.get("crop") is not None:
+                    x0, y0, x1, y1 = row["crop"]
+                    P = R @ np.array([[x0, x1, x1, x0], [y0, y0, y1, y1], [1, 1, 1, 1.0]])
+                    new["crop"] = (max(0.0, float(P[0].min())), max(0.0, float(P[1].min())),
+                                   min(float(nW), float(P[0].max())), min(float(nH), float(P[1].max())))
+                if row.get("src_M") is not None:
+                    new["src_M"] = R @ np.asarray(row["src_M"], dtype=np.float64)
+                Mw = self._rot_about(self._crop_center_world(row), float(t)) @ row["M"]
+                self._set_from_matrix(new, Mw @ np.linalg.inv(R))
+                new["status"] = "straightened (%+.2f°)" % float(t)
+                return new
+
+            def _line_up(self, wait=False):
+                """Line Up by MW Marker, in three steps: (1) crop each image not cropped yet to
+                its gel (the box found on its own pixels), (2) Auto Straighten each image (the
+                Straighten estimate on the gel; a turn of 1° or more goes into the image's
+                pixels, its crop with it, so the cropped gel is level), (3) put
+                the shown images side by side, left to right in list order, from the first one
+                (which stays): each image's MW ladder is matched to the first image's, so the
+                same sizes are on the same straight lines (and, with Match ladder sizes, the
+                same spacing). An image without a matching ladder is lined up by its top edge."""
+                order = [r for r in self.rows if r["show"]]
+                if len(order) < 2:
+                    return
+                if self._crop_edit is not None:
+                    self._end_crop(apply=True)
+                snap = self._snapshot()
+                level = self.arr_level.isChecked()
+                sizes = self._ladder_sizes()
+                # the gel box is found on the image's own pixels (measured on turned, resampled
+                # pixels it could cut a ladder off: one image 113 px off in the tests); the
+                # turn below keeps the crop
+                if self.arr_crop.isChecked():
+                    self._crop_to_gels([self.rows.index(r) for r in order if r.get("crop") is None], undo=False)
+
+                def tilt_job(row):
+                    """(worker) the Straighten estimate of one image, as it is shown"""
+                    import gba_ai_gel as _G
+                    try:
+                        img, _B = self._shown_copy(row, side=1600)
+                        t = float(_G.estimate_rotation(img)["angle_deg"])
+                    except Exception:
+                        log_traceback(); t = 0.0
+                    # as before: tiny turns are noise, large ones a misreading (the ladder pair
+                    # below then levels the image if it is tilted)
+                    if not (0.2 <= abs(t) <= 6.0):
+                        return 0.0
+                    # v9.9.7: checked: turned by it, the image must read (nearly) level. A
+                    # misreading of an image that is already level does not (one gel read
+                    # -1.6 degrees, and -1.6 again once turned): it is left as it is
+                    try:
+                        M2 = self._rot_about(self._crop_center_world(row), t) @ row["M"]
+                        img2, _B2 = self._shown_copy(row, side=1600, M=M2)
+                        t2 = float(_G.estimate_rotation(img2)["angle_deg"])
+                        if abs(t2) > max(0.3, 0.5 * abs(t)):
+                            return 0.0
+                    except Exception:
+                        log_traceback(); return 0.0
+                    return t
+
+                def after_tilts(results, cancelled):
+                    if cancelled:
+                        self._restore(snap)
+                        self._status("Line Up stopped: nothing was changed.")
+                        return
+                    tilts = {}
+                    for r, t in results:
+                        if t and abs(t) < self.BAKE_TURN_MIN_DEG:
+                            # a small turn: the image is only turned (its pixels stay as they
+                            # are); its crop to the gel is level enough
+                            self._set_from_matrix(r, self._rot_about(self._crop_center_world(r), t) @ r["M"])
+                            tilts[id(r)] = t
+                        elif t:
+                            try:
+                                nr = self._bake_turn(r, t)
+                            except Exception:
+                                log_traceback(); continue
+                            i_ = self.rows.index(r)
+                            if r.get("_item") is not None:
+                                try:
+                                    self.view._scene.removeItem(r["_item"])
+                                except Exception:
+                                    pass
+                                r["_item"] = None
+                            self.rows[i_] = nr
+                            tilts[id(nr)] = t
+                            # already in its status ("straightened"): not reported again
+                            nr["_baked_turn"] = float(t)
+                    if tilts:
+                        self._refresh_items()
+                    self._line_up_ladders(snap, tilts, wait)
+
+                if level:
+                    self._run_bg("Straightening the images", list(order), tilt_job, after_tilts, wait=wait)
+                else:
+                    self._line_up_ladders(snap, {}, wait)
+
+            def _line_up_ladders(self, snap, tilts, wait=False):
+                """Steps 2 and 3 of Line Up (see _line_up): crop to the gels, then match the MW
+                ladders. tilts: {id(row): degrees} of the images leveled in step 1."""
+                order = [r for r in self.rows if r["show"]]
+                if self.arr_crop.isChecked():
+                    self._crop_to_gels([self.rows.index(r) for r in order if r.get("crop") is None], undo=False)
+                jobs = list(order)
+                sizes = self._ladder_sizes()
+
+                level = self.arr_level.isChecked()
+
+                def job(row):
+                    """(worker) the image's MW ladders, as it is shown; with Auto Straighten, a
+                    gel with two MW ladders is also leveled so the same size is at the same
+                    height in both (a cropped photo can hide its tilt from the band estimate)"""
+                    M = row["M"]; t0 = float(tilts.get(id(row), 0.0)); d_ = 0.0
+                    mw = self._mw_ladders_world(row, M=M, sizes=sizes)
+                    if level:
+                        d = self._ladder_pair_tilt(mw)
+                        if d is not None and 0.2 <= abs(d) and abs(t0 + d) <= 6.0:
+                            c = self._crop_center_world(row)
+                            M2 = self._rot_about(c, d) @ M
+                            mw2 = self._mw_ladders_world(row, M=M2, sizes=sizes)
+                            d2 = self._ladder_pair_tilt(mw2)
+                            if d2 is not None and abs(d2) < abs(d):
+                                M, mw, d_ = M2, mw2, d
+                    return {"M": M, "t": d_, "lads": self._ladders_world(row, M=M), "mw": mw}
+
+                def done(results, cancelled):
+                    import gba_ai_gel as _G
+                    if cancelled:
+                        # Stop: nothing changes (also not the crops made before the search)
+                        self._restore(snap)
+                        self._status("Line Up stopped: nothing was changed.")
+                        return
+                    for r, v in results:
+                        if v and abs(v.get("t", 0.0)) > 0:
+                            self._set_from_matrix(r, v["M"])
+                            tilts[id(r)] = float(tilts.get(id(r), 0.0)) + float(v["t"])
+                    lads = {id(r): ((v or {}).get("lads") or []) for r, v in results}
+                    mws = {id(r): ((v or {}).get("mw") or []) for r, v in results}
+                    self._last_ladders = {r["name"]: mws.get(id(r)) for r in order}
+                    ref = order[0]
+                    fails, g = [], float(self.gap_spin.value())
+                    if not lads.get(id(ref)) and not mws.get(id(ref)):
+                        QMessageBox.information(
+                            self, "Multi-Image Overlay",
+                            "No MW ladder was found in the first image (%s). Put an image with a ladder "
+                            "first (Make Reference); the images were placed side by side by their tops." % ref["name"])
+                    fr = self._footprint(ref)
+
+                    _tight = {}
+
+                    def tight(row):
+                        """the image is (nearly) only its gel: its bands fill most of its height"""
+                        if id(row) not in _tight:
+                            try:
+                                a_ = self._reg_array(row)
+                                bb = _G._reg_band_box(a_, pad=0.0)
+                                _tight[id(row)] = bool(bb is not None and (bb[3] - bb[1]) >= 0.85 * a_.shape[0])
+                            except Exception:
+                                log_traceback(); _tight[id(row)] = False
+                        return _tight[id(row)]
+
+                    def plausible(reg, row, bands=False):
+                        """v9.9.7: a ladder match is used only when it makes sense: at least 3
+                        sizes, a small misfit, and a size change near what the two gels'
+                        heights suggest (a misread ladder can fit its own wrong sizes well and
+                        shrink a gel to half its height, onto a set already lined up)"""
+                        if not reg or reg.get("matched", 0) < 3:
+                            return False
+                        if not self.arr_size.isChecked():
+                            return True
+                        fb_ = self._footprint(row)
+                        hr, hb = fr[3] - fr[1], fb_[3] - fb_[1]
+                        if hr <= 1 or hb <= 1:
+                            return True
+                        ratio = hr / hb
+                        s_ = float(reg.get("s", 1.0))
+                        # bands without sizes are weaker evidence: a closer size, and most of
+                        # the bands matched
+                        lim = 1.2 if bands else 1.35
+                        # the heights say how large the gels are only when both images are
+                        # the gel itself (cropped to it); an image with a wide border (photo,
+                        # whole imager frame) says nothing about the size of its gel
+                        if tight(ref) and tight(row) and not (ratio / lim <= s_ <= ratio * lim):
+                            return False
+                        if bands:
+                            nb = min(max((len(L["bands"]) for L in lads.get(id(row)) or [{"bands": []}]), default=0),
+                                     max((len(L["bands"]) for L in lads.get(id(ref)) or [{"bands": []}]), default=0))
+                            if int(reg.get("matched", 0)) < max(5, int(np.ceil(0.6 * nb))):
+                                return False
+                        span = max(1.0, s_ * hb)
+                        rms = reg.get("rms")
+                        return rms is None or float(rms) <= 0.04 * span
+
+                    for row in order[1:]:
+                        if cancelled:
+                            break
+                        reg, how = None, ""
+                        if mws.get(id(ref)) and mws.get(id(row)):
+                            try:
+                                reg = _G.register_mw_ladders(mws[id(row)], mws[id(ref)],
+                                                             match_size=self.arr_size.isChecked())
+                                how = "sizes"
+                            except Exception:
+                                log_traceback(); reg = None
+                            if not plausible(reg, row):
+                                reg = None
+                        if reg is None and lads.get(id(ref)) and lads.get(id(row)):
+                            try:
+                                reg = _G.register_ladders(lads[id(row)], lads[id(ref)], size_b=fr[3] - fr[1])
+                                how = "bands"
+                            except Exception:
+                                log_traceback(); reg = None
+                            if not plausible(reg, row, bands=True):
+                                reg = None
+                        if not reg or reg.get("matched", 0) < 3:
+                            fails.append(row); continue
+                        pairs = np.array(reg["pairs"], float)
+                        if self.arr_size.isChecked():
+                            s_, ty = float(reg["s"]), float(reg["ty"])
+                        else:
+                            s_, ty = 1.0, float(np.median(pairs[:, 1] - pairs[:, 0]))
+                        self._set_from_matrix(row, np.array([[s_, 0, 0], [0, s_, ty], [0, 0, 1.0]]) @ row["M"])
+                        row["status"] = ("lined up by MW marker (%d sizes)" % int(reg["matched"]) if how == "sizes"
+                                         else "lined up by MW marker bands (%d bands)" % int(reg["matched"]))
+                    for row in fails:
+                        row["status"] = "side by side (no ladder match)"
+                    for row in order:
+                        _bk = float(row.pop("_baked_turn", 0.0) or 0.0)
+                        _lv = float(tilts.get(id(row)) or 0.0) - _bk
+                        st_ = (row.get("status") or "").rstrip()
+                        # each turn reported once: one put into the pixels as "straightened"
+                        # (unless the status says so already), a small one as "leveled"
+                        if abs(_bk) >= 0.05 and "straightened" not in st_:
+                            st_ += "%sstraightened (%+.2f°)" % (", " if st_ else "", _bk)
+                        if abs(_lv) >= 0.05:
+                            st_ += "%sleveled %+.1f°" % (", " if st_ else "", _lv)
+                        row["status"] = st_
+                    last = self._footprint(ref)
+                    for row in order[1:]:
+                        fb = self._footprint(row)
+                        dx = last[2] + g - fb[0]
+                        dy = 0.0
+                        if row in fails:
+                            # v9.9.7: no ladder match: an image already beside the Reference
+                            # (most of its height alongside it) keeps its height, as placed;
+                            # others are put by their tops
+                            ov = min(fr[3], fb[3]) - max(fr[1], fb[1])
+                            if ov < 0.8 * min(fr[3] - fr[1], fb[3] - fb[1]):
+                                dy = fr[1] - fb[1]
+                        row["cx"] += dx; row["cy"] += dy
+                        self._update_matrix(row)
+                        last = self._footprint(row)
+                    if self._state_differs(snap):
+                        self._undo.append(snap); self._redo.clear()
+                    self._refresh_all(select=self.sel)
+                    self.view.fit()
+                    if fails and (lads.get(id(ref)) or mws.get(id(ref))):
+                        QMessageBox.information(
+                            self, "Multi-Image Overlay",
+                            "No ladder matching the Reference's was found in:\n" + "\n".join(r["name"] for r in fails) +
+                            "\n\nThese were put beside the others by their tops; drag them if needed.")
+
+                self._run_bg("Finding the MW ladders", jobs, job, done, wait=wait)
+
+            # kept name: arrange in a row by MW ladder
+            def _arrange(self, wait=True):
+                self._line_up(wait=wait)
+
+            # ================================================================ merge / output
+            _raw_export = False
+            _merge_alpha = None
+
+            def _merge(self, full=False, display=None):
+                """The picture (float RGB 0..1) over the frame; preview size unless full. The same
+                per-image colors as the canvas (_tile), composed as the canvas does. display
+                (default: not full) shows faint 16-bit files stretched as on the canvas; without
+                it the pixel values are kept."""
+                if display is None:
+                    display = not full
+                self._raw_export = not display
+                try:
+                    return self._merge_impl(full)
+                finally:
+                    self._raw_export = False
+
+            def _out_depth(self):
+                """(16-bit?, grey?) of the saved picture: 16-bit when any image shown is 16-bit
+                (8-bit ones are widened exactly, x 257: nothing is lost); grey when every image
+                is grey, in its own colors, in Normal mode."""
+                vis = [r for r in self.rows if r["show"]]
+                deep = any(r.get("deep") for r in vis)
+                mode = self.mode_combo.currentData() or "normal"
+                grey = (mode == "normal" and all(r.get("grey") for r in vis)
+                        and all(self.GO.CHANNEL_RGB.get(r.get("color")) is None for r in vis))
+                return deep, grey
+
+            def _merge_impl(self, full):
+                import cv2
+                vis = [r for r in self.rows if r["show"]]
+                if not vis:
+                    return None
+                F = self._frame()
+                if F is None:
+                    return None
+                FW, FH = F[2] - F[0], F[3] - F[1]
+                k = 1.0 if full else min(1.0, self.PREVIEW_SIDE / float(max(FW, FH)))
+                if full and max(FW, FH) > 30000:
+                    k = 30000.0 / max(FW, FH)
+                Wo, Ho = max(1, int(round(FW * k))), max(1, int(round(FH * k)))
+                mode = self.mode_combo.currentData() or "normal"
+                bgc = np.array(self._bg_rgb(), np.float32)
+                out = np.empty((Ho, Wo, 3), np.float32); out[...] = bgc
+                # v9.9.7: where the pictures have transparent pixels, the merged picture keeps
+                # them: coverage = where any image has pixels (outside every image too)
+                keep_alpha = full and self._any_transparent()
+                cover = np.zeros((Ho, Wo), np.float32) if keep_alpha else None
+                Tf = np.array([[1, 0, -F[0]], [0, 1, -F[1]], [0, 0, 1.0]])
+                for row in vis:
+                    if full:
+                        rgb, alpha = self.GO.to_float_rgb(row["arr"]); kr = 1.0
+                    else:
+                        rgb, alpha, kr = row["small"], row.get("alpha_small"), row["k"]
+                    saved_edit = self._crop_edit
+                    self._crop_edit = None
+                    try:
+                        tile, a = self._tile(row, rgb, alpha, mode, kr)
+                    finally:
+                        self._crop_edit = saved_edit
+                    M = np.diag([k, k, 1.0]) @ Tf @ row["M"] @ np.diag([1.0 / kr, 1.0 / kr, 1.0])
+                    M2 = M[:2].astype(np.float32)
+                    wt = cv2.warpAffine(np.ascontiguousarray(tile), M2, (Wo, Ho), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0))
+                    wa = cv2.warpAffine(np.ascontiguousarray(a), M2, (Wo, Ho), flags=cv2.INTER_LINEAR, borderValue=0)[:, :, None]
+                    if cover is not None:
+                        op = float(row.get("opacity", 100)) / 100.0
+                        # Normal: an image at 50 % opacity over nothing is half transparent;
+                        # the other modes mix by color, so there the image's own pixels count
+                        pres = wa[:, :, 0] if (mode == "normal" or op <= 1e-3) else np.clip(wa[:, :, 0] / op, 0.0, 1.0)
+                        cover += pres * (1.0 - cover)
+                    if mode == "fluorescence":
+                        out += wt * wa
+                    elif mode == "stained":
+                        out *= 1.0 - wa * (1.0 - wt)
+                    else:
+                        out = out * (1.0 - wa) + wt * wa
+                    np.clip(out, 0.0, 1.0, out=out)
+                self._merge_alpha = None
+                if cover is not None:
+                    # colors as they are where an image is (not mixed with the background
+                    # that shows through transparent pixels), alpha = coverage
+                    c3 = cover[:, :, None]
+                    ok = c3 > 1e-4
+                    out = np.where(ok, (out - bgc.reshape(1, 1, 3) * (1.0 - c3)) / np.maximum(c3, 1e-4), 0.0)
+                    np.clip(out, 0.0, 1.0, out=out)
+                    self._merge_alpha = np.clip(cover, 0.0, 1.0).astype(np.float32)
+                return out
+
+            def _any_transparent(self):
+                """True when a shown image has transparent pixels (an RGBA picture)."""
+                for r in self.rows:
+                    if not r["show"]:
+                        continue
+                    if r.get("_has_alpha") is None:
+                        a = r.get("alpha_small")
+                        r["_has_alpha"] = bool(a is not None and np.any(np.asarray(a) < 0.5))
+                    if r["_has_alpha"]:
+                        return True
+                return False
+
+            @staticmethod
+            def _to_qimage(m, deep=False, grey=False, alpha=None):
+                m = np.clip(m, 0, 1)
+                if alpha is not None:
+                    # transparency kept (v9.9.7): RGBA at the picture's bit depth
+                    h, w = m.shape[:2]
+                    rgb = np.repeat(m.mean(axis=2)[:, :, None], 3, axis=2) if grey else m
+                    if deep:
+                        a = np.empty((h, w, 4), np.uint16)
+                        a[..., :3] = (rgb * 65535.0 + 0.5).astype(np.uint16)
+                        a[..., 3] = (np.clip(alpha, 0, 1) * 65535.0 + 0.5).astype(np.uint16)
+                        return QImage(a.data, w, h, a.strides[0], QImage.Format_RGBA64).copy()
+                    a = np.empty((h, w, 4), np.uint8)
+                    a[..., :3] = (rgb * 255.0 + 0.5).astype(np.uint8)
+                    a[..., 3] = (np.clip(alpha, 0, 1) * 255.0 + 0.5).astype(np.uint8)
+                    return QImage(a.data, w, h, a.strides[0], QImage.Format_RGBA8888).copy().convertToFormat(
+                        QImage.Format_ARGB32)
+                if grey:
+                    g = m.mean(axis=2)
+                    if deep:
+                        a = np.ascontiguousarray((g * 65535.0 + 0.5).astype(np.uint16))
+                        return QImage(a.data, a.shape[1], a.shape[0], a.strides[0], QImage.Format_Grayscale16).copy()
+                    a = np.ascontiguousarray((g * 255.0 + 0.5).astype(np.uint8))
+                    return QImage(a.data, a.shape[1], a.shape[0], a.strides[0], QImage.Format_Grayscale8).copy()
+                if deep:
+                    h, w = m.shape[:2]
+                    a = np.empty((h, w, 4), np.uint16)
+                    a[..., :3] = (m * 65535.0 + 0.5).astype(np.uint16); a[..., 3] = 65535
+                    return QImage(a.data, w, h, a.strides[0], QImage.Format_RGBX64).copy()
+                a = np.ascontiguousarray((m * 255.0 + 0.5).astype(np.uint8))
+                return QImage(a.data, a.shape[1], a.shape[0], a.shape[1] * 3, QImage.Format_RGB888).copy()
+
+            @staticmethod
+            def _save_qimage(q, path):
+                """PNG / TIFF at the picture's bit depth (16-bit TIFFs through tifffile, which
+                every reader opens; Qt's own 16-bit TIFFs are not read back by every program)."""
+                if path.lower().endswith((".tif", ".tiff")) and q.depth() >= 48 or \
+                        path.lower().endswith((".tif", ".tiff")) and q.format() == QImage.Format_Grayscale16:
+                    import tifffile
+                    w, h = q.width(), q.height()
+                    if q.format() == QImage.Format_Grayscale16:
+                        a = np.frombuffer(q.constBits(), np.uint16, count=q.bytesPerLine() * h // 2)
+                        a = a.reshape(h, q.bytesPerLine() // 2)[:, :w].copy()
+                    else:
+                        alpha = q.hasAlphaChannel()
+                        c = q.convertToFormat(QImage.Format_RGBA64 if alpha else QImage.Format_RGBX64)
+                        a = np.frombuffer(c.constBits(), np.uint16, count=c.bytesPerLine() * h // 2)
+                        a = a.reshape(h, c.bytesPerLine() // 2)[:, :w * 4].reshape(h, w, 4)
+                        a = a.copy() if alpha else a[..., :3].copy()
+                    if a.ndim == 3 and a.shape[2] == 4:      # transparency kept (unassociated alpha)
+                        tifffile.imwrite(path, a, photometric="rgb", extrasamples=["unassalpha"])
+                    else:
+                        tifffile.imwrite(path, a, photometric="minisblack" if a.ndim == 2 else "rgb")
+                    return True
+                return bool(q.save(path))
+
+            def merged_qimage(self):
+                if self._crop_edit is not None:
+                    self._end_crop(apply=True)
+                if self._master_edit:
+                    self._end_master_crop()
+                QApplication.setOverrideCursor(Qt.WaitCursor)
+                try:
+                    m = self._merge(full=True)
+                except Exception:
+                    log_traceback(); m = None
+                finally:
+                    QApplication.restoreOverrideCursor()
+                if m is None:
+                    return None
+                deep, grey = self._out_depth()
+                return self._to_qimage(m, deep=deep, grey=grey, alpha=getattr(self, '_merge_alpha', None))
+
+            def _copy(self):
+                q = self.merged_qimage()
+                if q is not None:
+                    deep = q.depth() >= 48 or q.format() == QImage.Format_Grayscale16
+                    # other programs paste 8-bit pictures; Open in GBA (then Save) keeps 16 bits
+                    QApplication.clipboard().setImage(q.convertToFormat(QImage.Format_Grayscale8)
+                                                      if q.format() == QImage.Format_Grayscale16 else
+                                                      (q.convertToFormat(QImage.Format_ARGB32) if q.hasAlphaChannel()
+                                                       else q.convertToFormat(QImage.Format_RGB888)) if deep else q)
+                    self._status("Picture copied (%d × %d px)%s." % (q.width(), q.height(),
+                                 ", as 8-bit; Open in GBA keeps 16 bits" if deep else ""))
+
+            def _save(self, open_after=False):
+                q = self.merged_qimage()
+                if q is None:
+                    return
+                ref = self.rows[0]
+                folder = os.path.dirname(ref.get("path") or getattr(self.app, 'image_path', None) or "") \
+                    or gba_last_dir() or os.path.expanduser("~")
+                path, _ = QFileDialog.getSaveFileName(self, "Save Merged Image",
+                                                      os.path.join(folder, self._merged_name() + ".png"),
+                                                      "PNG (*.png);;TIFF (*.tif *.tiff)")
+                if not path:
+                    return
+                if not os.path.splitext(path)[1]:
+                    path += ".png"
+                ok = _retry_file_op(lambda: self._save_qimage(q, path))
+                if not ok:
+                    QMessageBox.warning(self, "Multi-Image Overlay", "The image could not be saved:\n" + path)
+                    return
+                try:
+                    gba_remember_dir(path)
+                except Exception:
+                    pass
+                if open_after:
+                    if not self.app.prompt_save_if_needed():
+                        return
+                    # opened exactly as made (a fluorescence merge is not inverted)
+                    self.app._open_as_made = path
+                    self.app.open_image_from_path(path)
+
+            def _merged_name(self):
+                ref = self.rows[0] if self.rows else {"name": "overlay"}
+                base = os.path.splitext(ref["name"].replace(" (current)", ""))[0] or "overlay"
+                return (base.replace("Image 1", "overlay").strip() or "overlay") + "_merged"
+
+            def _row_layer(self, row, F, full_frame=False):
+                """One shown image as its own layer for the main window: (QImage, x, y, adjustments)
+                where x, y is its top-left in the picture (frame) and the pixels are the image's
+                OWN values (bit depth kept; turned, sized, flipped and cropped as here). Its
+                Invert, Levels / Brightness, display color and opacity go into `adjustments`
+                (main-window settings), so they stay editable there. full_frame: the whole
+                picture (Image 1); v9.9.7: outside the image it is transparent, as are the
+                image's own transparent pixels (never filled with a background color)."""
+                import cv2
+                H, W = row["shape"]
+                FW, FH = int(round(F[2] - F[0])), int(round(F[3] - F[1]))
+                if full_frame:
+                    x0, y0, x1, y1 = 0, 0, FW, FH
+                else:
+                    fb = self._footprint(row)
+                    x0 = int(max(0, np.floor(fb[0] - F[0] + 1e-6)))
+                    y0 = int(max(0, np.floor(fb[1] - F[1] + 1e-6)))
+                    x1 = int(min(FW, np.ceil(fb[2] - F[0] - 1e-6)))
+                    y1 = int(min(FH, np.ceil(fb[3] - F[1] - 1e-6)))
+                    if x1 - x0 < 1 or y1 - y0 < 1:
+                        return None
+                w, h = x1 - x0, y1 - y0
+                arr = np.asarray(row["arr"])
+                deep = arr.dtype == np.uint16
+                mx = 65535.0 if deep else 255.0
+                grey = arr.ndim == 2 or (arr.ndim == 3 and arr.shape[2] == 1)
+                if grey:
+                    src = (arr if arr.ndim == 2 else arr[:, :, 0]).astype(np.float32)
+                    src_a = None
+                else:
+                    src = arr[:, :, :3].astype(np.float32)
+                    src_a = arr[:, :, 3].astype(np.float32) / mx if arr.shape[2] == 4 else None
+                cov = np.zeros((H, W), np.float32)
+                cx0, cy0, cx1, cy1 = row.get("crop") or (0.0, 0.0, float(W), float(H))
+                cov[max(0, int(round(cy0))):max(0, int(round(cy1))),
+                    max(0, int(round(cx0))):max(0, int(round(cx1)))] = 1.0
+                if src_a is not None:
+                    cov *= src_a
+                M = np.array([[1, 0, -F[0] - x0], [0, 1, -F[1] - y0], [0, 0, 1.0]]) @ row["M"]
+                M2 = M[:2].astype(np.float32)
+                # exact pixels when the image is only moved by whole pixels (or turned by 90°)
+                lin = np.abs(M[:2, :2])
+                exact = (np.allclose(np.sort(lin.ravel()), [0, 0, 1, 1], atol=1e-6)
+                         and np.allclose(M[:2, 2], np.round(M[:2, 2]), atol=1e-4))
+                interp = cv2.INTER_NEAREST if exact else cv2.INTER_LINEAR
+                inv = bool(row.get("inverted"))
+                bg = 1.0 if (self.mode_combo.currentData() or "normal") != "fluorescence" else 0.0
+                bg_raw = ((1.0 - bg) if inv else bg) * mx       # shows as the picture's background
+                wv = cv2.warpAffine(np.ascontiguousarray(src), M2, (w, h), flags=interp,
+                                    borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+                wa = cv2.warpAffine(np.ascontiguousarray(cov), M2, (w, h), flags=interp,
+                                    borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+                wa = np.clip(wa, 0.0, 1.0)
+                if full_frame and wa.min() < 0.999:
+                    # (fully transparent pixels hold the background value: unseen, but any
+                    # program that drops the alpha shows the picture's background there)
+                    a3 = wa if grey else wa[:, :, None]
+                    wv = np.where(a3 > 1e-4, wv, bg_raw)
+                dt = np.uint16 if deep else np.uint8
+                pix = np.clip(np.round(wv), 0, mx).astype(dt)
+                opaque = bool(wa.min() >= 0.999)
+                if grey and opaque:
+                    a = np.ascontiguousarray(pix)
+                    fmt = QImage.Format_Grayscale16 if deep else QImage.Format_Grayscale8
+                    q = QImage(a.data, w, h, a.strides[0], fmt).copy()
+                else:
+                    rgb = np.repeat(pix[:, :, None], 3, axis=2) if grey else pix
+                    al = np.clip(np.round(wa * mx), 0, mx).astype(dt)
+                    a = np.ascontiguousarray(np.dstack([rgb, al]))
+                    fmt = QImage.Format_RGBA64 if deep else QImage.Format_RGBA8888
+                    q = QImage(a.data, w, h, a.strides[0], fmt).copy()
+                    if not deep:
+                        q = q.convertToFormat(QImage.Format_ARGB32)
+                # display settings, in the main window's units: the image's own Levels (the
+                # automatic stretch of faint 16-bit files is for this window's screen only, as
+                # for the merged picture, which keeps the pixel values)
+                lo, hi, gm = (tuple(float(v) for v in row["lv"]) if row.get("lv") else (0.0, 1.0, 1.0))
+                colored = self.GO.CHANNEL_RGB.get(row.get("color")) is not None
+                if not colored:
+                    hi = lo + (hi - lo) / max(0.05, row["gain"] / 100.0)
+                # (Levels here act on the inverted picture, as the main window's do)
+                adj = {'is_inverted': inv,
+                       'levels_gamma': {'black_point': int(round(max(0.0, lo) * mx)),
+                                        'white_point': int(round(min(1.0, max(lo + 1e-3, hi)) * mx)),
+                                        'gamma': int(round(gm * 100))},
+                       'color': row.get("color") or 'original',
+                       'mixing': int(row.get("opacity", 100))}
+                if row.get("main_extra"):
+                    adj['_extra'] = row["main_extra"]       # its other main-window settings
+                if not self._any_transparent():
+                    # no image here is see-through: the gaps of the picture are its background
+                    # (white), as in the merged picture; the corners of a turned image and
+                    # the transparent frame of the whole canvas only serve to place the images
+                    adj['opaque_picture'] = True
+                if colored:
+                    # a display color: the same band signal as here (gba_overlay.signal), with
+                    # the band polarity and the brightness of this window
+                    adj['bands'] = 'dark' if self._row_dark_bands(row) else 'light'
+                    adj['color_gain'] = max(0.05, row["gain"] / 100.0)
+                return q, x0, y0, adj
+
+            def _layers_for_main(self):
+                """[(QImage, x, y, adjustments, name)] of the shown images, bottom first (the
+                first one the size of the whole picture), see _row_layer."""
+                vis = [r for r in self.rows if r["show"]]
+                F = self._frame()
+                self._last_layer_maps = []
+                if not vis or F is None:
+                    return []
+                layers = []
+                maps = []
+                try:
+                    for k, row in enumerate(vis):
+                        r = self._row_layer(row, F, full_frame=(not layers))
+                        if r is not None:
+                            layers.append(r + (row.get("name") or f"Image {k + 1}",))
+                            # file px -> picture px, for the markers saved with the file
+                            A = None
+                            if row.get("src_M") is not None and row.get("path"):
+                                # src_M: file px -> the image's (turned) px; M: those -> canvas
+                                A = (np.array([[1, 0, -F[0]], [0, 1, -F[1]], [0, 0, 1.0]]) @ row["M"]
+                                     @ np.asarray(row["src_M"], dtype=np.float64))
+                            maps.append((row.get("path") if A is not None else None, A))
+                except Exception:
+                    log_traceback(); layers = []; maps = []
+                self._last_layer_maps = maps
+                return layers
+
+            # ---------------------------------------------------------- main window link
+            # v9.9.7: the main window shows this window's picture only when Open in GBA is
+            # pressed (changes here are not sent there one by one: that would slow both down)
+            def _live_mark_seeded(self):
+                """The rows were just taken from the main window's picture: Open in GBA puts
+                them back there, its markers and labels staying where they are."""
+                a = self.app
+                img = getattr(a, 'image', None)
+                if not self.rows or img is None or img.isNull():
+                    return
+                self._live_seed_serial = getattr(a, '_image_load_serial', 0)
+                self._live_frame = (0.0, 0.0, float(img.width()), float(img.height()))
+                self._live_record_pad(self._live_frame)
+                self._live_note_main()
+                for r in self.rows:
+                    if r.get("main_slot") is not None:
+                        r["_live_Mf"] = self._row_full_matrix(r)
+
+            @staticmethod
+            def _row_full_matrix(r):
+                return np.asarray(r["M"], np.float64) @ np.asarray(
+                    r.get("src_M") if r.get("src_M") is not None else np.eye(3), np.float64)
+
+            def _live_note_main(self):
+                """Where the main window shows the images now (to see padding added there)."""
+                a = self.app
+                self._live_main_ref = None
+                try:
+                    img = getattr(a, 'image', None)
+                    for i in a._layer_ids():
+                        if a._overlay_layer_placed(i):
+                            F = a._layer_link_frame(i)
+                            if F is not None and img is not None:
+                                self._live_main_ref = (i, (float(F[0][0]), float(F[0][1])),
+                                                       (float(img.width()), float(img.height())))
+                                return
+                except Exception:
+                    log_traceback()
+
+            def _live_follow_main_padding(self):
+                """Padding added (or removed) in the main window since the images were taken
+                from it moved its images by (dx, dy) and grew the picture: keep those margins,
+                and the markers where they are."""
+                ref = getattr(self, '_live_main_ref', None)
+                a = self.app
+                if not ref:
+                    return
+                try:
+                    i, p0, s0 = ref
+                    F = a._layer_link_frame(i) if a._overlay_layer_placed(i) else None
+                    img = getattr(a, 'image', None)
+                    if F is None or img is None:
+                        return
+                    dx, dy = float(F[0][0]) - p0[0], float(F[0][1]) - p0[1]
+                    dw, dh = float(img.width()) - s0[0], float(img.height()) - s0[1]
+                    if max(abs(dx), abs(dy), abs(dw), abs(dh)) < 0.5:
+                        return
+                    f = self._live_frame
+                    self._live_frame = (f[0] - dx, f[1] - dy, f[0] - dx + float(img.width()),
+                                        f[1] - dy + float(img.height()))
+                    pad = getattr(self, '_live_pad', None)
+                    if pad is not None:
+                        self._live_pad = (max(0.0, pad[0] + dx), max(0.0, pad[1] + dy),
+                                          max(0.0, pad[2] + dw - dx), max(0.0, pad[3] + dh - dy))
+                except Exception:
+                    log_traceback()
+
+            def _live_record_pad(self, F):
+                """The main window's margins (padding for labels) around the images."""
+                self._live_pad = None
+                try:
+                    # the main window's own images (images added from files are not in it yet)
+                    own = [self._footprint(r) for r in self.rows if r["show"] and r.get("from_main")]
+                    if own:
+                        _b = np.array(own)
+                        u = (float(_b[:, 0].min()), float(_b[:, 1].min()), float(_b[:, 2].max()), float(_b[:, 3].max()))
+                    else:
+                        u = self._union_frame()
+                    if u is None or self.master.get("crop") is not None or F is None:
+                        return
+                    pad = (u[0] - F[0], u[1] - F[1], F[2] - u[2], F[3] - u[3])
+                    if all(v >= -0.5 for v in pad):
+                        self._live_pad = tuple(max(0.0, float(v)) for v in pad)
+                except Exception:
+                    log_traceback()
+
+            def _live_target_frame(self):
+                """The picture for the main window: this window's picture with the main
+                window's margins kept (only when no Whole Picture crop is set here)."""
+                pad = getattr(self, '_live_pad', None)
+                u = self._union_frame()
+                if pad is None or u is None or self.master.get("crop") is not None:
+                    return None
+                return (u[0] - pad[0], u[1] - pad[1], u[2] + pad[2], u[3] + pad[3])
+
+            def _live_linked_to_main(self):
+                """The rows came from the main window's images (Load Current Image, or an
+                earlier Open in GBA) and it still shows them."""
+                a = self.app
+                serial = getattr(a, '_image_load_serial', 0)
+                return (bool(self.rows) and getattr(self, '_live_seed_serial', None) == serial
+                        and any(r.get("from_main") for r in self.rows))
+
+            def _open_as_layers(self):
+                """Open in GBA (v9.9.7): the shown images become the main window's picture as
+                separate images (Image 1, Image 2 ...), placed exactly as here. When they came
+                from the main window and it still shows them, its markers, labels and margins
+                stay (markers that came with an image follow it); any other picture is
+                replaced like an opened file (unsaved changes asked about first)."""
+                if self._crop_edit is not None:
+                    self._end_crop(apply=True)
+                if self._master_edit:
+                    self._end_master_crop()
+                if self._bg is not None:
+                    self._status("Wait until the current step has finished, then press Open in GBA.")
+                    return False
+                if not any(r["show"] for r in self.rows):
+                    self._status("Show at least one image first.")
+                    return False
+                a = self.app
+                linked = self._live_linked_to_main() and getattr(self, '_live_frame', None) is not None
+                if linked:
+                    self._live_follow_main_padding()
+                Fp = self._live_target_frame() if linked else None
+                QApplication.setOverrideCursor(Qt.WaitCursor)
+                try:
+                    if Fp is not None:
+                        self.master["crop"] = Fp        # the main window's margins
+                    try:
+                        F = self._frame()
+                        layers = self._layers_for_main() if F is not None else None
+                    finally:
+                        if Fp is not None:
+                            self.master["crop"] = None
+                finally:
+                    QApplication.restoreOverrideCursor()
+                if not layers:
+                    return False
+                if len(layers) < 2 and not linked:
+                    return self._open_in_app(ask=False)
+                vis = [r for r in self.rows if r["show"]]
+                keep = None; slot_map = {}
+                old_F = getattr(self, '_live_frame', None)
+                ctx = getattr(a, 'adjustment_context', "Main Image")
+                if linked:
+                    keep = a._live_annotations_snapshot()
+                    for k, r in enumerate(vis, start=1):
+                        Mo, so = r.get("_live_Mf"), r.get("main_slot")
+                        if Mo is not None and so is not None and r.get("from_main"):
+                            try:
+                                T = self._row_full_matrix(r) @ np.linalg.inv(np.asarray(Mo, np.float64))
+                                slot_map[int(so) if so else 1] = (k, T, (old_F[0], old_F[1]), (F[0], F[1]))
+                            except Exception:
+                                log_traceback()
+                    if not self._warn_open_changes(keep, slot_map, old_F, F):
+                        return False
+                    a.is_modified = False            # its own picture: nothing is lost
+                elif not self._warn_markers_removed():
+                    return False
+                marks = (list(getattr(self, '_last_layer_maps', None) or [])
+                         if getattr(self, '_bring_markers', False) and not linked else None)
+                QApplication.setOverrideCursor(Qt.WaitCursor)
+                # one undo step: the picture is opened and its markers and boxes put back
+                # before anything is recorded (Undo never shows it without them)
+                a._undo_hold = int(getattr(a, '_undo_hold', 0) or 0) + 1
+                try:
+                    ok = a.open_layers_as_main(layers, self._merged_name().replace("_merged", "_images"),
+                                               markers=marks)
+                    if not ok:
+                        return False
+                    if keep is not None:
+                        d = (old_F[0] - F[0], old_F[1] - F[1])
+                        a._live_annotations_restore(keep, d, slot_map)
+                        try:
+                            cb = a.adjustment_context_combo
+                            if cb.findText(ctx) >= 0 and ctx != cb.currentText():
+                                cb.setCurrentText(ctx)
+                        except Exception:
+                            pass
+                        a.update_live_view()
+                        a.save_state()
+                    # the main window now shows these rows: the next Load Current Image puts
+                    # them back in their place (no copies), and the next Open in GBA keeps
+                    # what was added there
+                    for k, r in enumerate(vis, start=1):
+                        r["from_main"] = True
+                        r["main_slot"] = k
+                        r["_live_Mf"] = self._row_full_matrix(r)
+                    for r in self.rows:
+                        if not r["show"]:
+                            r["main_slot"] = None; r["_live_Mf"] = None
+                    self._live_frame = F
+                    if Fp is None:
+                        self._live_record_pad(F)
+                    self._live_note_main()
+                    self._live_seed_serial = getattr(a, '_image_load_serial', 0)
+                    a.is_modified = True
+                finally:
+                    a._undo_hold = max(0, int(getattr(a, '_undo_hold', 1) or 1) - 1)
+                    QApplication.restoreOverrideCursor()
+                try:
+                    a.save_state()
+                except Exception:
+                    log_traceback()
+                n = len(layers)
+                a.show_mode_status(
+                    (f"{n} images opened as Image 1 to Image {n} (Overlap Images tab; Adjustment Target "
+                     "picks one). Main Image is all of them together; Save keeps every image.") if n > 1
+                    else "Image opened in the main window.")
+                a.raise_(); a.activateWindow()
+                # done here: Multi-Image Overlay (Overlap Images tab) opens again with the
+                # images the main window shows
+                self._close_later()
+                return True
+
+            def _close_later(self):
+                def _c(d=self):
+                    try:
+                        if d.isVisible():
+                            d.close()
+                    except RuntimeError:
+                        pass                      # already closed and deleted
+                QTimer.singleShot(0, _c)
+
+            def _ask_continue(self, title, text, info, go="Continue"):
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Warning)
+                box.setWindowTitle(title)
+                box.setText(text)
+                box.setInformativeText(info)
+                b_go = box.addButton(go, QMessageBox.AcceptRole)
+                box.addButton(QMessageBox.Cancel)
+                box.setDefaultButton(b_go)
+                box.exec()
+                return box.clickedButton() is b_go
+
+            def _quiet(self):
+                a = self.app
+                br = getattr(a, 'ai_bridge', None)
+                try:
+                    busy = br is not None and br._call_lock.locked()
+                except Exception:
+                    busy = False
+                return bool(getattr(self, '_ai_driven', False) or busy or getattr(a, '_open_without_prompts', False))
+
+            def _warn_markers_removed(self):
+                """Open in GBA over a different picture: its MW markers, labels and custom
+                markers go with it. Say so first (Save first / Remove and Open / Cancel)."""
+                a = self.app
+                img = getattr(a, 'image', None)
+                if img is None or img.isNull() or self._quiet():
+                    return True
+                c = a._annotation_counts()
+                if not any(c):
+                    return True                      # nothing of the kind: the usual save question
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Warning)
+                box.setWindowTitle("Open in GBA")
+                box.setText("The %s on the main window's image will be removed." % a._annotation_count_text(c))
+                box.setInformativeText(
+                    "Open in GBA puts this picture in place of the image open in the main window. These "
+                    "images did not come from it (Load Current Image), so its markers and labels do not "
+                    "carry over." + (" It has unsaved changes." if a.is_modified else ""))
+                b_save = box.addButton("Save First...", QMessageBox.AcceptRole) if a.is_modified else None
+                b_go = box.addButton("Remove and Open", QMessageBox.DestructiveRole)
+                box.addButton(QMessageBox.Cancel)
+                box.setDefaultButton(b_save or b_go)
+                box.exec()
+                ck = box.clickedButton()
+                if b_save is not None and ck is b_save:
+                    if not a.save_image():
+                        return False
+                elif ck is not b_go:
+                    return False
+                a.is_modified = False                # asked here: not asked again
+                return True
+
+            def _warn_open_changes(self, keep, slot_map, old_F, F):
+                """Open in GBA over the main window's own images: warn when markers that
+                came with an image lose it (the image was removed or hidden here) or would end
+                up off the picture (it got smaller)."""
+                a = self.app
+                if not keep or self._quiet():
+                    return True
+                import copy as _copy
+                lost = 0
+                for m in keep.get('custom_markers', []) or []:
+                    lk = a._marker_layer_link(m)
+                    if isinstance(lk, dict) and int(lk.get('layer', -1)) not in slot_map:
+                        lost += 1
+                for sd in keep.get('custom_shapes', []) or []:
+                    lk = sd.get('_layer_link') if isinstance(sd, dict) else None
+                    if isinstance(lk, dict) and int(lk.get('layer', -1)) not in slot_map:
+                        lost += 1
+                try:
+                    moved = a._live_annotations_moved(_copy.deepcopy(keep), (old_F[0] - F[0], old_F[1] - F[1]), slot_map)
+                    off = a._annotations_outside(moved, F[2] - F[0], F[3] - F[1])
+                    off0 = a._annotations_outside(keep, old_F[2] - old_F[0], old_F[3] - old_F[1])
+                    off = max(0, off - off0)
+                except Exception:
+                    log_traceback(); off = 0
+                if not lost and not off:
+                    return True
+                msg = []
+                if lost:
+                    msg.append("%d marker%s or shape%s came with an image that is not in the picture any more: "
+                               "%s stay where %s are, no longer attached to an image."
+                               % (lost, "" if lost == 1 else "s", "" if lost == 1 else "s",
+                                  "it" if lost == 1 else "they", "it is" if lost == 1 else "they"))
+                if off:
+                    msg.append("%d marker%s or label%s would be outside the picture (it is smaller now): "
+                               "move %s back, or add padding, after opening."
+                               % (off, "" if off == 1 else "s", "" if off == 1 else "s", "it" if off == 1 else "them"))
+                return self._ask_continue("Open in GBA", "Some markers will change.", "\n\n".join(msg),
+                                          go="Open Anyway")
+
+            def _open_in_app(self, ask=True):
+                """Open in GBA: two or more shown images open as separate images (no question,
+                v9.9.7); ask=False, or one image: the merged picture becomes the main window's
+                image (no file needed; Save there)."""
+                if ask and (sum(1 for r in self.rows if r["show"]) >= 2 or self._live_linked_to_main()):
+                    return self._open_as_layers()
+                q = self.merged_qimage()
+                if q is None:
+                    return
+                if not self._warn_markers_removed():
+                    return False
+                if self.app.open_picture_as_main(q, self._merged_name()):
+                    for r in self.rows:
+                        r["from_main"] = False; r["main_slot"] = None; r["_live_Mf"] = None
+                    self._live_seed_serial = None     # one merged picture: not the rows any more
+                    self.app.show_mode_status("Merged picture opened: add labels and MW markers, crop, or "
+                                              "run Auto Gel Analysis. Save keeps it as a file.")
+                    self.app.raise_(); self.app.activateWindow()
+                    self._close_later()
+                    return True
+                return False
+
+
         class CombinedSDSApp(QMainWindow):
             # Thresholds for the adaptive live-view render quality (see _begin_render_timing).
             RENDER_INTERACTIVE_GAP_S = 0.12    # repaints closer than this read as "still dragging"
@@ -21065,8 +25104,10 @@ if __name__ == "__main__":
             MIME_TYPE_CUSTOM_ITEMS = "application/x-Gel-Blot-Analyzer.customitems+json"
             # Font-size limits for drag-to-resize text, matching the spinners that drive the
             # same values (custom_font_size_spinbox and font_size_spinner respectively).
-            CUSTOM_TEXT_FONT_RANGE = (1, 150)
-            STANDARD_TEXT_FONT_RANGE = (6, 72)
+            # v9.9.7: any size from 1 pt up to the same maximum for both
+            TEXT_FONT_MAX = 500
+            CUSTOM_TEXT_FONT_RANGE = (1, TEXT_FONT_MAX)
+            STANDARD_TEXT_FONT_RANGE = (1, TEXT_FONT_MAX)
             # Settings ▸ User Interface Scaling. Both are BASE sizes at 100% UI Scale and are
             # multiplied by ui_scale_preference, so they track the scale automatically.
             # DEFAULT_UI_FONT_SIZE must match the `font-size: Npx` in the theme stylesheets'
@@ -21832,6 +25873,7 @@ if __name__ == "__main__":
                 # different image has been loaded since. See _overlay_base_layer_active().
                 self._image1_shadows_master = False
                 self._main_is_composite = False
+                self._composite_canvas_poly = None
                 self.channel_mixer_data = {'r': 100, 'g': 100, 'b': 100, 'mono': False}
                 self.unsharp_mask_data = {'amount': 0, 'radius': 1.0, 'threshold': 0}
                 self.clahe_data = {'clip_limit': 1.0, 'tile_size': 2}
@@ -21903,6 +25945,7 @@ if __name__ == "__main__":
                 # differ from it were loaded or typed by the user and are never renumbered.
                 self._auto_top_labels = list(self.top_label)
                 self.marker_values = [] # Default internal marker_values (for L/R) - will be populated by preset
+                self._layer_mw_presets = {}   # v9.9.7: {image: ladder preset} with several images
                 # Molecular-weight-marker label state (set from the densitometry dialog).
                 # mwm_label_values keeps the FULL ladder even when some labels are hidden, so
                 # a hidden label can be brought back; mwm_hidden_label_indices are positions
@@ -22738,9 +26781,10 @@ if __name__ == "__main__":
                 elif self.adjustment_context == "Overlay 1 (Base)":
                     source_image = getattr(self, 'image1_original', None)
                     settings_dict = self.image1_adjustments
-                elif self.adjustment_context == "Overlay 2 (Overlay)":
-                    source_image = getattr(self, 'image2_original', None)
-                    settings_dict = self.image2_adjustments
+                elif self._context_layer_idx(self.adjustment_context) >= 2:
+                    _ci = self._context_layer_idx(self.adjustment_context)
+                    source_image = getattr(self, f'image{_ci}_original', None)
+                    settings_dict = getattr(self, f'image{_ci}_adjustments', None) or {}
                 
                 # --- FIX: Determine Colors based on Current Theme ---
                 is_dark = getattr(self, 'current_theme', 'light') == 'dark'
@@ -22810,10 +26854,18 @@ if __name__ == "__main__":
                     np_img = self.qimage_to_numpy(source_image)
                     if np_img is None: return
 
-                    # Handle Inversion
+                    # v9.9.7: transparent pixels (padding, the empty parts of a picture of
+                    # several images) are not image data -- as for Optimize Levels; they used
+                    # to add a tall false peak at 0 / the maximum and squash the real curve
+                    hist_mask = None
+                    if np_img.ndim == 3 and np_img.shape[2] >= 4:
+                        _op = np_img[..., 3] > 0
+                        if _op.any() and not _op.all():
+                            hist_mask = _op.astype(np.uint8) * 255
+                    # Handle Inversion (the colors only: the alpha channel is not intensity)
                     if settings_dict.get('is_inverted', False):
                         max_v = 65535 if np_img.dtype == np.uint16 else 255
-                        np_img = max_v - np_img
+                        np_img = max_v - (np_img[..., :3] if np_img.ndim == 3 else np_img)
 
                     # Convert to grayscale
                     if np_img.ndim == 3:
@@ -22828,7 +26880,7 @@ if __name__ == "__main__":
                     hist_range = [0, 65536] if is_16bit else [0, 256]
                     hist_size = [256] 
                     
-                    hist_data = cv2.calcHist([gray_np], [0], None, hist_size, hist_range)
+                    hist_data = cv2.calcHist([np.ascontiguousarray(gray_np)], [0], hist_mask, hist_size, hist_range)
                     log_hist = np.log1p(hist_data.flatten())
                     
                     # --- Plotting ---
@@ -22972,14 +27024,40 @@ if __name__ == "__main__":
                     # Default if no valid position data (e.g., mouse exited label)
                     self.mouse_coord_label.setText("X: --, Y: --")
                     
-            def _find_image_content_borders(self):
+            def _find_image_content_borders(self, region_x=None):
                 """
                 Scans the current self.image to find the left and right borders of the
                 non-padding content. Assumes padding is transparent.
                 Returns a tuple (left_border_x, right_border_x), or (None, None) on failure.
+                v9.9.7: with several images on the canvas (Image 1, Image 2 ...) the borders
+                are those of the image the ladder lane is on (region_x = (x0, x1) of the lane,
+                canvas px), else of all of them together -- not of Image 1 alone.
                 """
                 if not self.image or self.image.isNull():
                     return None, None
+                try:
+                    boxes = self._image_content_boxes()
+                except Exception:
+                    log_traceback(); boxes = []
+                if boxes:
+                    pick = None
+                    if region_x is not None:
+                        rx0, rx1 = float(min(region_x)), float(max(region_x))
+                        cx = 0.5 * (rx0 + rx1)
+                        best = None
+                        for b in boxes:
+                            ov = min(rx1, b[2]) - max(rx0, b[0])
+                            score = (1 if b[0] <= cx <= b[2] else 0, ov, -(b[2] - b[0]))
+                            if best is None or score > best[0]:
+                                best = (score, b)
+                        if best is not None and (best[0][0] or best[0][1] > 0):
+                            pick = best[1]
+                    if pick is None:
+                        pick = (min(b[0] for b in boxes), 0, max(b[2] for b in boxes), 0)
+                    W = self.image.width()
+                    lb = int(max(0, min(W - 1, np.floor(pick[0] + 1e-6))))
+                    rb = int(max(0, min(W - 1, np.ceil(pick[2] - 1e-6) - 1)))
+                    return lb, max(lb, rb)
 
                 # Use a copy to avoid modifying the original
                 qimg_to_scan = self.image_master.copy()
@@ -23017,6 +27095,37 @@ if __name__ == "__main__":
 
                 return left_border_x, right_border_x
                     
+            def _image_content_boxes(self):
+                """(x0, y0, x1, y1) on the canvas of each image's visible content when
+                images are placed as layers (Image 1, Image 2 ...); [] otherwise (the one
+                open image: its borders come from its own transparent padding)."""
+                placed = [i for i in self._layer_ids() if self._overlay_layer_placed(i)]
+                if not placed or not self._overlay_layers_live():
+                    return []
+                boxes = []
+                for i in placed:
+                    b = self._layer_box_native(i)
+                    if b and b[2] - b[0] >= 2 and b[3] - b[1] >= 2:
+                        boxes.append(tuple(float(v) for v in b))
+                if not self._overlay_base_layer_active():
+                    # the open image is drawn under the layers: its content counts too
+                    try:
+                        m = self.image_master
+                        q = m if m.hasAlphaChannel() else None
+                        if q is None:
+                            boxes.append((0.0, 0.0, float(m.width()), float(m.height())))
+                        else:
+                            a = self.qimage_to_numpy(q.convertToFormat(QImage.Format_ARGB32))
+                            if a is not None and a.ndim == 3 and a.shape[2] >= 4:
+                                cols = np.where((a[:, :, 3] > 0).any(axis=0))[0]
+                                rows = np.where((a[:, :, 3] > 0).any(axis=1))[0]
+                                if cols.size and rows.size:
+                                    boxes.append((float(cols[0]), float(rows[0]),
+                                                  float(cols[-1] + 1), float(rows[-1] + 1)))
+                    except Exception:
+                        log_traceback()
+                return boxes
+
             def _reset_live_view_label_custom_handlers(self):
                 """Helper to reset all custom mouse interaction hooks on LiveViewLabel."""
                 if hasattr(self.live_view_label, '_custom_left_click_handler_from_app'):
@@ -23142,7 +27251,7 @@ if __name__ == "__main__":
                 self.info_action.setToolTip("Open Project GitHub Page")
                 self.load_action.setToolTip("Load an image file (Ctrl+O)")
                 self.save_action.setToolTip("Save image and configuration (Ctrl+S)")
-                self.save_pptx_action.setToolTip("Save to PowerPoint (.pptx) with editable text boxes for each marker/label")
+                self.save_pptx_action.setToolTip("Save as a slide file (.pptx) with editable text boxes for each marker/label")
                 self.reset_action.setToolTip("Reset image and all annotations (Ctrl+R)")
                 self.exit_action.setToolTip("Exit the application")
                 self.undo_action.setToolTip("Undo last action (Default Shortcut: OS dependent")
@@ -24386,6 +28495,9 @@ if __name__ == "__main__":
                 reverts all green tool buttons to normal. `exclude` names a tool to leave
                 alone (e.g. 'region' while that very tool is being armed)."""
                 try:
+                    if getattr(self, '_layer_edit', None) is not None:
+                        try: self.end_layer_edit(apply=False)
+                        except Exception: log_traceback()
                     if getattr(self, 'measurement_mode', None):
                         try: self._exit_current_tool_mode()
                         except Exception: pass
@@ -24497,8 +28609,15 @@ if __name__ == "__main__":
                 if not self.is_modified:
                     return True # No changes, proceed
                 """Checks if modified and prompts user to save. Returns True to proceed, False to cancel."""
-                reply = QMessageBox.question(self, 'Unsaved Changes',
-                                             "Do you want to save the file?",
+                _txt = "Do you want to save the file?"
+                try:   # v9.9.7: say what goes with the image (markers, labels)
+                    _ct = self._annotation_count_text(self._annotation_counts())
+                    if _ct:
+                        _txt += ("\n\nIf you don't save, the unsaved changes are lost, including any made "
+                                 "to its %s." % _ct)
+                except Exception:
+                    pass
+                reply = QMessageBox.question(self, 'Unsaved Changes', _txt,
                                              QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
                                              QMessageBox.Save) # Default button is Save
 
@@ -25735,7 +29854,7 @@ if __name__ == "__main__":
                 return (b.left(), b.top(), b.right(), b.bottom())
 
             def _layers_union_box(self):
-                boxes = [b for b in (self._layer_visible_box(1), self._layer_visible_box(2)) if b]
+                boxes = [b for b in (self._layer_visible_box(i) for i in self._layer_ids()) if b]   # Image 3+ too
                 if not boxes:
                     return None
                 return (min(b[0] for b in boxes), min(b[1] for b in boxes),
@@ -25745,15 +29864,32 @@ if __name__ == "__main__":
                 """What the rectangle tool's double-click draws around: the overlay being
                 adjusted (Adjustment Target) or selected with Move/Resize, else the gel (the
                 composite of the placed images when the main image is their composite).
-                Returns ((x, y, w, h), description)."""
+                Returns ((x, y, w, h), description).
+
+                v9.9.7: an Overlay as the Adjustment Target -> that image alone; Main Image ->
+                every image on the canvas (Image 3, 4 ... included). Selecting an image with
+                Move/Resize makes it the target, so the selection is not used on its own (it
+                used to box the last selected image while Main Image was the target)."""
                 idx = self._transform_layer_idx()
-                if not idx and self._layer_selection_visible():
-                    idx = getattr(self, 'selected_overlay_index', 0)
                 if idx and self._overlay_layer_placed(idx):
                     b = self._layer_visible_box(idx)
                     if b:
                         return (b[0], b[1], b[2] - b[0], b[3] - b[1]), f"Image {idx}"
-                return self._gel_content_rect(), "the gel"
+                g = self._gel_content_rect()
+                try:
+                    if not self._composite_mode() and self._overlay_layers_live():
+                        boxes = [b for b in (self._layer_visible_box(i) for i in self._layer_ids()) if b]
+                        if g is not None:
+                            boxes.append((g[0], g[1], g[0] + g[2], g[1] + g[3]))
+                        if len(boxes) > 1:
+                            l = min(b[0] for b in boxes); t = min(b[1] for b in boxes)
+                            r = max(b[2] for b in boxes); bt = max(b[3] for b in boxes)
+                            return (l, t, r - l, bt - t), "all the images"
+                    elif self._composite_mode() and sum(1 for i in self._layer_ids() if self._overlay_layer_placed(i)) > 1:
+                        return g, "all the images"
+                except Exception:
+                    log_traceback()
+                return g, "the gel"
 
             def add_gel_border_rectangle(self):
                 """Draw a rectangle exactly around the gel/blot picture (not the padding or
@@ -26038,6 +30174,13 @@ if __name__ == "__main__":
                 _straight = self._PREMULTIPLIED_EQUIVALENTS.get(qimage.format())
                 if _straight is not None:
                     converted = qimage.convertToFormat(_straight)
+                    if not converted.isNull():
+                        qimage = converted
+                # v9.9.7: 8-bit 4-channel arrays are always in ARGB32 byte order (B, G, R, A),
+                # the order numpy_to_qimage reads them in. RGBA8888 / RGBX8888 hold R, G, B, A
+                # bytes: returned as they were, a round trip swapped red and blue.
+                if qimage.format() in (QImage.Format_RGBA8888, QImage.Format_RGBX8888):
+                    converted = qimage.convertToFormat(QImage.Format_ARGB32)
                     if not converted.isNull():
                         qimage = converted
 
@@ -26735,7 +30878,7 @@ if __name__ == "__main__":
                 _layers_were_live = self._overlay_layers_live()
                 # Where each placed image sits, and the analysed region, in image px.
                 _layer_boxes = {}
-                for _i in (1, 2):
+                for _i in self._layer_ids():
                     try:
                         _poly = self._layer_polygon_image(_i)
                         if _poly is not None:
@@ -26752,7 +30895,11 @@ if __name__ == "__main__":
                 except Exception:
                     _region = None
                 accepted = (wizard.exec() == QDialog.Accepted)
-                if accepted and _layers_were_live and self._overlay_layers_live():
+                if accepted and getattr(wizard, '_kept_layers_live', False):
+                    self._update_overlay_size_labels()
+                    self.show_mode_status("Auto Gel: the images stay separate images (Image 1, 2 ...) "
+                                          "and were cut with the gel.")
+                elif accepted and _layers_were_live and self._overlay_layers_live():
                     # The committed gel was cut from the composite: a placed image INSIDE the
                     # analysed region is now part of it (take it off the canvas so it is not
                     # drawn twice; it stays loaded). A placed image OUTSIDE the region -- e.g. a
@@ -26772,7 +30919,7 @@ if __name__ == "__main__":
                             self._set_layer_position(_i, (pos[0] + off[0], pos[1] + off[1]))
                             kept.append(_i)
                         else:
-                            getattr(self, f'remove_image{_i}')()
+                            self._remove_layer(_i)
                             baked.append(_i)
                     if kept:
                         self._make_room_for_layers(kept)
@@ -26871,6 +31018,7 @@ if __name__ == "__main__":
                     self.update_live_view()
                 except Exception:
                     log_traceback()
+                QTimer.singleShot(0, gba_release_memory)     # the wizard's copies of the gel
 
             # ──────────────────────────────────────────────────────────────
 
@@ -26892,9 +31040,17 @@ if __name__ == "__main__":
                 side_layout = QHBoxLayout(side_group)
                 radio_left = QRadioButton("Left")
                 radio_right = QRadioButton("Right")
+                radio_mid = QRadioButton("Middle")
                 radio_left.setChecked(True)
+                _side_tip = ("Where the ladder's sizes are written. With several images: Left / Right "
+                             "of the image the ladder is on (inner edges get custom markers you can "
+                             "move). Middle: \"⎯ 250 ⎯\" between that image and its neighbor (one "
+                             "image: on the ladder lane).")
+                for _r in (radio_left, radio_right, radio_mid):
+                    _r.setToolTip(_side_tip)
                 side_layout.addWidget(radio_left)
                 side_layout.addWidget(radio_right)
+                side_layout.addWidget(radio_mid)
                 side_layout.addStretch()
                 layout.addWidget(side_group)
 
@@ -26939,7 +31095,7 @@ if __name__ == "__main__":
                 # --- Execute the dialog and get results ---
                 # (The molecular-weight marker is now chosen later, in the Tune dialog.)
                 if dialog.exec() == QDialog.Accepted:
-                    side = "left" if radio_left.isChecked() else "right"
+                    side = "left" if radio_left.isChecked() else ("middle" if radio_mid.isChecked() else "right")
                     region_type = "rectangle" if radio_rect.isChecked() else "quadrilateral"
                     self.auto_marker_side = side
                     self._auto_lane_apply_padding = auto_pad_check.isChecked()
@@ -27155,11 +31311,15 @@ if __name__ == "__main__":
                     preset = "Custom"   # edited ladder: don't let the picker reload the preset
                 return vals, hidden, preset
 
-            def _store_mwm_state_from_dialog(self, dialog, lane_id):
+            def _store_mwm_state_from_dialog(self, dialog, lane_id, image=None, side=None):
                 """Adopt the MW-marker choices the user made in the densitometry dialog.
                 self.marker_values gets the VISIBLE labels (hidden bands become blank, which
                 renders nothing), while the full ladder + hidden positions are kept so the
-                state can be saved and restored. Returns the visible label list."""
+                state can be saved and restored. Returns the visible label list.
+                With several images, `image` is the one the ladder is on: only its sizes take
+                the new ladder, and the ladder becomes its preset (Preset ▸ For); the sizes of
+                every other image keep their own ladder. With `side` ('left' / 'right' / 'middle')
+                only that side of the image is relabeled: each side keeps its own ladder."""
                 full = [str(v).strip() for v in getattr(dialog, 'lane_mw_labels', {}).get(lane_id, [])]
                 if not full:
                     # Not a ladder lane (or the picker was never populated) — leave the
@@ -27180,13 +31340,32 @@ if __name__ == "__main__":
                 # hidden label has to disappear from BOTH sides. The caller only rebuilds the
                 # side(s) it just placed, which left the opposite side showing stale labels
                 # (hide a band on the left → the right ladder still showed it).
-                self._relabel_standard_markers('left_marker')
-                self._relabel_standard_markers('right_marker')
+                preset = str(getattr(dialog, 'lane_mwm_preset', {}).get(lane_id, "Custom"))
+                _multi = bool(self._mw_image_spans())
+                if _multi:
+                    # several images: the Left / Right sizes can be on another gel with
+                    # another ladder; only the ladder's own image is relabeled
+                    if image:
+                        try:
+                            if side not in ('left', 'right', 'middle'):
+                                side = None
+                            self._relabel_image_mw(int(image), visible, side)
+                            if not hidden and preset in (getattr(self, 'presets_data', {}) or {}):
+                                self._layer_mw_presets[self._mw_preset_key(image, side)] = preset
+                                self._layer_mw_presets.setdefault(int(image), preset)
+                            c = getattr(self, 'preset_image_combo', None)
+                            k = c.findData(f"{int(image)}:{side}" if side else int(image)) if c is not None else -1
+                            if k >= 0:
+                                c.blockSignals(True); c.setCurrentIndex(k); c.blockSignals(False)
+                        except Exception:
+                            log_traceback()
+                else:
+                    self._relabel_standard_markers('left_marker')
+                    self._relabel_standard_markers('right_marker')
 
                 # Keep the main preset selector honest: a named preset stays named, edited or
                 # partially hidden ladders read as Custom. blockSignals is essential — letting
                 # on_combobox_changed run would re-load the preset values and undo the edit.
-                preset = str(getattr(dialog, 'lane_mwm_preset', {}).get(lane_id, "Custom"))
                 if hidden:
                     preset = "Custom"
                 if hasattr(self, 'combo_box'):
@@ -27229,6 +31408,24 @@ if __name__ == "__main__":
                 # an MWM lane so the dialog shows the MW-marker picker and labels the bands
                 # with molecular weights (top→bottom) instead of the area distribution.
                 _mw_seed, _mw_hidden, _mw_preset = self._mwm_seed_for_dialog()
+                # v9.9.7: a lane on an image with its own preset (Preset ▸ For) opens on it
+                _ladder_img = None    # the image the ladder is on (several images)
+                try:
+                    _spans = self._mw_image_spans()
+                    if _spans:
+                        if is_quad_warp:
+                            _cx = sum(p.x() for p in original_region_definition) / 4.0
+                            _cy = sum(p.y() for p in original_region_definition) / 4.0
+                        else:
+                            _rx, _ry, _rw, _rh = original_region_definition
+                            _cx, _cy = _rx + _rw / 2.0, _ry + _rh / 2.0
+                        _li = int(_spans[self._mw_span_index(_spans, _cx, _cy)][1])
+                        _ladder_img = _li
+                        _ownv = self._mw_values_for_image(_li, self.auto_marker_side)
+                        if _ownv:
+                            _mw_seed, _mw_hidden, _mw_preset = list(_ownv), [], self._mw_preset_name(_li, self.auto_marker_side)
+                except Exception:
+                    log_traceback()
 
                 lane_dicts = [{'pil': dialog_image_pil, 'id': 1, 'is_mwm': True,
                                'mw_labels': _mw_seed, 'mw_hidden': _mw_hidden,
@@ -27271,7 +31468,7 @@ if __name__ == "__main__":
                     # MW labels come from the dialog's (editable) picker, with any band the
                     # user un-ticked in "Show labels" blanked out. Blank entries are kept so
                     # those bands are still detected/placed, just rendered without a label.
-                    self._store_mwm_state_from_dialog(dialog, 1)
+                    self._store_mwm_state_from_dialog(dialog, 1, _ladder_img, self.auto_marker_side)
 
                     if bands:
                         peak_coords = np.array(
@@ -27342,6 +31539,401 @@ if __name__ == "__main__":
                     log_traceback()
 
 
+            # ---- v9.9.7: MW sizes on the Left / Right / Middle of the image the ladder is on ----
+            # ---- v9.9.7: one ladder preset per image --------------------------------------
+            def _preset_target_image(self):
+                """The image the Preset applies to (the "For" choice), or 0 = all / one image."""
+                try:
+                    c = getattr(self, 'preset_image_combo', None)
+                    if c is None or not c.count():
+                        return 0
+                    if not self._mw_image_spans():
+                        return 0
+                    d = c.currentData()
+                    if isinstance(d, str):
+                        d = d.split(':')[0]
+                    return int(d) if d else 0
+                except Exception:
+                    return 0
+
+            _MW_SIDES = (('left', 'Left'), ('right', 'Right'), ('middle', 'Middle'))
+
+            def _preset_target_side(self):
+                """'left' / 'right' / 'middle' when the "For" choice is one side of an image
+                (Image 2 ▸ Left ...), else None (the whole image, or all images)."""
+                try:
+                    c = getattr(self, 'preset_image_combo', None)
+                    if c is None or not c.count() or not self._mw_image_spans():
+                        return None
+                    d = c.currentData()
+                    if isinstance(d, str) and ':' in d:
+                        sd = d.split(':', 1)[1]
+                        return sd if sd in ('left', 'right', 'middle') else None
+                except Exception:
+                    pass
+                return None
+
+            def _preset_target_all(self):
+                """True when "For" is All images (two or more images)."""
+                try:
+                    c = getattr(self, 'preset_image_combo', None)
+                    return bool(c is not None and c.count() and self._mw_image_spans()
+                                and c.currentData() in (0, None, "0"))
+                except Exception:
+                    return False
+
+            @staticmethod
+            def _mw_preset_key(k, side=None):
+                """Key of an image's (or one side's) preset in _layer_mw_presets: the image
+                number, or "image:side"."""
+                return f"{int(k)}:{side}" if side else int(k)
+
+            def _set_image_preset(self, k, name, side=None):
+                """Image k (or one side of it) uses preset `name`. A preset for the whole image
+                replaces the presets of its sides."""
+                if not k:
+                    return
+                if not side:
+                    for sd, _t in self._MW_SIDES:
+                        self._layer_mw_presets.pop(self._mw_preset_key(k, sd), None)
+                self._layer_mw_presets[self._mw_preset_key(k, side)] = name
+
+            def _refresh_preset_image_combo(self):
+                """Keep the "For" list in step with the placed images, and follow the image
+                selected with Move/Resize. Cheap: rebuilt only when the images change."""
+                c = getattr(self, 'preset_image_combo', None)
+                if c is None:
+                    return
+                if not hasattr(self, '_layer_mw_presets'):
+                    self._layer_mw_presets = {}
+                ids = tuple(li for _b, li in self._mw_image_spans())
+                if ids != getattr(self, '_preset_image_ids', None):
+                    self._preset_image_ids = ids
+                    cur = c.currentData()
+                    c.blockSignals(True)
+                    c.clear()
+                    if ids:
+                        for li in sorted(ids):
+                            c.addItem(f"Image {li}", int(li))
+                            for sd, txt in self._MW_SIDES:
+                                c.addItem(f"Image {li} \u25b8 {txt}", f"{int(li)}:{sd}")
+                        c.addItem("All images", 0)
+                        k = c.findData(cur) if cur is not None else -1
+                        if k < 0:
+                            k = c.findData(min(ids))
+                        c.setCurrentIndex(max(0, k))
+                    c.blockSignals(False)
+                    show = bool(ids)
+                    c.setVisible(show)
+                    self.preset_image_label.setVisible(show)
+                    if show:
+                        self._on_preset_image_changed()
+                if ids:
+                    sel = getattr(self, 'selected_overlay_index', None)
+                    if (sel and sel in ids and sel != getattr(self, '_preset_image_last_sel', None)
+                            and getattr(self, 'current_selection_mode', None) in getattr(self, '_MOVE_RESIZE_MODES', ())):
+                        self._preset_image_last_sel = sel
+                        k = c.findData(int(sel))
+                        if k >= 0 and k != c.currentIndex() and self._preset_target_image() != int(sel):
+                            c.setCurrentIndex(k)
+                    elif not sel:
+                        self._preset_image_last_sel = None
+
+            def _on_preset_image_changed(self, *_a):
+                """Show the preset of the chosen image. Nothing on the picture changes."""
+                k = self._preset_target_image()
+                _lp = getattr(self, '_layer_mw_presets', {}) or {}
+                name = None
+                if k:
+                    name = _lp.get(self._mw_preset_key(k, self._preset_target_side())) or _lp.get(int(k))
+                if not name or name not in (getattr(self, 'presets_data', {}) or {}):
+                    return
+                i = self.combo_box.findText(name)
+                if i < 0:
+                    return
+                self._preset_image_syncing = True
+                try:
+                    self.combo_box.setCurrentIndex(i)
+                    if self.combo_box.currentText() == name:
+                        vals = list(self.presets_data[name].get("marker_values", []))
+                        self.marker_values = vals
+                        self.marker_values_textbox.setText(", ".join(str(v) for v in vals))
+                finally:
+                    self._preset_image_syncing = False
+
+            def _main_mw_owner(self, side):
+                """The image the main Left / Right MW sizes are drawn on (0 = none / one image)."""
+                spans = self._mw_image_spans()
+                ms = self.left_markers if side == 'left' else self.right_markers
+                if not spans or not ms:
+                    return 0
+                try:
+                    x = float(self.left_marker_shift_added if side == 'left' else self.right_marker_shift_added)
+                    ys = [float(m[0]) for m in ms]
+                    y = float(np.median(ys))
+                    # the sizes sit just outside their image: look a little inwards
+                    x += 8.0 if side == 'left' else -8.0
+                    return int(spans[self._mw_span_index(spans, x, y)][1])
+                except Exception:
+                    return 0
+
+            _MW_SIZE_TEXT = re.compile(r"^[\W_]*\s*[0-9][0-9.,]*\s*[A-Za-z]{0,3}\s*[\W_]*$")
+
+            def _relabel_image_mw(self, k, values, side=None):
+                """Write ladder `values` (top to bottom) on the MW sizes of image `k` only: the
+                main Left / Right sizes when they are on it, and its own size markers (one set
+                per edge / middle, linked to the image). Other images are not touched."""
+                values = list(values or [])
+                def val(i):
+                    return values[i] if i < len(values) else ""
+                only = side
+                for side in ('left', 'right'):
+                    if only and only != side:
+                        continue
+                    if self._main_mw_owner(side) == int(k):
+                        ms = self.left_markers if side == 'left' else self.right_markers
+                        order = sorted(range(len(ms)), key=lambda j: float(ms[j][0]))
+                        for r, j in enumerate(order):
+                            ms[j] = (ms[j][0], val(r))
+                groups = {}
+                for j, m in enumerate(getattr(self, 'custom_markers', []) or []):
+                    lk = self._marker_layer_link(m)
+                    if not lk or int(lk.get('layer', -1)) != int(k):
+                        continue
+                    tag = lk.get('mw')
+                    if not tag:
+                        # sizes that came with the image (or older files): a number with symbols
+                        if not self._MW_SIZE_TEXT.match(str(m[2]).strip()):
+                            continue
+                        al = m[8] if len(m) > 8 and m[8] in ('left', 'right') else None
+                        tag = ('old', al, round(float(m[0]) / 4.0))
+                    groups.setdefault(tag, []).append(j)
+                for tag, js in groups.items():
+                    js.sort(key=lambda j: float(self.custom_markers[j][1]))
+                    for r, j in enumerate(js):
+                        m = list(self.custom_markers[j])
+                        if isinstance(tag, tuple):
+                            al = tag[1]
+                            side = 'right' if al == 'left' else ('left' if al == 'right' else 'middle')
+                        else:
+                            side = {'left': 'left', 'right': 'right'}.get(tag, 'middle')
+                        if only and only != side:
+                            break
+                        t = self.marker_label_text(val(r), side) if str(val(r)).strip() else ""
+                        m[2] = t
+                        self.custom_markers[j] = m
+
+            def _note_image_preset(self, x, y, side=None):
+                """Remember the ladder preset of the image a ladder at (x, y) was measured on
+                (the main preset, when the sizes used are that preset's)."""
+                try:
+                    spans = self._mw_image_spans()
+                    if not spans:
+                        return
+                    li = int(spans[self._mw_span_index(spans, x, y)][1])
+                    name = self.combo_box.currentText()
+                    pc = (getattr(self, 'presets_data', {}) or {}).get(name)
+                    if not isinstance(pc, dict):
+                        return
+                    pv = [str(v).strip() for v in pc.get("marker_values", [])]
+                    mv = [str(v).strip() for v in (self.marker_values or []) if str(v).strip()]
+                    if mv and all(v in pv for v in mv):
+                        if side in ('left', 'right', 'middle'):
+                            self._layer_mw_presets[self._mw_preset_key(li, side)] = name
+                            self._layer_mw_presets.setdefault(int(li), name)
+                        else:
+                            self._layer_mw_presets[int(li)] = name
+                except Exception:
+                    log_traceback()
+
+            def _mw_values_for_image(self, k, side=None):
+                """The ladder of image k (of one side of it, when given): its own preset when one
+                was chosen for it."""
+                if not k:
+                    return None
+                _lp = getattr(self, '_layer_mw_presets', {}) or {}
+                name = (_lp.get(self._mw_preset_key(k, side)) if side in ('left', 'right', 'middle') else None) \
+                    or _lp.get(int(k))
+                if name and name in (getattr(self, 'presets_data', {}) or {}):
+                    return [str(v) for v in self.presets_data[name].get("marker_values", [])]
+                return None
+
+            def _mw_preset_name(self, k, side=None):
+                """Name of the preset image k (one side of it) uses, or None."""
+                _lp = getattr(self, '_layer_mw_presets', {}) or {}
+                if not k:
+                    return None
+                return (_lp.get(self._mw_preset_key(k, side)) if side else None) or _lp.get(int(k))
+
+            def _mw_image_spans(self):
+                """[(box (x0, y0, x1, y1), layer)] of the placed images, left to right, when the
+                picture is made of two or more images; [] otherwise."""
+                try:
+                    if not self._overlay_layers_live():
+                        return []
+                    out = []
+                    for i in self._layer_ids():
+                        if self._overlay_layer_placed(i):
+                            b = self._layer_visible_box(i)
+                            if b and b[2] - b[0] >= 2 and b[3] - b[1] >= 2:
+                                out.append((tuple(float(v) for v in b), i))
+                    out.sort(key=lambda t: t[0][0])
+                    return out if len(out) >= 2 else []
+                except Exception:
+                    log_traceback()
+                    return []
+
+            def _mw_span_index(self, spans, x, y=None):
+                """Index of the image (in `spans`) the ladder at image (x, y) is on. With y the
+                image that contains the point wins (images can sit one below the other, so x
+                alone can name the wrong one); else the nearest image."""
+                def d2(b):
+                    dx = max(b[0] - x, 0.0, x - b[2])
+                    dy = 0.0 if y is None else max(b[1] - y, 0.0, y - b[3])
+                    return dx * dx + dy * dy
+                inside = [k for k, (b, _i) in enumerate(spans)
+                          if b[0] - 1 <= x <= b[2] + 1 and (y is None or b[1] - 1 <= y <= b[3] + 1)]
+                if len(inside) == 1:
+                    return inside[0]
+                if inside:
+                    # overlapping images: the one the point is deepest in
+                    return max(inside, key=lambda k: min(x - spans[k][0][0], spans[k][0][2] - x,
+                                                         1e9 if y is None else min(y - spans[k][0][1], spans[k][0][3] - y)))
+                return min(range(len(spans)), key=lambda k: d2(spans[k][0]))
+
+            @staticmethod
+            def _mw_rows_overlap(a, b):
+                """True when boxes a and b share at least a third of the smaller height (they
+                are side by side, not one below the other)."""
+                ov = min(a[3], b[3]) - max(a[1], b[1])
+                return ov > 0.33 * max(1.0, min(a[3] - a[1], b[3] - b[1]))
+
+            def _mw_auto_side_for_x(self, x, y=None):
+                """'left' / 'right': the half of its own image a ladder at image (x, y) is in, or
+                None (one image: the caller decides as before)."""
+                spans = self._mw_image_spans()
+                if not spans:
+                    return None
+                b = spans[self._mw_span_index(spans, x, y)][0]
+                return 'right' if x >= (b[0] + b[2]) / 2.0 else 'left'
+
+            def _mw_side_target(self, side, x, y=None):
+                """Where the sizes of a ladder at image (x, y) go for side 'left' / 'right' /
+                'middle': 'left' / 'right' = the main Left / Right MW markers (the outer edge of
+                the whole picture, first image there from the top), or a dict
+                {x, anchor, kind, layer} for custom markers linked to the ladder's own image:
+                any other edge, or the middle (the gap to the neighbouring image in the same
+                row; on one image, the ladder lane itself)."""
+                spans = self._mw_image_spans()
+                if side not in ('left', 'right', 'middle'):
+                    side = 'left'
+                if not spans:
+                    if side == 'middle':
+                        return {'x': float(x), 'anchor': None, 'kind': 'middle', 'layer': None}
+                    return side
+                k = self._mw_span_index(spans, x, y)
+                b, li = spans[k]
+                if side == 'left':
+                    x_min = min(s[0][0] for s in spans)
+                    at = [j for j, s in enumerate(spans) if s[0][0] <= x_min + 3]
+                    if k in at and k == min(at, key=lambda j: spans[j][0][1]):
+                        return 'left'
+                    return {'x': b[0], 'anchor': 'right', 'kind': 'left', 'layer': li}
+                if side == 'right':
+                    x_max = max(s[0][2] for s in spans)
+                    at = [j for j, s in enumerate(spans) if s[0][2] >= x_max - 3]
+                    if k in at and k == min(at, key=lambda j: spans[j][0][1]):
+                        return 'right'
+                    return {'x': b[2], 'anchor': 'left', 'kind': 'right', 'layer': li}
+                # middle: the nearest image in the same row on the ladder's side
+                left_half = x < (b[0] + b[2]) / 2.0
+                row = [j for j, s in enumerate(spans) if j != k and self._mw_rows_overlap(b, s[0])]
+                if left_half:
+                    cand = [j for j in row if spans[j][0][2] <= b[0] + 0.5 * (b[2] - b[0])]
+                    nb = max(cand, key=lambda j: spans[j][0][2]) if cand else None
+                else:
+                    cand = [j for j in row if spans[j][0][0] >= b[0] + 0.5 * (b[2] - b[0])]
+                    nb = min(cand, key=lambda j: spans[j][0][0]) if cand else None
+                # linked to the ladder's own image: they move with it, and its preset
+                # relabels them; one set per half of the image
+                kind = 'middleL' if left_half else 'middleR'
+                if nb is not None:
+                    o = spans[nb][0]
+                    gx = (b[0] + o[2]) / 2.0 if left_half else (b[2] + o[0]) / 2.0
+                    return {'x': gx, 'anchor': None, 'kind': kind, 'layer': li}
+                return {'x': float(x), 'anchor': None, 'kind': kind, 'layer': li}
+
+            @staticmethod
+            def _mw_side_key(tgt):
+                """The place of one ladder's custom sizes: (kind, layer, x) for sizes linked to
+                an image (x is not used: they move with their image), (kind, None, x) else."""
+                li = tgt.get('layer')
+                kind = str(tgt.get('kind') or 'middle')
+                if li:
+                    return (kind, int(li), None)
+                return (kind, None, round(float(tgt['x']), 1))
+
+            def _marker_mw_side_key(self, m):
+                """_mw_side_key of a custom marker placed by Auto Gel / Auto Lane, else None."""
+                try:
+                    lk = self._marker_layer_link(m)
+                    if lk and lk.get('mw'):
+                        return (str(lk['mw']), int(lk['layer']), None)
+                    al = m[8] if len(m) > 8 and m[8] in ('left', 'right') else None
+                    return ('x', al, round(float(m[0]), 1))
+                except Exception:
+                    return None
+
+            def _clear_auto_mw_side_markers(self, key=None):
+                """Remove custom MW markers placed by Auto Gel / Auto Lane (all, or the ones of
+                one place `key`), so running it again replaces them. Sizes linked to an image
+                carry their place in the link ('mw'), so they are found after the image moved
+                and after save / reopen; two images at the same x keep their own sizes."""
+                keys = getattr(self, '_auto_mw_side_keys', None) or set()
+                drop = set(keys) if key is None else {key}
+                if not drop:
+                    return
+                xk = set()
+                for k in drop:
+                    if k[1] is None:
+                        xk.add(('x', None, k[2]))
+                keep = []
+                for m in getattr(self, 'custom_markers', []) or []:
+                    mk = self._marker_mw_side_key(m)
+                    if mk is not None and (mk in drop or (mk[0] == 'x' and mk[1] is None and mk in xk)):
+                        continue
+                    keep.append(m)
+                self.custom_markers = keep
+                self._auto_mw_side_keys = keys - drop
+
+            def _add_mw_side_markers(self, tgt, ys_labels):
+                """The sizes of one ladder as custom markers at `tgt` (see _mw_side_target), in
+                the MW marker font; linked to their image (they move with it). Returns how many."""
+                if not isinstance(tgt, dict):
+                    return 0
+                key = self._mw_side_key(tgt)
+                self._clear_auto_mw_side_markers(key)
+                side = {'left': 'left', 'right': 'right'}.get(tgt.get('kind'), 'middle')
+                n = 0
+                for y, lab in ys_labels or []:
+                    t = self.marker_label_text(lab, side)
+                    if not t:
+                        continue
+                    m = [float(tgt['x']), float(y), t, QColor(self.font_color), self.font_family,
+                         int(self.font_size), bool(getattr(self, 'font_bold', False)),
+                         bool(getattr(self, 'font_italic', False))]
+                    if tgt.get('anchor'):
+                        m.append(tgt['anchor'])
+                    li = tgt.get('layer')
+                    if li:
+                        m = self._marker_set_layer_link(m, {'layer': int(li), 'last': [m[0], m[1]],
+                                                            'fs': float(m[5]), 'mw': key[0]})
+                    self.custom_markers.append(m)
+                    n += 1
+                if n:
+                    self._auto_mw_side_keys = (getattr(self, '_auto_mw_side_keys', None) or set()) | {key}
+                return n
+
             def place_markers_from_dialog(self, original_region_definition, peak_coords_in_dialog, side,
                                           dialog_image_height, dialog_image_width, 
                                           is_from_quad_warp):
@@ -27350,8 +31942,45 @@ if __name__ == "__main__":
                     return
 
                 self.save_state()
+                # v9.9.7: Left / Right of the image the ladder is on, or Middle (custom markers)
+                _custom_tgt = None
+                try:
+                    if is_from_quad_warp:
+                        _cxs = []
+                        for _p in original_region_definition:
+                            try: _cxs.append(float(_p.x()))
+                            except AttributeError: _cxs.append(float(_p[0]))
+                        _cys = []
+                        for _p in original_region_definition:
+                            try: _cys.append(float(_p.y()))
+                            except AttributeError: _cys.append(float(_p[1]))
+                        _lane_cx = (min(_cxs) + max(_cxs)) / 2.0
+                        _lane_cy = (min(_cys) + max(_cys)) / 2.0
+                    else:
+                        _lane_cx = float(original_region_definition[0]) + float(original_region_definition[2]) / 2.0
+                        _lane_cy = float(original_region_definition[1]) + float(original_region_definition[3]) / 2.0
+                    try:
+                        # the image the ladder's bands are on (a lane box can reach past it)
+                        _pk = np.sort(np.asarray(peak_coords_in_dialog, dtype=float))
+                        if (not is_from_quad_warp) and len(_pk) and dialog_image_height > 1:
+                            _lane_cy = float(original_region_definition[1]) + float(np.median(_pk)) / (
+                                float(dialog_image_height) - 1.0) * float(original_region_definition[3])
+                    except Exception:
+                        pass
+                    _t = self._mw_side_target(side, _lane_cx, _lane_cy)
+                    self._note_image_preset(_lane_cx, _lane_cy, side)
+                    if isinstance(_t, dict):
+                        _custom_tgt = _t
+                    else:
+                        side = _t
+                except Exception:
+                    log_traceback()
+                    if side == 'middle':
+                        return
                 target_marker_list = None
-                if side == 'left':
+                if _custom_tgt is not None:
+                    target_marker_list = []
+                elif side == 'left':
                     self.left_markers.clear(); self.current_left_marker_index = 0
                     target_marker_list = self.left_markers
                 elif side == 'right':
@@ -27419,10 +32048,29 @@ if __name__ == "__main__":
                     
                     final_y_to_store = float(y_final_img_calc)
                     target_marker_list.append((final_y_to_store, label))
+
+                if _custom_tgt is not None:
+                    self._add_mw_side_markers(_custom_tgt, target_marker_list)
+                    self.is_modified = True
+                    self.update_live_view()
+                    return
                 
                 # --- MODIFICATION START (with pixel-perfect refinement) ---
                 # Override X position logic to use detected content borders instead of region geometry.
-                left_border, right_border = self._find_image_content_borders()
+                try:
+                    if is_from_quad_warp:
+                        _xs = []
+                        for _p in original_region_definition:
+                            try: _xs.append(float(_p.x()))
+                            except AttributeError: _xs.append(float(_p[0]))
+                        _rx = (min(_xs), max(_xs))
+                    else:
+                        _rx = (float(original_region_definition[0]),
+                               float(original_region_definition[0]) + float(original_region_definition[2]))
+                except Exception:
+                    _rx = None
+                # the borders of the image the ladder lane is on (with several images)
+                left_border, right_border = self._find_image_content_borders(region_x=_rx)
                 
                 target_x_in_image_space_for_slider = 0.0
 
@@ -27759,6 +32407,10 @@ if __name__ == "__main__":
                 # to be one undo step raise this flag after taking their own snapshot.
                 if getattr(self, '_suppress_state_save', False):
                     return
+                # v9.9.7: an operation made of several steps that each save (Multi-Image
+                # Overlay > Open in GBA) holds the undo record and saves once at the end
+                if int(getattr(self, '_undo_hold', 0) or 0) > 0:
+                    return
                 if self._ann_preview_active():
                     return          # labels of placed panels are a temporary preview
 
@@ -27809,6 +32461,7 @@ if __name__ == "__main__":
                         return
                     busy = (getattr(self, '_is_restoring_state', False)
                             or getattr(self, '_suppress_state_save', False)
+                            or int(getattr(self, '_undo_hold', 0) or 0) > 0
                             or self._ann_preview_active())
                     if not force and not busy:
                         # A modal editor previews its changes live in the model, and a drag is
@@ -27903,11 +32556,10 @@ if __name__ == "__main__":
 
                     # --- Image Adjustments ---
                     "main_image_is_inverted": self.main_image_is_inverted,
-                    "levels_gamma": {
-                        'black_point': self.black_point_slider.value(),
-                        'white_point': self.white_point_slider.value(),
-                        'gamma': self.gamma_slider.value()
-                    },
+                    # the MAIN image's Levels (v9.9.7: with an overlay as the Adjustment Target the
+                    # sliders show that image's own Levels, which are in its layer state; reading
+                    # them here made choosing a target an undo step)
+                    "levels_gamma": dict(self._main_layer_settings()['levels_gamma']),
                     "channel_mixer_data": self.channel_mixer_data.copy(),
                     "unsharp_mask_data": self.unsharp_mask_data.copy(),
                     "clahe_data": self.clahe_data.copy(),
@@ -27927,8 +32579,15 @@ if __name__ == "__main__":
                     # _layer_state_for_undo -- so Crop Image, Uncrop and Flip are undoable.
                     "image1_layer": self._layer_state_for_undo(1),
                     "main_is_composite": bool(getattr(self, '_main_is_composite', False)),
+                    "composite_canvas_poly": (list(self._composite_canvas_poly)
+                                              if getattr(self, '_composite_canvas_poly', None) else None),
                     "image1_shadows_master": bool(getattr(self, '_image1_shadows_master', False)),
                     "image2_layer": self._layer_state_for_undo(2),
+                    # Image 3, Image 4 ... (v9.9.7): the same two keys per extra slot
+                    **{k: v for _n in self._layer_ids() if _n > 2 for k, v in (
+                        (f"image{_n}_position", tuple(getattr(self, f'image{_n}_position'))
+                         if hasattr(self, f'image{_n}_position') else None),
+                        (f"image{_n}_layer", self._layer_state_for_undo(_n)))},
 
                     # --- ANALYSIS REGIONS (THE FIX) ---
                     # Refresh each densitometry box's image-space anchor from its current
@@ -28046,7 +32705,7 @@ if __name__ == "__main__":
                     # gates on hasattr(self, 'imageN_position')).
                     # A snapshot value of None means "was not placed", which has to DELETE the
                     # attribute rather than set it, because that is what those checks test.
-                    for _idx in (1, 2):
+                    for _idx in self._layer_ids():
                         _attr = f'image{_idx}_position'
                         _saved = state_dict.get(_attr, None)
                         if _saved is None:
@@ -28056,8 +32715,8 @@ if __name__ == "__main__":
                             setattr(self, _attr, tuple(_saved))
                     # Keep the position sliders in step with what was just restored, without
                     # letting them fire back into _update_overlay_position_from_sliders.
-                    for _idx, _sl_x, _sl_y in ((1, 'image1_left_slider', 'image1_top_slider'),
-                                               (2, 'image2_left_slider', 'image2_top_slider')):
+                    for _idx, _sl_x, _sl_y in tuple((_n, f'image{_n}_left_slider', f'image{_n}_top_slider')
+                                                    for _n in self._layer_ids()):
                         _pos = getattr(self, f'image{_idx}_position', None)
                         if _pos is None:
                             continue
@@ -28087,7 +32746,7 @@ if __name__ == "__main__":
                     # Overlay layer placement (see save_state). Only restored for layers that
                     # still exist — the snapshot deliberately carries no layer pixels, so a
                     # position is meaningless once the buffer has been removed.
-                    for _idx in (1, 2):
+                    for _idx in self._layer_ids():
                         _pos = state_dict.get(f'image{_idx}_position')
                         _src = getattr(self, f'image{_idx}_original', None)
                         if _pos is not None and _src is not None and not _src.isNull():
@@ -28095,14 +32754,16 @@ if __name__ == "__main__":
                         elif _pos is None and hasattr(self, f'image{_idx}_position'):
                             # The layer was not placed in this snapshot.
                             delattr(self, f'image{_idx}_position')
-                    for _idx in (1, 2):
+                    for _idx in self._layer_ids():
                         if state_dict.get(f'image{_idx}_layer'):
                             self._restore_layer_state(_idx, state_dict.get(f'image{_idx}_layer'))
                     if "main_is_composite" in state_dict:
                         self._main_is_composite = bool(state_dict.get("main_is_composite"))
+                        _cp = state_dict.get("composite_canvas_poly")
+                        self._composite_canvas_poly = [tuple(p) for p in _cp] if _cp else None
                         self._image1_shadows_master = bool(state_dict.get("image1_shadows_master",
                                                                           self._image1_shadows_master))
-                        for _idx in (1, 2):
+                        for _idx in self._layer_ids():
                             if self._overlay_layer_placed(_idx):
                                 try:
                                     self._update_overlay_preview(_idx)
@@ -28145,11 +32806,18 @@ if __name__ == "__main__":
                     if self.adjustment_context == "Main Image":
                         # the Levels range follows the main image / composite (v9.9.5)
                         self._update_level_slider_ranges_and_defaults()
-                    self._load_adjustments_to_ui("Main Image")
-                    lg_settings = state_dict['levels_gamma']
-                    self.black_point_slider.setValue(lg_settings.get('black_point', 0))
-                    self.white_point_slider.setValue(lg_settings.get('white_point', 65535))
-                    self.gamma_slider.setValue(lg_settings.get('gamma', 100))
+                        self._load_adjustments_to_ui("Main Image")
+                        lg_settings = state_dict['levels_gamma']
+                        self.black_point_slider.setValue(lg_settings.get('black_point', 0))
+                        self.white_point_slider.setValue(lg_settings.get('white_point', 65535))
+                        self.gamma_slider.setValue(lg_settings.get('gamma', 100))
+                    else:
+                        # v9.9.7: the sliders edit an overlay: show ITS restored settings. Loading
+                        # the Main Image values here made the apply below save them into the
+                        # overlay (its Levels and color were replaced by the main image's).
+                        if isinstance(state_dict.get('levels_gamma'), dict):
+                            self.main_levels_gamma = dict(state_dict['levels_gamma'])
+                        self._load_adjustments_to_ui(self.adjustment_context)
 
                     # 3. CRITICAL: Generate the full image NOW so we have correct dimensions
                     self.apply_all_adjustments() 
@@ -30478,6 +35146,15 @@ if __name__ == "__main__":
                 # Image 1 | Image 2 side by side; Image 2 moves BELOW Image 1 when the controls
                 # are too narrow for both (v9.9.0, _make_columns).
                 main_layout.addWidget(self._make_columns(image1_group, image2_group))
+                # Image 3, Image 4 ... (v9.9.7): made on demand by _add_layer_slot, listed here
+                # under Image 1 / Image 2, hidden while there are none.
+                self._extra_layers_box = QWidget()
+                self._extra_layers_layout = QVBoxLayout(self._extra_layers_box)
+                self._extra_layers_layout.setContentsMargins(0, 0, 0, 0)
+                main_layout.addWidget(self._extra_layers_box)
+                for _n in sorted(getattr(self, '_extra_layer_ids', None) or ()):
+                    self._build_extra_layer_group(_n)
+                self._update_extra_layers_box()
 
                 # --- Middle Section: Global Controls ---
                 global_controls_group = QGroupBox("Global Overlay Controls")
@@ -30536,15 +35213,32 @@ if __name__ == "__main__":
                 self.auto_overlap_button = QPushButton("Auto Overlap")
                 self.auto_overlap_button.setToolTip(
                     "Line the placed image up with the image underneath automatically.\n"
-                    "Both images are straightened from their bands, the ladder of the placed image "
-                    "is matched in size to the ladder underneath (one ladder is enough), then it is "
-                    "turned and moved so the ladders coincide.\n"
-                    "Without ladders in the images, its MW labels are matched to the labels with "
-                    "the same values instead. Undo with Ctrl+Z.")
+                    "The two pictures are matched to each other: their size, turn and position are "
+                    "searched on the images themselves (any device, bit depth, contrast or polarity; "
+                    "the placed image may be a part of the other), with the ladders as a guide.\n"
+                    "If the images cannot be matched, the MW labels with the same values are used "
+                    "instead. Undo with Ctrl+Z.")
                 self.auto_overlap_button.clicked.connect(lambda: self.auto_overlap_layer())
                 _act_row_box, _act_row = self._make_flow_row()
+                self.multi_overlay_button = QPushButton("Multi-Image Overlay...")
+                self.multi_overlay_button.setToolTip(
+                    "Put 3, 4 or more images together (gels, blots, fluorescence channels):\n"
+                    "they are placed left to right; drag them into place, line them up by their MW "
+                    "markers or overlap them, crop and turn each one, and the picture grows to fit.\n"
+                    "Colors (stains, Cy2, Cy3, Cy5, DAPI ...) are optional. The picture can be copied, "
+                    "saved, opened in GBA or added to the canvas.")
+                self.multi_overlay_button.clicked.connect(lambda: self.open_multi_image_overlay())
                 _act_row.addWidget(self.interactive_overlay_button)
+                self.line_up_mw_button = QPushButton("Line Up by MW Marker")
+                self.line_up_mw_button.setToolTip(
+                    "Put the images on the canvas side by side so the same molecular weights are at the "
+                    "same height. A window asks first: Auto Straighten, crop to the gels, match ladder "
+                    "sizes. The result opens in Multi-Image Overlay to check, then Open in GBA or Add to "
+                    "Canvas.")
+                self.line_up_mw_button.clicked.connect(lambda: self.line_up_by_mw_marker())
                 _act_row.addWidget(self.auto_overlap_button)
+                _act_row.addWidget(self.line_up_mw_button)
+                _act_row.addWidget(self.multi_overlay_button)
                 _act_row.addWidget(finalize_button)
                 global_controls_layout.addWidget(_act_row_box, 2, 1, 1, 4)
                 global_controls_layout.addWidget(QLabel("Blend Region:"), 3, 0)
@@ -30636,6 +35330,32 @@ if __name__ == "__main__":
                     self, "Open Overlay Image File", self._image_dialog_start_dir(),
                     "Image Files (*.png *.jpg *.bmp *.tif *.tiff)", options=options)
                 if not file_path: return
+                # two images on the canvas already: a third one can go to Multi-Image Overlay
+                if self._overlay_layer_placed(2) and (
+                        bool(getattr(self, '_main_is_composite', False)) or
+                        (self._overlay_layer_placed(1) and not getattr(self, '_image1_shadows_master', False))):
+                    ch = self._ask_third_image("Replace Image 2")
+                    if ch is None:
+                        return
+                    if ch == 'multi':
+                        gba_remember_dir(file_path)
+                        self.open_multi_image_overlay(paths=[file_path])
+                        return
+                    if ch == 'layer':                    # v9.9.7: Image 3, Image 4 ...
+                        gba_remember_dir(file_path)
+                        img = self._read_image_file_qimage(file_path)
+                        if img is None:
+                            QMessageBox.warning(self, "Load Overlay", self._file_read_error_text(file_path))
+                            return
+                        self.save_state()
+                        self._suppress_state_save = True
+                        self._paste_saved_adjustments = self._saved_adjustments_for_file(file_path)
+                        try:
+                            self._paste_as_layer_impl(img, 'overlap', idx=self._next_layer_number())
+                        finally:
+                            self._suppress_state_save = False
+                            self.update_live_view()
+                        return
                 # Remember where this one came from, so picking a second overlay from the same
                 # place does not send the user back to the main image's folder each time.
                 try:
@@ -30657,8 +35377,7 @@ if __name__ == "__main__":
                     log_traceback()
                 if overlay_image.isNull():
                     try:
-                        pil_image = Image.open(file_path); np_array = np.array(pil_image)
-                        overlay_image = self.numpy_to_qimage(np_array)
+                        overlay_image = self._pil_file_qimage(file_path)
                         if overlay_image.isNull(): raise ValueError("Pillow/NumPy conversion failed.")
                     except Exception as e:
                         QMessageBox.warning(self, "Error", f"Failed to load overlay image: {e}")
@@ -30679,6 +35398,7 @@ if __name__ == "__main__":
 
                 self.image2_original = overlay_image
                 self._layer2_user_filled = True           # v9.9.3, see save_image1
+                self._layer2_copied_for_place = True
                 # Defaults must be sized to the OVERLAY's bit depth, not the main image's
                 # (see _get_default_adjustments) — otherwise a 16-bit overlay loaded next to
                 # an 8-bit main image is blown out to pure white.
@@ -30689,6 +35409,7 @@ if __name__ == "__main__":
                 # overlay isn't composited as a negative of an auto-inverted 16-bit base.
                 if self._auto_polarity_inverted(self.image2_original, kind='overlay'):
                     self.image2_adjustments['is_inverted'] = True
+                    self._queue_optimize_after_invert(2)
                 # -----------------------------------------
 
                 # Lands the overlay centred on the main image rather than in its top-left
@@ -30867,6 +35588,9 @@ if __name__ == "__main__":
                     return True
                 if target == "Image 1 (Base)":
                     return layer == 1
+                _m = re.match(r"Image (\d+) \(Overlay\)", str(target))      # Image 3, 4 ... (v9.9.7)
+                if _m and int(_m.group(1)) > 2:
+                    return layer == int(_m.group(1))
                 return layer == 2   # default: "Image 2 (Overlay)"
 
             def _build_region_clip_path(self, span_w, span_h, off_x=0.0, off_y=0.0):
@@ -30895,20 +35619,19 @@ if __name__ == "__main__":
                 readout cluttered the panel."""
                 ref = self.image if (self.image and not self.image.isNull()) else self.image_master
                 ref_txt = f"{ref.width()}×{ref.height()}" if (ref and not ref.isNull()) else "—"
-                names = {1: "Image 1 (Base)", 2: "Image 2 (Overlay)"}
-                for idx in (1, 2):
+                for idx in self._layer_ids():
                     box = getattr(self, f'image{idx}_group', None)
                     if box is None:
                         continue
                     src = getattr(self, f'image{idx}_original', None)
                     if src is None or src.isNull():
-                        box.setToolTip(f"{names[idx]}: empty.  Main image: {ref_txt} px")
+                        box.setToolTip(f"{self._layer_slot_title(idx)}: empty.  Main image: {ref_txt} px")
                         continue
                     f = self._overlay_scale_factor(idx)
                     pos = getattr(self, f'image{idx}_position', None)
                     pos_txt = f"  at ({pos[0]}, {pos[1]})" if pos else "  not placed"
                     box.setToolTip(
-                        f"{names[idx]}: {src.width()}×{src.height()} px → "
+                        f"{self._layer_slot_title(idx)}: {src.width()}×{src.height()} px → "
                         f"{int(round(src.width()*f))}×{int(round(src.height()*f))} on canvas"
                         f"{pos_txt}.  Main image: {ref_txt} px")
                 self._sync_adjustment_targets()
@@ -30923,14 +35646,14 @@ if __name__ == "__main__":
                     return
                 try:
                     model = cb.model()
-                    for idx in (1, 2):
+                    for idx in self._layer_ids():
                         src = getattr(self, f'image{idx}_original', None)
                         has = bool(src is not None and not src.isNull())
                         item = model.item(idx)
                         if item is not None and item.isEnabled() != has:
                             item.setEnabled(has)
                     cur = cb.currentIndex()
-                    if cur in (1, 2) and not model.item(cur).isEnabled():
+                    if cur >= 1 and model.item(cur) is not None and not model.item(cur).isEnabled():
                         cb.setCurrentIndex(0)
                 except Exception:
                     log_traceback()
@@ -30991,7 +35714,10 @@ if __name__ == "__main__":
                 like marker and custom-shape positions, so any operation that moves the
                 content inside the canvas (Apply Padding, Crop) must shift them too or the
                 layers detach from the picture they were aligned to."""
-                for idx in (1, 2):
+                poly = getattr(self, '_composite_canvas_poly', None)
+                if poly:
+                    self._composite_canvas_poly = [(x + dx, y + dy) for x, y in poly]
+                for idx in self._layer_ids():
                     if not hasattr(self, f'image{idx}_position'):
                         continue
                     try:
@@ -31061,7 +35787,8 @@ if __name__ == "__main__":
                     return False
                 cur1 = getattr(self, 'image1_original', None)
                 if (cur1 is not None and not cur1.isNull()
-                        and not getattr(self, '_image1_shadows_master', False)):
+                        and not getattr(self, '_image1_shadows_master', False)
+                        and cur1.cacheKey() != getattr(self, '_image1_merged_key', None)):
                     return False          # Image 1 holds another picture: leave it alone
                 if self.adjustment_context == "Main Image":
                     self._save_current_ui_adjustments()
@@ -31078,6 +35805,7 @@ if __name__ == "__main__":
                 self._layer1_built_key = None
                 self._layer_sync_source(1)
                 self._layer1_user_filled = True
+                self._layer1_copied_for_place = False
                 for name, val in (('image1_rotation_slider', 0),
                                   ('image1_resize_slider', 100 * self.OVERLAY_RESIZE_STEPS_PER_PERCENT),
                                   ('image1_blend_slider', 100)):
@@ -31097,6 +35825,7 @@ if __name__ == "__main__":
                 self._set_layer_position(1, (0, 0), exact=True)
                 self._image1_shadows_master = True
                 self._main_is_composite = True
+                self._composite_canvas_poly = None
                 _ref8 = QImage(1, 1, QImage.Format_ARGB32)
                 d = self._get_default_adjustments(for_image=_ref8)
                 self.main_image_is_inverted = False
@@ -31145,8 +35874,8 @@ if __name__ == "__main__":
                 with their OWN adjustments (not the main ones), composited, 8-bit."""
                 try:
                     key = [self.image_master.width(), self.image_master.height(),
-                           tuple(self._overlay_effective_opacities())]
-                    for i in (1, 2):
+                           tuple(self._layer_opacity(_i) for _i in self._layer_ids())]
+                    for i in self._layer_ids():
                         if self._overlay_layer_placed(i):
                             src = getattr(self, f'image{i}_original')
                             key.append((i, src.cacheKey(), repr(getattr(self, f'image{i}_adjustments', None)),
@@ -31163,11 +35892,11 @@ if __name__ == "__main__":
                 self._levels_source_busy = True
                 try:
                     px = {}
-                    for i in (1, 2):
+                    for i in self._layer_ids():
                         if self._overlay_layer_placed(i):
                             px[i] = self._apply_all_adjustments_to_image(
                                 getattr(self, f'image{i}_original'),
-                                getattr(self, f'image{i}_adjustments', None) or {})
+                                getattr(self, f'image{i}_adjustments', None) or {}, color=False)
                     img = self._render_layer_composite(raw=False, pixels_override=px)
                 finally:
                     self._levels_source_busy = False
@@ -31181,8 +35910,8 @@ if __name__ == "__main__":
                 while nothing about the layers changes."""
                 try:
                     key = [self.image_master.cacheKey(), self.image_master.width(), self.image_master.height(),
-                           tuple(self._overlay_effective_opacities())]
-                    for i in (1, 2):
+                           tuple(self._layer_opacity(_i) for _i in self._layer_ids())]
+                    for i in self._layer_ids():
                         if self._overlay_layer_placed(i):
                             pv = getattr(self, f'image{i}_adjusted_preview', None)
                             key.append((i, pv.cacheKey() if pv is not None else None,
@@ -31266,7 +35995,7 @@ if __name__ == "__main__":
                 x0 = max(0.0, (0.0 - px) / s); y0 = max(0.0, (0.0 - py) / s)
                 x1 = min(float(img.width()), (W - px) / s); y1 = min(float(img.height()), (H - py) / s)
                 if x1 - x0 < 1 or y1 - y0 < 1:
-                    (self.remove_image1 if idx == 1 else self.remove_image2)()
+                    self._remove_layer(idx)
                     return
                 if x0 > 1e-6 or y0 > 1e-6 or x1 < img.width() - 1e-6 or y1 < img.height() - 1e-6:
                     self.crop_layer_to_rect(idx, x0, y0, x1 - x0, y1 - y0, record_undo=False)
@@ -31277,7 +36006,7 @@ if __name__ == "__main__":
                 prev = getattr(self, '_suppress_state_save', False)
                 self._suppress_state_save = True        # one undo step with the main flip
                 try:
-                    for i in (1, 2):
+                    for i in self._layer_ids():
                         src = getattr(self, f'image{i}_original', None)
                         if src is not None and not src.isNull():
                             try:
@@ -31287,10 +36016,29 @@ if __name__ == "__main__":
                 finally:
                     self._suppress_state_save = prev
 
-            def _composite_apply_matrix(self, G, crop_to=None):
+            def _composite_apply_matrix(self, G, crop_to=None, old_size=None):
                 """Main Image transformed while it is the composite: every placed image gets
                 the same transform (and, for a crop / perspective, the same crop)."""
-                for i in (1, 2):
+                # v9.9.7: the canvas outline follows the turn / skew / perspective, so the
+                # corners it opens stay transparent while the gaps between opaque images
+                # stay white (_composite_white_fill)
+                try:
+                    if old_size is None:
+                        old_size = (self.image_master.width(), self.image_master.height())
+                    poly = getattr(self, '_composite_canvas_poly', None)
+                    if poly is None:
+                        W0, H0 = float(old_size[0]), float(old_size[1])
+                        poly = [(0.0, 0.0), (W0, 0.0), (W0, H0), (0.0, H0)]
+                    Gm = np.asarray(G, dtype=np.float64)
+                    if Gm.shape == (2, 3):
+                        Gm = np.vstack([Gm, [0.0, 0.0, 1.0]])
+                    pts = np.hstack([np.asarray(poly, np.float64), np.ones((len(poly), 1))]) @ Gm.T
+                    pts = pts[:, :2] / np.where(np.abs(pts[:, 2:3]) > 1e-12, pts[:, 2:3], 1.0)
+                    self._composite_canvas_poly = [(float(x), float(y)) for x, y in pts]
+                except Exception:
+                    log_traceback()
+                    self._composite_canvas_poly = None
+                for i in self._layer_ids():
                     if self._overlay_layer_placed(i):
                         try:
                             self._layer_apply_canvas_matrix(i, G)
@@ -31299,7 +36047,7 @@ if __name__ == "__main__":
                         except Exception:
                             log_traceback()
                 self._overlay_content_cache = {}
-                for i in (1, 2):
+                for i in self._layer_ids():
                     if self._overlay_layer_placed(i):
                         self._update_overlay_preview(i)
 
@@ -31389,8 +36137,358 @@ if __name__ == "__main__":
                             and src is not None and not src.isNull())
 
             def _overlay_layers_live(self):
-                """True when at least one Image 1 / Image 2 layer is placed (not rasterized)."""
-                return self._overlay_layer_placed(1) or self._overlay_layer_placed(2)
+                """True when at least one image layer (Image 1, 2, 3 ...) is placed (not rasterized)."""
+                return any(self._overlay_layer_placed(i) for i in self._layer_ids())
+
+            # ---------------------------------------------------------------------------
+            # MORE THAN TWO IMAGES (v9.9.7)
+            #
+            # Image 1 (Base) and Image 2 (Overlay) are the two built-in slots. Image 3,
+            # Image 4 ... are added on demand (a third pasted / dropped image, Multi-Image
+            # Overlay > Open in GBA as separate images, a reopened project). Each extra slot
+            # has the SAME attributes and controls as Image 2 (image{n}_original,
+            # image{n}_position, image{n}_resize_slider ...) and behaves like it: an overlay
+            # drawn above the lower-numbered images, at its own Mixing % x the Global
+            # Mixing %. Every loop over the layers goes through _layer_ids(), so the
+            # compositor, the exports, undo and the project files handle any number.
+            # ---------------------------------------------------------------------------
+            def _layer_ids(self):
+                """The image slots, bottom to top: (1, 2) plus the extra ones (3, 4 ...)."""
+                return (1, 2) + tuple(sorted(getattr(self, '_extra_layer_ids', None) or ()))
+
+            def _overlay_layer_ids(self):
+                """The overlay slots (every slot above Image 1)."""
+                return tuple(i for i in self._layer_ids() if i >= 2)
+
+            @staticmethod
+            def _layer_context_name(idx):
+                """The Adjustment Target entry of slot `idx`."""
+                return "Overlay 1 (Base)" if int(idx) == 1 else f"Overlay {int(idx)} (Overlay)"
+
+            @staticmethod
+            def _layer_slot_title(idx):
+                return "Image 1 (Base)" if int(idx) == 1 else f"Image {int(idx)} (Overlay)"
+
+            @staticmethod
+            def _context_layer_idx(text):
+                """Slot number of an Adjustment Target entry ('Overlay 3 (Overlay)' -> 3), else 0."""
+                m = re.match(r"\s*Overlay (\d+) \(", str(text or ""))
+                return int(m.group(1)) if m else 0
+
+            def _layer_mixing_percent(self, idx):
+                """Image `idx`'s own Mixing % slider (100 when it has none)."""
+                sl = getattr(self, f'image{int(idx)}_blend_slider', None)
+                try:
+                    return int(sl.value()) if sl is not None else 100
+                except Exception:
+                    return 100
+
+            def _layer_opacity(self, idx):
+                """Final opacity of slot `idx`: Image 1 its own Mixing %; every overlay its own
+                Mixing % x the Global Mixing % (see _overlay_effective_opacities)."""
+                if int(idx) == 1:
+                    return self._overlay_effective_opacities()[0]
+                g = (self.blend_slider.value() / 100.0) if hasattr(self, 'blend_slider') else 0.5
+                sl = getattr(self, f'image{int(idx)}_blend_slider', None)
+                a = (sl.value() / 100.0) if sl is not None else 1.0
+                return max(0.0, min(1.0, a * g))
+
+            def _layer_below(self, idx):
+                """The highest placed slot under `idx`, or 0 when only the main image is under it."""
+                below = [i for i in self._layer_ids() if i < int(idx) and self._overlay_layer_placed(i)]
+                return below[-1] if below else 0
+
+            def _next_layer_number(self):
+                """Number the next added image gets: the first empty overlay slot above 2, else
+                one more than the highest."""
+                for i in self._overlay_layer_ids():
+                    if i > 2:
+                        src = getattr(self, f'image{i}_original', None)
+                        if src is None or src.isNull():
+                            return i
+                return max(self._layer_ids()) + 1
+
+            def _first_free_layer_slot(self):
+                """The lowest overlay slot (>= 2) that holds no image, made if needed."""
+                for i in self._overlay_layer_ids():
+                    src = getattr(self, f'image{i}_original', None)
+                    if src is None or src.isNull():
+                        return i
+                return self._add_layer_slot()
+
+            def _add_layer_slot(self, idx=None):
+                """Make slot `idx` (default: the next number) with its controls; returns it."""
+                ids = self._layer_ids()
+                if idx is None:
+                    idx = max(ids) + 1
+                idx = int(idx)
+                if idx in ids:
+                    return idx
+                extra = set(getattr(self, '_extra_layer_ids', None) or ())
+                extra.add(idx)
+                self._extra_layer_ids = extra
+                setattr(self, f'image{idx}_adjustments', {})
+                setattr(self, f'image{idx}_adjusted_preview', None)
+                setattr(self, f'image{idx}_annotations', None)
+                setattr(self, f'_layer{idx}_user_filled', False)
+                try:
+                    self._build_extra_layer_group(idx)
+                except Exception:
+                    log_traceback()
+                try:
+                    cb = getattr(self, 'adjustment_context_combo', None)
+                    if cb is not None:
+                        # entries stay in slot order: index i is 'Overlay i'
+                        while cb.count() <= idx:
+                            n = cb.count()
+                            cb.addItem(self._layer_context_name(n))
+                            it = cb.model().item(n)
+                            if it is not None:
+                                it.setEnabled(False)
+                    rc = getattr(self, 'overlay_region_target_combo', None)
+                    if rc is not None and rc.findText(self._layer_slot_title(idx)) < 0:
+                        rc.addItem(self._layer_slot_title(idx))
+                except Exception:
+                    log_traceback()
+                try:
+                    self._update_overlay_slider_ranges()
+                except Exception:
+                    pass
+                return idx
+
+            def _drop_layer_slot(self, idx):
+                """Take an extra slot (3, 4 ...) away completely, controls included."""
+                idx = int(idx)
+                if idx <= 2 or idx not in self._layer_ids():
+                    return
+                self._clear_layer(idx)
+                extra = set(getattr(self, '_extra_layer_ids', None) or ())
+                extra.discard(idx)
+                self._extra_layer_ids = extra
+                box = getattr(self, f'image{idx}_group', None)
+                if box is not None:
+                    try:
+                        box.hide(); box.setParent(None); box.deleteLater()
+                    except Exception:
+                        pass
+                for name in [k for k in list(vars(self)) if k.startswith(f'image{idx}_')
+                             or k.startswith(f'_layer{idx}_')]:
+                    try:
+                        delattr(self, name)
+                    except Exception:
+                        pass
+                try:
+                    cb = getattr(self, 'adjustment_context_combo', None)
+                    if cb is not None:
+                        if self._context_layer_idx(cb.currentText()) == idx:
+                            cb.setCurrentIndex(0)
+                        # trailing empty slots leave the list (index i must stay 'Overlay i')
+                        top = max(self._layer_ids())
+                        while cb.count() - 1 > top:
+                            cb.removeItem(cb.count() - 1)
+                        it = cb.model().item(idx) if idx < cb.count() else None
+                        if it is not None:
+                            it.setEnabled(False)
+                    rc = getattr(self, 'overlay_region_target_combo', None)
+                    if rc is not None:
+                        j = rc.findText(self._layer_slot_title(idx))
+                        if j >= 0:
+                            if rc.currentIndex() == j:
+                                rc.setCurrentIndex(0)
+                            rc.removeItem(j)
+                    if getattr(self, 'overlay_region_target', None) == self._layer_slot_title(idx):
+                        self.overlay_region_target = "Image 2 (Overlay)"
+                except Exception:
+                    log_traceback()
+                self._update_extra_layers_box()
+
+            def _drop_empty_extra_slots(self):
+                for i in [i for i in self._layer_ids() if i > 2]:
+                    src = getattr(self, f'image{i}_original', None)
+                    if src is None or src.isNull():
+                        self._drop_layer_slot(i)
+
+            def _clear_layer(self, idx):
+                """Reset slot `idx` (any number): empty it completely."""
+                idx = int(idx)
+                if idx == 1:
+                    return self.clear_image1()
+                if idx == 2:
+                    return self.clear_image2()
+                if hasattr(self, f'image{idx}_position'):
+                    delattr(self, f'image{idx}_position')
+                if getattr(self, 'selected_overlay_index', 0) == idx:
+                    self.selected_overlay_index = 0
+                if hasattr(self, f'image{idx}_original'):
+                    delattr(self, f'image{idx}_original')
+                for name, val in ((f'image{idx}_annotations', None), (f'_layer{idx}_user_filled', False),
+                                  (f'image{idx}_adjusted_preview', None), (f'image{idx}_adjusted_plain', None),
+                                  (f'image{idx}_adjustments', {}), (f'_layer{idx}_source', None),
+                                  (f'_layer{idx}_built_key', None)):
+                    setattr(self, name, val)
+                self._update_overlay_size_labels()
+                cb = getattr(self, 'adjustment_context_combo', None)
+                if cb is not None and self._context_layer_idx(cb.currentText()) == idx:
+                    cb.setCurrentText("Main Image")
+                self.reset_layer_transform(idx)
+
+            def _remove_layer(self, idx):
+                """Unplace slot `idx` (any number), keeping its image for Place."""
+                idx = int(idx)
+                if idx == 1:
+                    return self.remove_image1()
+                if idx == 2:
+                    return self.remove_image2()
+                if hasattr(self, f'image{idx}_position'):
+                    delattr(self, f'image{idx}_position')
+                if getattr(self, 'selected_overlay_index', 0) == idx:
+                    self.selected_overlay_index = 0
+                self._update_overlay_size_labels()
+
+            def place_layer(self, idx):
+                """Place slot `idx` (any number) at its X / Y."""
+                idx = int(idx)
+                if idx == 1:
+                    return self.place_image1()
+                if idx == 2:
+                    return self.place_image2()
+                src = getattr(self, f'image{idx}_original', None)
+                if src is None or src.isNull():
+                    QMessageBox.warning(self, "Info", f"Image {idx} holds no image.")
+                    return
+                if not self._ask_overlay_annotation_choice(idx):
+                    return
+                self._set_layer_position(idx, (getattr(self, f'image{idx}_left_slider').value(),
+                                               getattr(self, f'image{idx}_top_slider').value()))
+                self._ensure_layer_preview(idx)
+                self._update_overlay_size_labels()
+                if self._materialize_layer_annotations(idx):
+                    self.save_state()
+                self.update_live_view()
+
+            def reset_layer_transform(self, idx):
+                """Position, size and rotation of slot `idx` back to their defaults."""
+                idx = int(idx)
+                if idx == 1:
+                    return self.reset_overlay1_transform()
+                if idx == 2:
+                    return self.reset_overlay2_transform()
+                for name, val in ((f'image{idx}_left_slider', 0), (f'image{idx}_top_slider', 0),
+                                  (f'image{idx}_resize_slider', 100 * self.OVERLAY_RESIZE_STEPS_PER_PERCENT),
+                                  (f'image{idx}_rotation_slider', 0), (f'image{idx}_blend_slider', 100)):
+                    sl = getattr(self, name, None)
+                    if sl is not None:
+                        sl.setValue(val)
+
+            def _user_delete_layer_slot(self, idx):
+                """The Delete button of Image 3, 4 ...: the image and its controls go."""
+                try:
+                    self._user_remove_layer(idx, reset=True)
+                except Exception:
+                    log_traceback()
+                self._drop_layer_slot(idx)
+                self.update_live_view()
+
+            def _update_extra_layers_box(self):
+                box = getattr(self, '_extra_layers_box', None)
+                if box is not None:
+                    box.setVisible(any(i > 2 for i in self._layer_ids()))
+
+            def _build_extra_layer_group(self, idx):
+                """Controls of slot idx >= 3, the same as Image 2's (X, Y, Resize, Rotate,
+                Mixing %, Crop / Uncrop / Flip / Apply Rotation), with Place / Remove / Reset."""
+                host = getattr(self, '_extra_layers_layout', None)
+                if host is None:
+                    return
+                name = f"Image {idx}"
+                group = QGroupBox(self._layer_slot_title(idx))
+                group.setStyleSheet("QGroupBox { font-weight: bold; }")
+                vbox = QVBoxLayout(group)
+                grid = QGridLayout()
+                vbox.addLayout(grid)
+                place_b = QPushButton("Place"); place_b.clicked.connect(lambda _=False, _i=idx: self.place_layer(_i))
+                rem_b = QPushButton("Remove")
+                rem_b.setToolTip(f"Take {name} off the canvas but keep it loaded, so Place puts it back.")
+                rem_b.clicked.connect(lambda _=False, _i=idx: self._user_remove_layer(_i))
+                del_b = QPushButton("Reset")
+                del_b.setToolTip(f"Clear {name} completely (its image and these controls).\n"
+                                 "Use Remove to just take it off the canvas and keep it for re-Placing.")
+                del_b.clicked.connect(lambda _=False, _i=idx: self._user_delete_layer_slot(_i))
+                btn_box, btn_row = self._make_flow_row()
+                for b in (place_b, rem_b, del_b):
+                    btn_row.addWidget(b)
+                vbox.insertWidget(0, btn_box)
+                setattr(self, f'image{idx}_group', group)
+
+                def _slider(row, label, attr, lab_attr, fmt, parse, widest, tip, rng=None, val=None,
+                            on_change=None):
+                    grid.addWidget(QLabel(label), row, 0)
+                    sl = QSlider(Qt.Horizontal)
+                    if rng is not None:
+                        sl.setRange(*rng)
+                    if val is not None:
+                        sl.setValue(val)
+                    setattr(self, attr, sl)
+                    sl.valueChanged.connect(on_change or (lambda *_: self.update_live_view()))
+                    sl.valueChanged.connect(lambda *_, s=sl: s.setFocus())
+                    grid.addWidget(sl, row, 1)
+                    lab = self._make_slider_value_edit(sl, fmt, parse, widest, tip)
+                    sl.valueChanged.connect(lambda v, l=lab: l.setText(fmt(v)))
+                    setattr(self, lab_attr, lab)
+                    grid.addWidget(lab, row, 2)
+                    return sl
+
+                _slider(2, "X:", f'image{idx}_left_slider', f'image{idx}_pos_x_label', str,
+                        lambda v: int(round(v)), "-99999", f"X position of {name} in pixels",
+                        on_change=lambda *_: self._update_overlay_position_from_sliders())
+                _slider(3, "Y:", f'image{idx}_top_slider', f'image{idx}_pos_y_label', str,
+                        lambda v: int(round(v)), "-99999", f"Y position of {name} in pixels",
+                        on_change=lambda *_: self._update_overlay_position_from_sliders())
+                grid.addWidget(QLabel("Resize:"), 4, 0)
+                rz = QSlider(Qt.Horizontal)
+                self._init_overlay_resize_slider(rz)
+                setattr(self, f'image{idx}_resize_slider', rz)
+                rz.valueChanged.connect(lambda *_: self.update_live_view())
+                rz.valueChanged.connect(lambda *_, s=rz: s.setFocus())
+                grid.addWidget(rz, 4, 1)
+                rz_lab = self._make_slider_value_edit(
+                    rz, self._fmt_resize_percent,
+                    lambda v: int(round(v * self.OVERLAY_RESIZE_STEPS_PER_PERCENT)), "300.00%",
+                    f"Size of {name} in percent (0.01% steps)")
+                rz.valueChanged.connect(lambda v, l=rz_lab: l.setText(self._fmt_resize_percent(v)))
+                rz.valueChanged.connect(lambda *_: self._update_overlay_size_labels())
+                setattr(self, f'image{idx}_resize_label', rz_lab)
+                grid.addWidget(rz_lab, 4, 2)
+                _slider(5, "Rotate:", f'image{idx}_rotation_slider', f'image{idx}_rotation_label',
+                        lambda v: f"{v/10.0:.1f}°", lambda v: int(round(v * 10)), "-180.0°",
+                        f"Rotation of {name} in degrees (-180 to 180)", rng=(-1800, 1800), val=0)
+                bl = _slider(6, "Mixing %:", f'image{idx}_blend_slider', f'image{idx}_blend_label',
+                             lambda v: f"{v}%", lambda v: int(round(v)), "100%",
+                             f"Mixing (opacity) of {name} in percent", rng=(0, 100), val=100)
+                bl.setToolTip(f"Individual mixing for {name}.\nThe Global Mixing % below is applied on top of this value.")
+
+                edit_box, edit_row = self._make_flow_row()
+                crop_b = QPushButton("Crop")
+                crop_b.setCheckable(True)
+                crop_b.setToolTip(f"Crop {name}: drag a rectangle over it on the canvas and only the part "
+                                  "inside stays visible.\nThe hidden part is kept, so 'Uncrop' brings it back. Esc finishes.")
+                crop_b.clicked.connect(lambda checked, _i=idx: self.activate_layer_crop_mode(_i, checked))
+                self._register_action_button(crop_b)
+                setattr(self, f'image{idx}_crop_button', crop_b)
+                unc = QPushButton("Uncrop"); unc.clicked.connect(lambda _=False, _i=idx: self.reset_layer_crop(_i))
+                fh = QPushButton("Flip H"); fh.clicked.connect(lambda _=False, _i=idx: self.flip_layer(_i, True))
+                fv = QPushButton("Flip V"); fv.clicked.connect(lambda _=False, _i=idx: self.flip_layer(_i, False))
+                ar = QPushButton("Apply Rotation")
+                ar.clicked.connect(lambda _=False, _i=idx: (self.bake_layer_rotation(_i)
+                                                           or self.show_mode_status(f"Image {_i}: set a Rotation first.")))
+                for b in (crop_b, unc, fh, fv, ar):
+                    edit_row.addWidget(b)
+                vbox.addWidget(edit_box)
+                grid.setColumnStretch(1, 1)
+                # slot order on screen
+                pos = sorted(i for i in self._layer_ids() if i > 2).index(idx)
+                host.insertWidget(pos, group)
+                self._update_extra_layers_box()
 
             @staticmethod
             def _qimage_is_16bit(img):
@@ -31428,7 +36526,7 @@ if __name__ == "__main__":
                 s['clahe'] = dict(getattr(self, 'clahe_data', d['clahe']))
                 return s
 
-            def _layer_pixels_for_composite(self, idx, raw):
+            def _layer_pixels_for_composite(self, idx, raw, for_analysis=False):
                 """The pixels layer `idx` contributes to the composite. `raw`: the recorded
                 intensities with only the layer's polarity (inversion) applied -- the layer's
                 Levels / CLAHE / sharpening are DISPLAY adjustments and are left out, exactly
@@ -31444,16 +36542,20 @@ if __name__ == "__main__":
                         out = out.copy()
                         out.invertPixels()
                     return out
-                prev = getattr(self, f'image{idx}_adjusted_preview', None)
+                attr = f'image{idx}_adjusted_plain' if for_analysis else f'image{idx}_adjusted_preview'
+                prev = getattr(self, attr, None)
                 if prev is None or prev.isNull():
                     try:
                         self._update_overlay_preview(idx)
                     except Exception:
                         log_traceback()
-                    prev = getattr(self, f'image{idx}_adjusted_preview', None)
+                    prev = getattr(self, attr, None)
+                    if (prev is None or prev.isNull()) and for_analysis:
+                        prev = getattr(self, f'image{idx}_adjusted_preview', None)
                 return prev if (prev is not None and not prev.isNull()) else None
 
-            def _render_layer_composite(self, raw=False, for_analysis=False, pixels_override=None):
+            def _render_layer_composite(self, raw=False, for_analysis=False, pixels_override=None,
+                                        keep_depth=False):
                 """Composite of the main image and the placed layers at the master's native
                 size -- the single source every pixel consumer uses while layers are live
                 (Rasterize, densitometry, lane / gel analysis). Mirrors the live preview:
@@ -31467,10 +36569,10 @@ if __name__ == "__main__":
                 if master is None or master.isNull():
                     return None
                 layers = {}
-                for i in (1, 2):
+                for i in self._layer_ids():
                     if self._overlay_layer_placed(i):
                         px = (pixels_override.get(i) if pixels_override is not None
-                              else self._layer_pixels_for_composite(i, raw))
+                              else self._layer_pixels_for_composite(i, raw, for_analysis))
                         if px is not None:
                             layers[i] = px
                 base_active = self._overlay_base_layer_active()
@@ -31481,8 +36583,10 @@ if __name__ == "__main__":
                     all_gray = all(self._qimage_is_gray(q) for q in srcs)
                 else:
                     # Rasterize's long-standing rule: 16-bit only when every placed layer is.
+                    # keep_depth (the saved original picture): 16-bit when any image is (8-bit
+                    # ones are widened exactly), so no recorded value is cut to 8 bits
                     l16 = [self._qimage_is_16bit(q) for q in layers.values()]
-                    target16 = bool(l16) and all(l16)
+                    target16 = bool(l16) and (any(l16) if keep_depth else all(l16))
                     all_gray = False
 
                 W, H = master.width(), master.height()
@@ -31491,7 +36595,10 @@ if __name__ == "__main__":
                 # partial Mixing % would otherwise bake out see-through) and for analysis
                 # (the viewer shows transparency as white). Otherwise transparent, which keeps
                 # a padded image's transparent margins.
-                canvas.fill(Qt.white if (base_active or for_analysis) else Qt.transparent)
+                # v9.9.7: composed on a transparent canvas; white is put only under the pixels
+                # that have content (below), so transparent pixels stay transparent and layers
+                # that add light (fluorescence colors, Screen) are not lost on white
+                canvas.fill(Qt.transparent)
 
                 p = QPainter(canvas)
                 p.setRenderHint(QPainter.SmoothPixmapTransform, False)
@@ -31504,12 +36611,13 @@ if __name__ == "__main__":
                         if self.main_image_is_inverted:
                             base = base.copy(); base.invertPixels()
                     else:
-                        base = self._apply_all_adjustments_to_image(master, self._main_layer_settings())
+                        base = self._apply_all_adjustments_to_image(master, self._main_layer_settings(),
+                                                                    color=not for_analysis)
                     p.setOpacity(1.0)
                     p.drawImage(QRectF(0.0, 0.0, float(W), float(H)), base)
 
-                op = dict(zip((1, 2), self._overlay_effective_opacities()))
-                for i in (1, 2):
+                op = {_i: self._layer_opacity(_i) for _i in self._layer_ids()}
+                for i in self._layer_ids():
                     img = layers.get(i)
                     if img is None:
                         continue
@@ -31533,6 +36641,8 @@ if __name__ == "__main__":
                         lop, smooth = op[i], (abs(rot) > 0.01 or abs(sc - 1.0) > 1e-9)
                     p.save()
                     p.setOpacity(lop)
+                    if not raw and not for_analysis:     # display blending only, never for measurement
+                        p.setCompositionMode(self._layer_composition_mode(i))
                     p.setRenderHint(QPainter.SmoothPixmapTransform, smooth)
                     if clip is not None:
                         p.setClipPath(clip)
@@ -31541,6 +36651,13 @@ if __name__ == "__main__":
                     p.drawImage(rect, img)
                     p.restore()
                 p.end()
+                if for_analysis:
+                    # analysis reads an opaque picture: transparency as the viewer's white
+                    flat = QImage(W, H, canvas.format()); flat.fill(Qt.white)
+                    fp = QPainter(flat); fp.drawImage(0, 0, canvas); fp.end()
+                    canvas = flat
+                elif base_active:
+                    self._composite_white_fill(canvas)
 
                 if for_analysis and all_gray:
                     # Every source is grayscale, so R == G == B on the canvas: take ONE
@@ -31697,8 +36814,7 @@ if __name__ == "__main__":
             def _transform_layer_idx(self):
                 """1 / 2 when the Adjustment Target is an overlay that holds an image (the
                 Transform tab then works on that layer), else 0 (the main image)."""
-                idx = {"Overlay 1 (Base)": 1, "Overlay 2 (Overlay)": 2}.get(
-                    getattr(self, 'adjustment_context', "Main Image"), 0)
+                idx = self._context_layer_idx(getattr(self, 'adjustment_context', "Main Image"))
                 if not idx:
                     return 0
                 cur = getattr(self, f'image{idx}_original', None)
@@ -31761,6 +36877,44 @@ if __name__ == "__main__":
                 b = poly.boundingRect()
                 return (b.left() >= -0.5 and b.top() >= -0.5 and b.right() <= self.image.width() + 0.5
                         and b.bottom() <= self.image.height() + 0.5)
+
+            def _layer_trim_transparent(self, idx):
+                """v9.9.7: crop a placed layer to what it shows (its fully transparent border off),
+                without moving anything on the canvas: the crop takes the border, the position
+                makes up for it. Image 1 opened from the Multi-Image Overlay was the size of the
+                whole picture (its gel in one part, the rest transparent): Tapering Skew,
+                Perspective, the crop sliders and double-click crop then worked on that whole
+                frame (a gel turned into a triangle, crops that missed it). Exact (a pixel
+                crop); Undo / Uncrop bring the border back. Returns True when trimmed."""
+                try:
+                    if not self._overlay_layer_placed(idx) or abs(self._layer_rotation_deg(idx)) >= 0.01:
+                        return False
+                    if idx == 1 and not self._composite_mode():
+                        return False             # a copy of the main image: kept as it is
+                    img = getattr(self, f'image{idx}_original', None)
+                    if img is None or img.isNull() or not img.hasAlphaChannel():
+                        return False
+                    cb = self._overlay_content_box(idx)
+                    if not cb:
+                        return False
+                    bx, by, bw, bh = (int(v) for v in cb)
+                    W, H = img.width(), img.height()
+                    if bw < 8 or bh < 8 or (W - bw) + (H - bh) <= 4:
+                        return False
+                    g = self._layer_geom(idx)
+                    c = g.get('crop')
+                    c0 = (int(c[0]), int(c[1])) if c is not None else (0, 0)
+                    g = dict(g); g['crop'] = (c0[0] + bx, c0[1] + by, bw, bh)
+                    pos = getattr(self, f'image{idx}_position', None)
+                    s = float(self._overlay_scale_factor(idx))
+                    if pos is None or not self._layer_build(idx, g):
+                        return False
+                    self._set_layer_position(idx, (float(pos[0]) + bx * s, float(pos[1]) + by * s), exact=True)
+                    self._overlay_content_cache = {}
+                    return True
+                except Exception:
+                    log_traceback()
+                    return False
 
             def _layer_warp_geom(self, idx, W, out_w, out_h):
                 """Geometry after warping the layer AS DISPLAYED by W (derived px -> new px)."""
@@ -32010,9 +37164,211 @@ if __name__ == "__main__":
                 except Exception:
                     return None
 
+            def open_multi_image_overlay(self, paths=None, extra=None):
+                """Multi-Image Overlay window (v9.9.7). Returns the dialog.
+
+                It starts with the pictures that make up what is on screen, each on its own:
+                  * the main image is the composite of Image 1 + Image 2 (an image dropped or
+                    pasted on another), or Image 1 is a copy that replaces the open image:
+                    Image 1 is the base, Image 2 where it is on the canvas -- the composite
+                    itself is NOT added (it is those two images);
+                  * otherwise the open image is the base, and Image 1 / Image 2 follow, where
+                    they are on the canvas when placed.
+                Each image keeps its own Levels etc. and its display color."""
+                dlg = getattr(self, '_multi_overlay_dlg', None)
+                def _extra(d):
+                    for q, nm, pth in extra or []:
+                        if q is not None and not q.isNull():
+                            d._add_array(d._qimage_to_array(q), nm, pth, place="right")
+                try:
+                    if dlg is not None and dlg.isVisible():
+                        dlg.raise_(); dlg.activateWindow()
+                        if paths:
+                            dlg._add_paths(paths)
+                        _extra(dlg)
+                        return dlg
+                except RuntimeError:
+                    dlg = None
+                dlg = MultiImageOverlayDialog(self, self._modal_dialog_parent())
+                self._multi_overlay_dlg = dlg
+                try:
+                    self._multi_overlay_seed(dlg)
+                    dlg._live_mark_seeded()
+                    dlg._undo.clear()                 # the start is not a step to undo
+                    if paths:
+                        dlg._add_paths(paths)
+                    _extra(dlg)
+                    dlg._follow_colors()
+                except Exception:
+                    log_traceback()
+                dlg.show()
+                return dlg
+
+            def line_up_by_mw_marker(self, ask=True):
+                """Line Up by MW Marker from the main window (v9.9.7): the images on the canvas go
+                to Multi-Image Overlay, the Line Up window asks what to do first (Auto Straighten,
+                crop, match ladder sizes) and Line Up runs there; the window stays open with the
+                result. Returns the dialog (None when nothing to line up)."""
+                if not self._require_image():
+                    return None
+                dlg = self.open_multi_image_overlay()
+                if dlg is None:
+                    return None
+                if sum(1 for r in dlg.rows if r["show"]) < 2:
+                    QMessageBox.information(dlg, "Line Up by MW Marker",
+                                            "Line Up needs two or more images: add images in this window "
+                                            "(Add Images) or drop them on it, then Line Up by MW Marker.")
+                    return dlg
+                if ask:
+                    dlg._ask_line_up()
+                else:
+                    dlg._line_up(wait=True)
+                return dlg
+
+            def _multi_overlay_layer_array(self, n, dlg):
+                """Image n for the window: its OWN pixel values (v9.9.7; its Invert, Levels,
+                color and Mixing go into the row's settings, _multi_overlay_row_settings), so
+                what comes back to the main window still holds the recorded intensities."""
+                q = getattr(self, f'image{n}_original', None)
+                if q is None or q.isNull():
+                    return None
+                return dlg._qimage_to_array(q)
+
+            @staticmethod
+            def _trim_transparent(arr):
+                """(array cut to its visible pixels, (x0, y0)): Image 1 of a picture of several
+                images is the size of the whole picture with transparent margins."""
+                a = np.asarray(arr)
+                if a.ndim != 3 or a.shape[2] != 4:
+                    return arr, (0, 0)
+                vis = a[..., 3] > 0
+                if not vis.any() or vis.all():
+                    return arr, (0, 0)
+                ys = np.nonzero(vis.any(axis=1))[0]; xs = np.nonzero(vis.any(axis=0))[0]
+                y0, y1, x0, x1 = int(ys[0]), int(ys[-1]) + 1, int(xs[0]), int(xs[-1]) + 1
+                if (y0, x0, y1, x1) == (0, 0, a.shape[0], a.shape[1]):
+                    return arr, (0, 0)
+                return np.ascontiguousarray(a[y0:y1, x0:x1]), (x0, y0)
+
+            def _seed_layer_row(self, dlg, n, name, color, status=None):
+                """Image n as a window row: its own pixels (trimmed), where it is on the canvas,
+                with its settings."""
+                arr = self._multi_overlay_layer_array(n, dlg)
+                if arr is None:
+                    return False
+                M = self._layer_canvas_matrix(n) if self._overlay_layer_placed(n) else (np.eye(3) if n == 1 else None)
+                arr, (tx, ty) = self._trim_transparent(arr)
+                if M is not None and (tx or ty):
+                    M = np.asarray(M, np.float64) @ np.array([[1, 0, tx], [0, 1, ty], [0, 0, 1.0]])
+                if not dlg._add_array(arr, name, M=M, color=color, status=status, as_shown=True, refresh=False):
+                    return False
+                adj = self.image1_adjustments if n == 1 else getattr(self, f'image{n}_adjustments', None)
+                # v9.9.7: the opacity it is SHOWN with (an overlay's Mixing % x the Global Mixing
+                # %), so the window matches the main preview (Open in GBA puts it back as the
+                # image's own Mixing % with the Global Mixing at 100 %)
+                try:
+                    _mix = int(round(100.0 * float(self._layer_opacity(n))))
+                except Exception:
+                    _mix = self._layer_mixing_percent(n)
+                self._multi_overlay_row_settings(dlg, dlg.rows[-1], adj, _mix, slot=n)
+                return True
+
+            def _multi_overlay_row_settings(self, dlg, row, adj, mixing=100, slot=None):
+                """A window row takes the main window's settings of its image: Invert, Levels
+                (black / white point, gamma), display color (bands, brightness) and Mixing %.
+                The other settings (CLAHE, sharpening, channel gains) are kept with the row and
+                go back with it (main_extra)."""
+                try:
+                    import copy as _copy
+                    adj = adj or {}
+                    row["inverted"] = bool(adj.get('is_inverted', False)); row["inv0"] = row["inverted"]
+                    mx = float(dlg._lv_max(row))
+                    lg = adj.get('levels_gamma') or {}
+                    bp = float(lg.get('black_point', 0)); wp = float(lg.get('white_point', mx))
+                    gm = float(lg.get('gamma', 100)) / 100.0
+                    if bp > 0 or wp < mx or abs(gm - 1.0) > 1e-6:
+                        row["lv"] = (max(0.0, bp / mx), min(1.0, max(bp + 1.0, wp) / mx), gm)
+                    row["lohi"] = (0.0, 1.0)                # shown exactly as in the main window
+                    cm = adj.get('channel_mixer') or {}
+                    if cm.get('bands') in ('light', 'dark'):
+                        row["bands"] = cm['bands']
+                    if cm.get('color_gain') is not None:
+                        row["gain"] = int(round(100.0 * float(cm['color_gain'])))
+                    row["opacity"] = int(max(0, min(100, mixing)))
+                    row["main_extra"] = _copy.deepcopy(dict(adj))
+                    row["from_main"] = True
+                    if slot is not None:
+                        row["main_slot"] = int(slot)
+                    row["_pm"] = None
+                except Exception:
+                    log_traceback()
+
+            def _multi_overlay_seed(self, dlg):
+                img = getattr(self, 'image', None)
+                if img is None or img.isNull():
+                    return
+                composite = bool(getattr(self, '_main_is_composite', False)) or self._overlay_base_layer_active()
+                have = [n for n in self._layer_ids() if getattr(self, f'image{n}_original', None) is not None
+                        and not getattr(self, f'image{n}_original').isNull()]
+                def _color(n):
+                    c = self._layer_display_color(n)
+                    return None if c == 'original' else c
+                # each image where it is on the canvas (position, size, turn; crops and flips
+                # are in its pixels), so the window starts with the picture as it is shown
+                if composite and 1 in have:
+                    self._seed_layer_row(dlg, 1, "Image 1", _color(1), status="reference")
+                    for _n in [n for n in have if n >= 2]:      # Image 2, 3, 4 ...
+                        if not self._overlay_layer_placed(_n) and not self._mio_takes_unplaced(_n):
+                            continue
+                        self._seed_layer_row(dlg, _n, f"Image {_n}", _color(_n))
+                    self._multi_overlay_master_crop(dlg)
+                    dlg._refresh_all(select=None)
+                    return
+                # the open image alone (without the placed layers: they are added on their own)
+                nm = os.path.basename(getattr(self, 'image_path', None) or "") or "Current image"
+                if dlg._add_array(dlg._qimage_to_array(self.image_master), nm, getattr(self, 'image_path', None),
+                                  color=(None if self._main_display_color() == 'original' else self._main_display_color()),
+                                  M=np.eye(3), status="reference", as_shown=True, refresh=False):
+                    self._multi_overlay_row_settings(dlg, dlg.rows[-1], self._main_layer_settings(), 100, slot=0)
+                for n in have:
+                    if n == 1 and getattr(self, '_image1_shadows_master', False):
+                        continue             # a copy of the open image: the same picture
+                    if not self._overlay_layer_placed(n) and not self._mio_takes_unplaced(n):
+                        continue
+                    self._seed_layer_row(dlg, n, f"Image {n}", _color(n))
+                self._multi_overlay_master_crop(dlg)
+                dlg._refresh_all(select=None)
+
+            def _mio_takes_unplaced(self, n):
+                """An image not on the canvas goes to Multi-Image Overlay only when the user
+                copied it there to place it (Copy Current / Load Image 2); a picture left from
+                an image opened before does not (it would be a copy of something else)."""
+                return n == 2 and bool(getattr(self, f'_layer{n}_copied_for_place', False))
+
+            def _multi_overlay_master_crop(self, dlg):
+                """Images that reach past the canvas are cut there in the main window: the
+                window's Whole Picture starts cropped the same way."""
+                try:
+                    W, H = float(self.image.width()), float(self.image.height())
+                    u = dlg._union_frame()
+                    if u is None:
+                        return
+                    if u[0] < -1.0 or u[1] < -1.0 or u[2] > W + 1.0 or u[3] > H + 1.0:
+                        c = (max(0.0, u[0]), max(0.0, u[1]), min(W, u[2]), min(H, u[3]))
+                        if c[2] - c[0] > 4 and c[3] - c[1] > 4:
+                            dlg.master["crop"] = c
+                except Exception:
+                    log_traceback()
+
             def _auto_overlap_target(self):
-                if self._overlay_layer_placed(2):
-                    return 2
+                # the image picked in Adjustment Target, else the topmost overlay (Image 2 when
+                # there are two)
+                _t = self._context_layer_idx(getattr(self, 'adjustment_context', "Main Image"))
+                if _t >= 2 and self._overlay_layer_placed(_t):
+                    return _t
+                for _i in reversed(self._overlay_layer_ids()):
+                    if self._overlay_layer_placed(_i):
+                        return _i
                 if self._overlay_layer_placed(1) and not getattr(self, '_image1_shadows_master', False):
                     return 1
                 return None
@@ -32156,7 +37512,7 @@ if __name__ == "__main__":
                 the main image)."""
                 refs = []
                 eye = np.eye(3)
-                l1 = idx == 2 and self._overlay_layer_placed(1)
+                l1 = idx >= 2 and self._overlay_layer_placed(1)
                 shadow = bool(getattr(self, '_image1_shadows_master', False))
                 # composite model: the open image became Image 1, the main canvas is blank
                 comp = bool(getattr(self, '_main_is_composite', False))
@@ -32170,24 +37526,33 @@ if __name__ == "__main__":
                                      self._layer_canvas_matrix(1)))
                     except Exception:
                         log_traceback()
+                # Image 3, 4 ...: the overlays under it too
+                for _j in self._overlay_layer_ids():
+                    if 2 <= _j < idx and self._overlay_layer_placed(_j):
+                        try:
+                            refs.append((f"Image {_j}", getattr(self, f'image{_j}_original'),
+                                         self._layer_canvas_matrix(_j)))
+                        except Exception:
+                            log_traceback()
                 return refs
 
             def _auto_overlap_by_ladders(self, idx):
-                """Auto Overlap from the images themselves (gba_ai_gel.overlap_transform):
-                1) both are levelled with the band-based Auto Straighten tilt, 2) the ladder(s)
-                of the placed image are found and matched in size to the reference ladder(s) --
-                one ladder is enough, 80 % of its bands matching is accepted, a second ladder
-                refines the fit -- 3) the turn, size and position that follow are applied.
-                Returns (report dict, None) or (None, why)."""
+                """Auto Overlap from the images themselves (gba_ai_gel.overlap_transform, v9.9.7):
+                sizes and turns are searched on the pictures (any polarity, contrast, color or
+                bit depth; one may be a part of the other), the ladder match of v9.9.6 is one
+                more candidate, and the best is refined on the pictures. Returns
+                (report dict, None) or (None, why)."""
                 try:
                     import gba_ai_gel as _G
                 except Exception:
                     log_traceback()
-                    return None, "the ladder search is not available"
+                    return None, "the image matching is not available"
                 A = self._auto_overlap_array(getattr(self, f'image{idx}_original'))
                 if A is None:
                     return None, "the placed image could not be read"
-                why = "no ladder of the placed image matched a ladder of the image underneath"
+                why = "the placed image did not match the image underneath"
+                best = None          # the base (main image / Image 1)
+                best_ov = None       # v9.9.7: an overlay under it (Image 2 for Image 3 ...)
                 for name, qimg, C in self._auto_overlap_references(idx):
                     B = self._auto_overlap_array(qimg)
                     if B is None:
@@ -32197,25 +37562,52 @@ if __name__ == "__main__":
                     except Exception:
                         log_traceback()
                         continue
-                    self._auto_overlap_diag = {
-                        k: v for k, v in (r or {}).items() if k in ("tilt_a", "tilt_b", "error")}
                     if not r or "matrix" not in r:
-                        if r and not r.get("ladders_a"):
-                            why = "no ladder was found in the placed image"
                         continue
-                    m = r["match"]
-                    self._auto_overlap_diag.update({
-                        "reference": name, "matched_bands": m["matched"], "ladder_bands": m["bands"],
-                        "ladders_used": len(m["ladders_used"]), "rms_px": round(m["rms"], 2),
-                        "turn_refined_deg": m.get("turn_refined_deg", 0.0)})
-                    M = np.asarray(C, dtype=np.float64) @ np.asarray(r["matrix"], dtype=np.float64)
-                    self._auto_overlap_apply_matrix(idx, M)
-                    nl = len(m["ladders_used"])
-                    method = "ladders: %d of %d bands of %s matched on %s" % (
-                        m["matched"], m["bands"], "both ladders" if nl >= 2 else "one ladder", name)
-                    return {"method": method, "matched_bands": m["matched"], "ladder_bands": m["bands"],
-                            "ladders_used": nl, "reference": name}, None
-                return None, why
+                    is_ov = name.startswith("Image ") and name != "Image 1"
+                    cur = best_ov if is_ov else best
+                    if cur is None or r.get("ncc", 0) > cur[0].get("ncc", 0):
+                        if is_ov:
+                            best_ov = (r, name, C)
+                        else:
+                            best = (r, name, C)
+                # The base gel is the reference: an overlay under the image (which may itself
+                # not be lined up yet) is used only when the base gives no match, or a weak one
+                # that the overlay clearly beats.
+                if best_ov is not None and (
+                        best is None or (best[0].get("confidence") == "low"
+                                         and best_ov[0].get("ncc", 0) > best[0].get("ncc", 0) + 0.1)):
+                    best = best_ov
+                if best is None:
+                    self._auto_overlap_diag = {"error": why}
+                    return None, why
+                r, name, C = best
+                m = r.get("match") or {}
+                self._auto_overlap_diag = {
+                    "reference": name, "tilt_a": r.get("tilt_a"), "tilt_b": r.get("tilt_b"),
+                    "ncc": round(float(r.get("ncc", 0.0)), 3), "confidence": r.get("confidence"),
+                    "candidate": r.get("method"),
+                    "ladder_matched_bands": m.get("matched"), "ladder_bands": m.get("bands")}
+                M = np.asarray(C, dtype=np.float64) @ np.asarray(r["matrix"], dtype=np.float64)
+                mirrored = False
+                if np.linalg.det(M[:2, :2]) < 0:
+                    # the picture is mirrored (scanned from the back): flip the layer, then
+                    # its flipped pixels map with M @ F (F: flipped px -> unflipped px)
+                    w_ = float(getattr(self, f'image{idx}_original').width())
+                    if self.flip_layer(idx, True):
+                        M = M @ np.array([[-1.0, 0.0, w_], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+                        mirrored = True
+                    else:
+                        return None, "the placed image is mirrored and could not be flipped"
+                self._auto_overlap_apply_matrix(idx, M)
+                method = "images matched on %s, correlation %.2f%s%s" % (
+                    name, float(r.get("ncc", 0.0)),
+                    ", from the ladders" if r.get("method") == "ladders" else "",
+                    "; it was mirrored (Flip H)" if mirrored else "")
+                return {"method": method, "ncc": float(r.get("ncc", 0.0)),
+                        "confidence": r.get("confidence"), "reference": name,
+                        "matched_bands": m.get("matched"), "ladder_bands": m.get("bands"),
+                        "ladders_used": len(m.get("ladders_used") or [])}, None
 
             def _auto_overlap_apply_matrix(self, idx, M):
                 """Set layer `idx`'s Resize %, Rotation and position so that it is drawn with the
@@ -32266,7 +37658,7 @@ if __name__ == "__main__":
                                             "Place an image first (Overlap Images tab), then use Auto Overlap.")
                     return None
                 try:
-                    self.statusBar().showMessage("Auto Overlap: matching the ladders...", 0)
+                    self.statusBar().showMessage("Auto Overlap: matching the images (this can take a few seconds)...", 0)
                     QApplication.processEvents()
                 except Exception:
                     pass
@@ -32296,6 +37688,17 @@ if __name__ == "__main__":
                     log_traceback()
                 msg = "Auto Overlap: Image %d turned %.1f° and resized to %.2f%% (%s)." % (
                     idx, self._layer_rotation_deg(idx), self._overlay_resize_percent(idx), method)
+                if rep.get("confidence") == "low":
+                    msg += " The match is uncertain: check it, Ctrl+Z undoes it."
+                    try:
+                        QMessageBox.information(
+                            self, "Auto Overlap",
+                            "Image %d was lined up, but the two images have little in common "
+                            "(correlation %.2f), so the match is uncertain.\n\nCheck the overlay "
+                            "(lower Mixing %% to see both). Ctrl+Z undoes it; Move/Resize fine-tunes it."
+                            % (idx, float(rep.get("ncc") or 0.0)))
+                    except Exception:
+                        pass
                 try:
                     self.statusBar().showMessage(msg, 10000)
                 except Exception:
@@ -32477,7 +37880,10 @@ if __name__ == "__main__":
                             'annotations': _ann,
                             'src_key': _src.cacheKey() if _src is not None else None,
                             'resize': rz.value() if rz is not None else None,
-                            'rotation': rt.value() if rt is not None else None}
+                            'rotation': rt.value() if rt is not None else None,
+                            # v9.9.7: the image's own adjustments (Levels, Channel Mixer, its
+                            # display color ...), small dicts, so those are undoable too
+                            'adjustments': copy.deepcopy(getattr(self, f'image{idx}_adjustments', None) or {})}
                 except Exception:
                     return None
 
@@ -32508,7 +37914,7 @@ if __name__ == "__main__":
                         setattr(self, f'_layer{idx}_source', src)
                         if _adj is not None:
                             setattr(self, f'image{idx}_adjustments', copy.deepcopy(_adj))
-                            if getattr(self, 'adjustment_context', '').startswith(f"Overlay {idx}"):
+                            if self._context_layer_idx(getattr(self, 'adjustment_context', '')) == idx:
                                 self._update_level_slider_ranges_and_defaults()
                                 self._load_adjustments_to_ui(self.adjustment_context)
                         st = dict(st); st['src_key'] = src.cacheKey()
@@ -32527,6 +37933,12 @@ if __name__ == "__main__":
                         if dict(st['geom']) != self._layer_geom(idx) or \
                                 getattr(self, f'_layer{idx}_built_key', None) != cur.cacheKey():
                             self._layer_build(idx, dict(st['geom']))
+                    if st.get('adjustments') and st['adjustments'] != (getattr(self, f'image{idx}_adjustments', None) or {}):
+                        setattr(self, f'image{idx}_adjustments', copy.deepcopy(st['adjustments']))
+                        self._update_overlay_preview(idx)
+                        _ctx = self._layer_context_name(idx)
+                        if getattr(self, 'adjustment_context', None) == _ctx:
+                            self._load_adjustments_to_ui(_ctx)
                     for name, key in ((f'image{idx}_resize_slider', 'resize'),
                                       (f'image{idx}_rotation_slider', 'rotation')):
                         sl = getattr(self, name, None)
@@ -32583,7 +37995,9 @@ if __name__ == "__main__":
                 """Topmost placed layer under a label point (Image 2 above Image 1). Image 1
                 is skipped while it is just a copy of the main image ('Set Current as Base')
                 -- it then IS the background, not an object you pick up."""
-                for i in (2, 1):
+                for i in reversed(self._layer_ids()):
+                    if not self._overlay_layer_placed(i):
+                        continue
                     if i == 1 and not include_base_copy and self._overlay_base_layer_active():
                         continue
                     t = self._layer_label_transform(i)
@@ -32639,7 +38053,7 @@ if __name__ == "__main__":
                     _b.blockSignals(True); _b.setChecked(False); _b.blockSignals(False)
                 self._layer_crop_start = None
                 self._layer_crop_current = None
-                for i in (1, 2):
+                for i in self._layer_ids():
                     b = getattr(self, f'image{i}_crop_button', None)
                     if b is not None and b.isChecked():
                         b.blockSignals(True); b.setChecked(False); b.blockSignals(False)
@@ -32701,6 +38115,9 @@ if __name__ == "__main__":
             def _paint_layer_crop_overlay(self, painter, zoom):
                 """Viewer feedback for the Crop Image tool: the layer outline and the live
                 crop rectangle (drawn by LiveViewLabel.paintEvent in unzoomed label space)."""
+                if getattr(self, '_layer_edit', None) is not None:
+                    self._paint_layer_edit(painter, zoom)
+                    return
                 idx = getattr(self, '_layer_crop_idx', 0)
                 if not idx:
                     # Transform-tab crop sliders while a layer is targeted: show the area kept
@@ -32730,16 +38147,245 @@ if __name__ == "__main__":
                     painter.drawRect(r)
                 painter.restore()
 
+            # ---- Move/Resize: double-click a placed image to crop / rotate it (v9.9.7) ----
+            # The gesture of the Multi-Image Overlay canvas: double-click an image, drag an
+            # edge to crop, drag the round handle above it to rotate (Shift: 15° steps).
+            # Enter or another double-click applies -- one undo step, through the same
+            # crop_layer_from_label_rect / bake_layer_rotation as the Crop Image tool -- and
+            # Esc cancels. The crop is kept as fractions of the image's box on screen, so a
+            # rotation, zoom or window resize while editing does not detach it.
+            def _layer_edit_geom(self):
+                """(full box, crop rect, rotate knob) in unzoomed label space, or Nones."""
+                e = getattr(self, '_layer_edit', None)
+                poly = self._layer_polygon_ls(e['idx']) if e else None
+                if poly is None:
+                    return None, None, None
+                full = poly.boundingRect()
+                l, t, r, b = e['f']
+                rect = QRectF(full.left() + l * full.width(), full.top() + t * full.height(),
+                              (r - l) * full.width(), (b - t) * full.height())
+                z = max(1e-6, self.live_view_label.zoom_level)
+                return full, rect, QPointF(rect.center().x(), rect.top() - 28.0 / z)
+
+            def begin_layer_edit(self, idx):
+                """Start cropping / rotating placed Image `idx` on the canvas."""
+                if getattr(self, '_layer_edit', None) is not None or not self._overlay_layer_placed(idx):
+                    return False
+                poly = self._layer_polygon_ls(idx)
+                if poly is None or poly.boundingRect().width() < 2 or poly.boundingRect().height() < 2:
+                    return False
+                lbl = self.live_view_label
+                rs = getattr(self, f'image{idx}_rotation_slider', None)
+                self._layer_edit = {
+                    'idx': idx, 'f': [0.0, 0.0, 1.0, 1.0], 'drag': None,
+                    'rot0': rs.value() if rs is not None else 0,
+                    'handlers': (lbl._custom_left_click_handler_from_app,
+                                 lbl._custom_mouseMoveEvent_from_app,
+                                 lbl._custom_mouseReleaseEvent_from_app)}
+                self.selected_overlay_index = idx
+                self.overlay_interaction_mode = None
+                lbl._custom_left_click_handler_from_app = self._layer_edit_press
+                lbl._custom_mouseMoveEvent_from_app = self._layer_edit_move
+                lbl._custom_mouseReleaseEvent_from_app = self._layer_edit_release
+                self.show_mode_status(f"EDIT IMAGE {idx} — drag an edge to crop, drag the round handle to "
+                                      "rotate (Shift: 15° steps). Enter or double-click applies, Esc cancels.")
+                self.update_live_view()
+                return True
+
+            def _layer_edit_press(self, event):
+                e = getattr(self, '_layer_edit', None)
+                if e is None or event.button() != Qt.LeftButton:
+                    return
+                event.accept()
+                full, rect, knob = self._layer_edit_geom()
+                if rect is None:
+                    self.end_layer_edit(apply=False)
+                    return
+                p = QPointF(self.live_view_label.transform_point(event.position()))
+                tol = 8.0 / max(1e-6, self.live_view_label.zoom_level)
+                if (p - knob).manhattanLength() < tol * 1.8:
+                    rs = getattr(self, f"image{e['idx']}_rotation_slider", None)
+                    if rs is not None:
+                        c = full.center()
+                        e['drag'] = ('rotate', math.degrees(math.atan2(p.y() - c.y(), p.x() - c.x())), rs.value(), c)
+                    return
+                edges = ''
+                if rect.top() - tol <= p.y() <= rect.bottom() + tol:
+                    if abs(p.x() - rect.left()) < tol: edges += 'l'
+                    elif abs(p.x() - rect.right()) < tol: edges += 'r'
+                if rect.left() - tol <= p.x() <= rect.right() + tol:
+                    if abs(p.y() - rect.top()) < tol: edges += 't'
+                    elif abs(p.y() - rect.bottom()) < tol: edges += 'b'
+                if edges:
+                    e['drag'] = ('crop', edges)
+                elif not rect.adjusted(-tol, -tol, tol, tol).contains(p):
+                    self.end_layer_edit(apply=True)      # a click outside the image applies
+
+            def _layer_edit_move(self, event):
+                e = getattr(self, '_layer_edit', None)
+                if e is None or not e.get('drag'):
+                    return
+                event.accept()
+                p = QPointF(self.live_view_label.transform_point(event.position()))
+                if e['drag'][0] == 'rotate':
+                    _, a0, v0, c = e['drag']
+                    d = math.degrees(math.atan2(p.y() - c.y(), p.x() - c.x())) - a0
+                    v = v0 / 10.0 + d
+                    if event.modifiers() & Qt.ShiftModifier:
+                        v = round(v / 15.0) * 15.0
+                    v = (v + 180.0) % 360.0 - 180.0
+                    rs = getattr(self, f"image{e['idx']}_rotation_slider", None)
+                    if rs is not None:
+                        rs.setValue(int(round(v * 10)))
+                        lb = getattr(self, f"image{e['idx']}_rotation_label", None)
+                        if lb is not None:
+                            lb.setText(f"{rs.value() / 10.0:.1f}°")
+                    return
+                full, rect, _ = self._layer_edit_geom()
+                if full is None:
+                    return
+                fx = (p.x() - full.left()) / full.width(); fy = (p.y() - full.top()) / full.height()
+                z = max(1e-6, self.live_view_label.zoom_level)
+                mx = min(0.5, 10.0 / z / full.width()); my = min(0.5, 10.0 / z / full.height())
+                l, t, r, b = e['f']; edges = e['drag'][1]
+                if 'l' in edges: l = min(max(0.0, fx), r - mx)
+                if 'r' in edges: r = max(min(1.0, fx), l + mx)
+                if 't' in edges: t = min(max(0.0, fy), b - my)
+                if 'b' in edges: b = max(min(1.0, fy), t + my)
+                e['f'] = [l, t, r, b]
+                self.live_view_label.update()
+
+            def _layer_edit_release(self, event):
+                e = getattr(self, '_layer_edit', None)
+                if e is not None and event.button() == Qt.LeftButton:
+                    e['drag'] = None
+                    event.accept()
+                    self.live_view_label.update()
+
+            def end_layer_edit(self, apply=True):
+                """Finish the double-click edit: apply crop + rotation as one undo step, or
+                put the rotation back (Esc). Returns True if the image changed."""
+                e = getattr(self, '_layer_edit', None)
+                if e is None:
+                    return False
+                full, rect, _ = self._layer_edit_geom()
+                self._layer_edit = None
+                lbl = self.live_view_label
+                (lbl._custom_left_click_handler_from_app, lbl._custom_mouseMoveEvent_from_app,
+                 lbl._custom_mouseReleaseEvent_from_app) = e['handlers']
+                idx = e['idx']
+                rs = getattr(self, f'image{idx}_rotation_slider', None)
+                new_v = rs.value() if rs is not None else 0
+
+                def _put(v):
+                    if rs is not None and rs.value() != v:
+                        rs.blockSignals(True); rs.setValue(v); rs.blockSignals(False)
+                        lb = getattr(self, f'image{idx}_rotation_label', None)
+                        if lb is not None:
+                            lb.setText(f"{v / 10.0:.1f}°")
+                cropped = any(abs(a - d) > 1e-4 for a, d in zip(e['f'], (0.0, 0.0, 1.0, 1.0)))
+                changed = False
+                if apply and rect is not None and (cropped or new_v != e['rot0']):
+                    _put(e['rot0'])
+                    self.save_state()                    # the "before": rotation as it was
+                    _put(new_v)
+                    self._suppress_state_save = True
+                    try:
+                        if cropped:
+                            changed = bool(self.crop_layer_from_label_rect(idx, rect))
+                        else:
+                            changed = bool(self.bake_layer_rotation(idx, record_undo=False, quiet=True))
+                    except Exception:
+                        log_traceback()
+                    finally:
+                        self._suppress_state_save = False
+                    if changed:
+                        self.is_modified = True
+                        self.save_state()
+                else:
+                    _put(e['rot0'])
+                what = " and ".join(w for w, on in (("cropped", cropped), ("rotated", new_v != e['rot0'])) if on)
+                self.show_mode_status(f"Image {idx} {what}. Undo reverts it." if changed else
+                                      f"Image {idx}: nothing was changed.")
+                self.update_live_view()
+                return changed
+
+            def _paint_layer_edit(self, painter, zoom):
+                full, rect, knob = self._layer_edit_geom()
+                if rect is None:
+                    return
+                z = zoom if zoom > 0 else 1.0
+                poly = self._layer_polygon_ls(self._layer_edit['idx'])
+                painter.save()
+                shade = QPainterPath(); shade.addPolygon(poly)
+                keep = QPainterPath(); keep.addRect(rect)
+                painter.fillPath(shade.subtracted(keep), QColor(0, 0, 0, 110))
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(QColor(255, 140, 0, 200), max(0.5, 1.0 / z), Qt.DashLine))
+                painter.drawPolygon(poly)
+                pen = QPen(QColor(255, 140, 0, 255), max(0.5, 2.0 / z)); painter.setPen(pen)
+                painter.drawRect(rect)
+                h = 4.0 / z
+                painter.setBrush(QColor(255, 255, 255))
+                for c in (QPointF(rect.left(), rect.center().y()), QPointF(rect.right(), rect.center().y()),
+                          QPointF(rect.center().x(), rect.top()), QPointF(rect.center().x(), rect.bottom()),
+                          rect.topLeft(), rect.topRight(), rect.bottomLeft(), rect.bottomRight()):
+                    painter.drawRect(QRectF(c.x() - h, c.y() - h, 2 * h, 2 * h))
+                painter.drawLine(QPointF(rect.center().x(), rect.top()), knob)
+                painter.drawEllipse(knob, 5.0 / z, 5.0 / z)
+                painter.restore()
+
             # ---- Move/Resize tool: placed layers are objects you can pick up -------------
             def _layer_selection_visible(self):
                 """Show the selected layer's outline + handles (Interactive Alignment or the
                 Move/Resize tool)."""
                 if getattr(self, 'selected_overlay_index', 0) <= 0:
                     return False
+                if getattr(self, '_layer_edit', None) is not None:
+                    return False                 # the double-click edit draws its own frame
                 if getattr(self, 'overlay_mode_active', False):
                     return True
                 return getattr(self, 'current_selection_mode', None) in (
                     'select_custom_item', 'dragging_custom_item', 'resizing_custom_item')
+
+            def _base_layer_pickable(self):
+                """v9.9.7: Image 1 (Base) can be picked with Move / Resize like any image, unless
+                it is just a copy of the whole main image (it then IS the background: grabbing
+                it would steal every click meant for the picture)."""
+                try:
+                    if not self._overlay_layer_placed(1):
+                        return False
+                    if not self._overlay_base_layer_active():
+                        return True
+                    poly = self._layer_polygon_image(1)
+                    m = self.image_master
+                    if poly is None or m is None or m.isNull():
+                        return False
+                    cb = self._overlay_content_box(1)
+                    src = getattr(self, 'image1_original', None)
+                    if src is None or src.isNull():
+                        return False
+                    cw, ch = (cb[2], cb[3]) if cb else (src.width(), src.height())
+                    sc = self._overlay_scale_factor(1)
+                    return (cw * sc * ch * sc) < 0.9 * float(m.width() * m.height())
+                except Exception:
+                    return False
+
+            def _target_layer_in_adjustments(self, idx):
+                """v9.9.7: the image picked with Move / Resize becomes the Adjustment Target, so
+                Image and Contrast and the Transform tab act on it. It stays the target (also
+                after Esc) until another image or target is chosen."""
+                cb = getattr(self, 'adjustment_context_combo', None)
+                if cb is None or not (0 < int(idx) < cb.count()):
+                    return
+                try:
+                    it = cb.model().item(int(idx))
+                    if it is not None and not it.isEnabled():
+                        return
+                    if cb.currentIndex() != int(idx):
+                        cb.setCurrentIndex(int(idx))          # emits -> _on_adjustment_context_changed
+                except Exception:
+                    log_traceback()
 
             def _move_resize_grab_layer(self, event, clicked_point_ls):
                 """Called by the Move/Resize tool when a press hit no marker / shape / label.
@@ -32759,7 +38405,14 @@ if __name__ == "__main__":
                                     corner = i; hit = sel
                                     break
                     if not hit:
-                        hit = self._layer_at_ls(clicked_point_ls)
+                        hit = self._layer_at_ls(clicked_point_ls, include_base_copy=self._base_layer_pickable())
+                        # an analysis box on the base gel wins while Image 1 is a copy of the
+                        # main image; v9.9.7: not when the picture is made of separate images
+                        # (Image 1 is one of them, like Image 2, 3: after Auto Gel Analysis its
+                        # boxes covered it and it could not be moved or resized any more)
+                        if hit == 1 and self._overlay_base_layer_active() and not self._composite_mode() \
+                                and self._dens_box_index_at_ls(clicked_point_ls) is not None:
+                            hit = 0
                     if not hit:
                         if sel:
                             self.selected_overlay_index = 0
@@ -32767,6 +38420,7 @@ if __name__ == "__main__":
                     self.moving_custom_item_info = None
                     self.multi_selected_items = []
                     self.selected_overlay_index = hit
+                    self._target_layer_in_adjustments(hit)
                     if corner >= 0:
                         rect_ls = self._get_overlay_rect_in_label_space(hit, content=True)
                         corners = [rect_ls.topLeft(), rect_ls.topRight(), rect_ls.bottomRight(), rect_ls.bottomLeft()]
@@ -32828,7 +38482,7 @@ if __name__ == "__main__":
                 itself is never changed and Uncrop can always bring all of it back."""
                 layers, files = [], []
                 sl = lambda name: (getattr(self, name).value() if getattr(self, name, None) is not None else None)
-                for n in (1, 2):
+                for n in self._layer_ids():
                     src = self._layer_sync_source(n)
                     if src is None or src.isNull():
                         continue
@@ -32860,6 +38514,10 @@ if __name__ == "__main__":
                            for r in (getattr(self, 'overlay_blend_regions', []) or [])]
                 return ({'version': 1, 'layers': layers,
                          'global_mixing': sl('blend_slider') if hasattr(self, 'blend_slider') else 50,
+                         'layer1_opaque_picture': bool(getattr(self, '_layer1_opaque_picture', False)),
+                         'opaque_layers': [n for n in self._layer_ids() if self._layer_is_opaque_picture(n)],
+                         'canvas_outline': ([[float(x), float(y)] for x, y in self._composite_canvas_poly]
+                                            if getattr(self, '_composite_canvas_poly', None) else None),
                          'regions': regions,
                          'region_target': getattr(self, 'overlay_region_target', "Image 2 (Overlay)")},
                         files)
@@ -32907,33 +38565,22 @@ if __name__ == "__main__":
                     except Exception:
                         continue
                     cur = getattr(self, f'image{n}_original', None)
-                    if (n in (1, 2) and cur is not None and not cur.isNull()
-                            and getattr(self, f'_layer{n}_user_filled', False)):
+                    # v9.9.7: no question. Only an image copied (Copy Current / Load Image 2)
+                    # to be placed on the next picture and not placed yet is kept; images
+                    # that were on the canvas (dropped, pasted, Multi-Image Overlay) give way
+                    # to the layers of the project being opened
+                    if (n >= 1 and cur is not None and not cur.isNull()
+                            and getattr(self, f'_layer{n}_user_filled', False)
+                            and getattr(self, f'_layer{n}_copied_for_place', False)
+                            and not self._overlay_layer_placed(n)):
                         slots.append(n)
                 slots = sorted(set(slots))
                 if not slots:
                     return set()
                 names = " and ".join(f"Image {n}" for n in slots)
-                if getattr(self, '_open_without_prompts', False):
-                    keep = True
-                else:
-                    box = QMessageBox(self._modal_dialog_parent())
-                    box.setIcon(QMessageBox.Question)
-                    box.setWindowTitle("Overlap Images")
-                    box.setText(f"{names} already holds the image you copied or loaded.")
-                    box.setInformativeText(
-                        f"The project you are opening was saved with its own {names} layer. "
-                        "Which one should the slot hold?")
-                    keep_btn = box.addButton("Keep My Copied Image", QMessageBox.AcceptRole)
-                    box.addButton("Use the Project's Layer", QMessageBox.RejectRole)
-                    box.setDefaultButton(keep_btn)
-                    box.exec()
-                    keep = box.clickedButton() is keep_btn
-                if keep:
-                    self.show_mode_status(f"{names}: kept your copied image -- press Place to put it "
-                                          "on this image (the project's saved layer was not loaded).")
-                    return set(slots)
-                return set()
+                self.show_mode_status(f"{names}: kept your copied image -- press Place to put it "
+                                      "on this image (the project's saved layer was not loaded).")
+                return set(slots)
 
             def _restore_overlay_layers(self, config_data, folder):
                 """Reopen: bring back the layers saved by _save_overlay_layers. Missing layer
@@ -32946,11 +38593,13 @@ if __name__ == "__main__":
                 for rec in info.get('layers', []):
                     try:
                         n = int(rec.get('slot'))
-                        if n not in (1, 2):
+                        if n < 1:
                             continue
                         if n in keep_slots:
                             continue     # the user's own copied / loaded image stays in the slot
                         fpath = os.path.join(folder, str(rec.get('file', '')))
+                        if n > 2 and os.path.exists(fpath):
+                            self._add_layer_slot(n)       # Image 3, Image 4 ... (v9.9.7)
                         img = None
                         if os.path.exists(fpath):
                             img = self._load_tiff_preserve_depth(fpath)
@@ -33013,6 +38662,18 @@ if __name__ == "__main__":
                         restored += 1
                     except Exception:
                         log_traceback()
+                self._layer1_opaque_picture = bool(info.get('layer1_opaque_picture', False))
+                for _n in (info.get('opaque_layers') or []):
+                    try:
+                        if self._overlay_layer_placed(int(_n)):
+                            self._mark_layer_opaque(int(_n))
+                    except Exception:
+                        log_traceback()
+                try:
+                    _co = info.get('canvas_outline')
+                    self._composite_canvas_poly = [(float(p[0]), float(p[1])) for p in _co] if _co else None
+                except Exception:
+                    self._composite_canvas_poly = None
                 try:
                     if hasattr(self, 'blend_slider') and info.get('global_mixing') is not None:
                         self.blend_slider.blockSignals(True)
@@ -33034,6 +38695,11 @@ if __name__ == "__main__":
                     log_traceback()
                 try:
                     self._overlay_content_cache = {}
+                    # v9.9.7: an image saved the size of the whole picture (mostly transparent)
+                    # opens the size of what it shows: nothing moves (see
+                    # _layer_trim_transparent)
+                    for _n in self._layer_ids():
+                        self._layer_trim_transparent(_n)
                     self._update_overlay_slider_ranges()
                 except Exception:
                     pass
@@ -33041,7 +38707,7 @@ if __name__ == "__main__":
                 # restored layer (and only for those), with the main image selected.
                 self._sync_adjustment_targets()
                 self._update_overlay_size_labels()
-                for _n in (1, 2):
+                for _n in self._layer_ids():
                     try:
                         if _n in self._layers_with_pending_annotations():
                             self._materialize_layer_annotations(_n)
@@ -33082,15 +38748,51 @@ if __name__ == "__main__":
                 v9.9.1: placed layers used to survive the open, so the panels of the previous
                 project were drawn -- and saved -- on top of the next image, and a project
                 reopened over another one showed the old layers as well as its own. The
-                project's own layers are put back by _restore_overlay_layers right after."""
-                for _i in (1, 2):
+                project's own layers are put back by _restore_overlay_layers right after.
+                v9.9.7: an Image 1 that was the previous open image itself (Main = both) is
+                emptied: it belongs to that image, not to the next one (a picture the user
+                copied to Image 1 stays)."""
+                _b1 = getattr(self, 'image1_original', None)
+                _adopted = (_b1 is not None and not _b1.isNull() and (
+                    getattr(self, '_main_is_composite', False)
+                    or _b1.cacheKey() == getattr(self, '_image1_merged_key', None)))
+                for _i in self._layer_ids():
                     try:
                         if hasattr(self, f'image{_i}_position'):
-                            getattr(self, f'remove_image{_i}')()
+                            self._remove_layer(_i)
                     except Exception:
                         log_traceback()
+                if _adopted:
+                    try:
+                        self.clear_image1()
+                    except Exception:
+                        log_traceback()
+                # Image 3, Image 4 ... belong to the composition they were made for: the slots
+                # go (a reopened project brings its own back, _restore_overlay_layers)
+                for _i in [i for i in self._layer_ids() if i > 2]:
+                    try:
+                        self._drop_layer_slot(_i)
+                    except Exception:
+                        log_traceback()
+                self._image1_merged_key = None
                 self._image1_shadows_master = False
                 self._main_is_composite = False
+                # v9.9.7: images kept loaded but off the canvas need no screen copies (Place
+                # makes them again); and memory freed here goes back to the system
+                for _i in self._layer_ids():
+                    if not self._overlay_layer_placed(_i):
+                        setattr(self, f'image{_i}_adjusted_preview', None)
+                        setattr(self, f'image{_i}_adjusted_plain', None)
+                self._levels_source_cache = None
+                QTimer.singleShot(0, gba_release_memory)
+
+            def _ensure_layer_preview(self, idx):
+                """The screen copy of slot idx, made again when it was let go."""
+                if getattr(self, f'image{idx}_adjusted_preview', None) is None:
+                    try:
+                        self._update_overlay_preview(idx)
+                    except Exception:
+                        log_traceback()
 
             def remove_image1(self):
                 """UNPLACE Image 1: take it off the canvas but KEEP it loaded in the buffer.
@@ -33124,6 +38826,12 @@ if __name__ == "__main__":
                 self._layer1_user_filled = False
 
                 self.image1_adjusted_preview = None
+                # v9.9.7: its full-size copies go too (they used to stay in memory)
+                self.image1_adjusted_plain = None
+                self._layer1_source = None
+                self._layer1_built_key = None
+                self._layer1_opaque_picture = False
+                self._composite_canvas_poly = None
                 self.image1_adjustments = {}
                 self._image1_shadows_master = False
                 self._main_is_composite = False
@@ -33160,6 +38868,9 @@ if __name__ == "__main__":
                 self._layer2_user_filled = False
 
                 self.image2_adjusted_preview = None
+                self.image2_adjusted_plain = None        # v9.9.7: its full-size copies go too
+                self._layer2_source = None
+                self._layer2_built_key = None
                 self.image2_adjustments = {}
                 self._update_overlay_size_labels()
                 
@@ -33252,7 +38963,23 @@ if __name__ == "__main__":
                 customs = []
                 for m in getattr(self, 'custom_markers', []) or []:
                     mm = list(m); mm[3] = QColor(mm[3]).name(); customs.append(mm)
+                # v9.9.7: where each top label is drawn (center), for images brought in as
+                # separate images, whose top labels become custom text
+                top_text = []
+                try:
+                    for it in self._annotation_text_items(rs, fsf, kinds=('top_marker',)):
+                        r = QFontMetrics(it['font']).boundingRect(it['text'])
+                        c = it['transform'].map(QPointF(r.center()))
+                        top_text.append([c.x() / rs, c.y() / rs, it['text']])
+                except Exception:
+                    top_text = []
                 return {
+                    'top_text': top_text,
+                    'font_family': str(getattr(self, 'font_family', 'Arial')),
+                    'font_size': int(getattr(self, 'font_size', 12)),
+                    'font_color': QColor(getattr(self, 'font_color', QColor("black"))).name(),
+                    'font_bold': bool(getattr(self, 'font_bold', False)),
+                    'font_italic': bool(getattr(self, 'font_italic', False)),
                     'serial': getattr(self, '_image_load_serial', 0),
                     'offset': tuple(getattr(self, '_last_trim_offset', (0, 0))),
                     'k': k,
@@ -33356,7 +39083,7 @@ if __name__ == "__main__":
 
             def _layers_with_pending_annotations(self):
                 out = []
-                for i in (1, 2):
+                for i in self._layer_ids():
                     ann = getattr(self, f'image{i}_annotations', None)
                     if (ann and ann.get('include') and self._overlay_layer_placed(i)
                             and ann.get('serial') != getattr(self, '_image_load_serial', 0)):
@@ -33375,7 +39102,8 @@ if __name__ == "__main__":
                 if not pending:
                     return
                 saved = {}
-                for k in self._ANN_PREVIEW_ATTRS:
+                for k in self._ANN_PREVIEW_ATTRS + tuple(f'image{_n}_annotations'
+                                                         for _n in self._layer_ids() if _n > 2):
                     if hasattr(self, k):
                         v = getattr(self, k)
                         saved[k] = (v, list(v) if isinstance(v, list) else None)
@@ -33506,11 +39234,11 @@ if __name__ == "__main__":
                     lk = d.get('layer_link')
                     if isinstance(lk, dict):
                         out.add(int(lk.get('layer', 0)))
-                for i in (1, 2):
+                for i in self._layer_ids():
                     ann = getattr(self, f'image{i}_annotations', None)
                     if ann and ann.get('linked_tops'):
                         out.add(i)
-                return out & {1, 2}
+                return out & set(self._layer_ids())
 
             @staticmethod
             def _shape_link_points(sd):
@@ -33612,7 +39340,7 @@ if __name__ == "__main__":
                             return (float(cur[0]), float(cur[1]))
                     return ap(cur)
 
-                lo, hi = getattr(self, 'CUSTOM_TEXT_FONT_RANGE', (2, 400))
+                lo, hi = getattr(self, 'CUSTOM_TEXT_FONT_RANGE', (1, 500))
                 for i, m in enumerate(list(getattr(self, 'custom_markers', []) or [])):
                     lk = self._marker_layer_link(m)
                     if not lk or int(lk.get('layer', 0)) != idx:
@@ -33696,7 +39424,7 @@ if __name__ == "__main__":
                 """After an operation that moved items and images together: take the images'
                 current placement and the items' current positions as the new reference."""
                 frames = self.__dict__.setdefault('_layer_link_frames', {})
-                for idx in (1, 2):
+                for idx in self._layer_ids():
                     if only is not None and idx != only:
                         continue
                     F = self._layer_link_frame(idx)
@@ -33771,16 +39499,18 @@ if __name__ == "__main__":
                     if ann and ann.get('include_linked'):
                         ann['include'] = set()       # Place asks again which items come along
                 if reset:
-                    getattr(self, f'clear_image{idx}')()
+                    self._clear_layer(idx)
                 else:
-                    getattr(self, f'remove_image{idx}')()
+                    self._remove_layer(idx)
                 if has_items:
                     self.save_state()
                 self.update_live_view()
 
-            def _materialize_layer_annotations(self, idx):
+            def _materialize_layer_annotations(self, idx, mapping=None):
                 """Add the items the user chose to bring with image `idx` as ordinary,
-                editable items linked to the image (see above). Returns how many."""
+                editable items linked to the image (see above). Returns how many.
+                mapping: (mp, scale, rotation) from the snapshot's pixels to the canvas, for an
+                image placed by another route (Multi-Image Overlay), see _bring_file_markers."""
                 ann = getattr(self, f'image{idx}_annotations', None)
                 if not ann or not self._overlay_layer_placed(idx):
                     return 0
@@ -33797,7 +39527,7 @@ if __name__ == "__main__":
                     # Left / right MW labels become text markers at exactly the place they are
                     # drawn (a placed image has its own ladder; joining it to this image's
                     # single left / right set would stop it following the image).
-                    n += self._import_overlay_annotations(idx, lr_as_custom=True)
+                    n += self._import_overlay_annotations(idx, lr_as_custom=True, mapping=mapping)
                 except Exception:
                     log_traceback()
                 for i in range(nm0, len(self.custom_markers)):
@@ -33918,7 +39648,7 @@ if __name__ == "__main__":
                     xs = [p[0] for p in pts]; ys = [p[1] for p in pts]
                     b = (min(xs), min(ys), max(xs), max(ys))
                     ((linked if (sd.get('_layer_link') or {}).get('layer') == idx else other)).append(b)
-                for i in (1, 2):
+                for i in self._layer_ids():
                     poly = self._layer_polygon_image(i)
                     if poly is not None:
                         r = poly.boundingRect()
@@ -33966,7 +39696,7 @@ if __name__ == "__main__":
                 except Exception:
                     log_traceback()
 
-            def _import_overlay_annotations(self, idx, lr_as_custom=False):
+            def _import_overlay_annotations(self, idx, lr_as_custom=False, mapping=None):
                 """Rasterize: bring slot `idx`'s snapshotted annotations onto the canvas as
                 editable items, mapped through the layer's final position, scale and rotation.
                 Font sizes and line widths are rescaled so they keep their size relative to the
@@ -34000,6 +39730,8 @@ if __name__ == "__main__":
                     u, v = self._layer_map_src_point(idx, float(x) - ox, float(y) - oy, _g)
                     q = tf.map(QPointF(rect.x() + u * sc, rect.y() + v * sc))
                     return q.x(), q.y()
+                if mapping is not None:
+                    mp, sc, rot = mapping[0], float(mapping[1]), float(mapping[2])
 
                 img = self.image if (self.image and not self.image.isNull()) else self.image_master
                 rs = float(self.EXPORT_RENDER_SCALE)
@@ -34063,6 +39795,28 @@ if __name__ == "__main__":
                         continue
                 tops = ann.get('top_markers', []) if 'top' in inc else []
                 self._last_import_skipped_tops = 0
+                if tops and mapping is not None:
+                    # v9.9.7: several images brought in together (_bring_file_markers): every
+                    # top label becomes custom text over its lane, in that image's own font
+                    # and size, so each image keeps its own labels (no shared top row)
+                    try:
+                        _col = QColor(ann.get('font_color', getattr(self, 'font_color', QColor("black"))))
+                        _fam = str(ann.get('font_family', getattr(self, 'font_family', 'Arial')))
+                        _fs = int(round(max(lo, min(hi, float(ann.get('font_size', getattr(self, 'font_size', 12))) * size_f))))
+                        _b, _i = bool(ann.get('font_bold', False)), bool(ann.get('font_italic', False))
+                    except Exception:
+                        _col, _fam, _fs, _b, _i = QColor("black"), "Arial", 12, False, False
+                    placed = ([(float(c[0]), float(c[1]), str(c[2])) for c in ann['top_text']]
+                              if len(ann.get('top_text') or []) == len(tops) else
+                              [(float(x), float(ann.get('top_shift', 0.0)), str(t)) for x, t in tops])
+                    for x, y, t in placed:
+                        try:
+                            nx, ny = mp(x, y)
+                            self.custom_markers.append([nx, ny, t, QColor(_col), _fam, _fs, _b, _i])
+                            n += 1
+                        except Exception:
+                            continue
+                    tops = []
                 if tops and getattr(self, 'top_markers', []):
                     # Top labels share ONE row: a panel whose row is somewhere else (e.g. stacked
                     # below) cannot join it (custom markers cannot be rotated, so its labels
@@ -34273,6 +40027,7 @@ if __name__ == "__main__":
                     # opening another image never swaps it for that project's saved layer.
                     self._layer_sync_source(1)
                     self._layer1_user_filled = True
+                    self._layer1_copied_for_place = True
                     # Image 1 is now a duplicate of the master, so the master must not be
                     # painted underneath it as well (see _overlay_base_layer_active).
                     self._image1_shadows_master = True
@@ -34307,6 +40062,7 @@ if __name__ == "__main__":
                     self.image2_annotations = self._snapshot_annotations_for_overlay()
                     self._layer_sync_source(2)            # v9.9.3, see save_image1
                     self._layer2_user_filled = True
+                    self._layer2_copied_for_place = True
                     # v9.9.1: a COPY must be placed exactly as it looks. Image 2 is drawn at
                     # its Mixing % x the Global Mixing % (50% by default, meant for blending a
                     # loaded fluorescence / blot overlay), so a copied panel came out half
@@ -34432,6 +40188,7 @@ if __name__ == "__main__":
                     if not self._ask_overlay_annotation_choice(1):
                         return
                     self.image1_position = (self.image1_left_slider.value(), self.image1_top_slider.value())
+                    self._ensure_layer_preview(1)
                     self._update_overlay_size_labels()
                     if self._materialize_layer_annotations(1):
                         self.save_state()
@@ -34445,6 +40202,7 @@ if __name__ == "__main__":
                     if not self._ask_overlay_annotation_choice(2):
                         return
                     self.image2_position = (self.image2_left_slider.value(), self.image2_top_slider.value())
+                    self._ensure_layer_preview(2)
                     self._update_overlay_size_labels()
                     if self._materialize_layer_annotations(2):
                         self.save_state()
@@ -34526,6 +40284,7 @@ if __name__ == "__main__":
                 """ Rasterizes placed overlays onto a new canvas, baking in their individual adjustments.
                 quiet: report in the status bar instead of a message box (used when adding an
                 image to a figure that already holds two). """
+                QTimer.singleShot(0, gba_release_memory)   # v9.9.7: the layers' copies once merged
                 has_img1 = hasattr(self, 'image1_original') and self.image1_original and not self.image1_original.isNull() and hasattr(self, 'image1_position')
                 has_img2 = hasattr(self, 'image2_original') and self.image2_original and not self.image2_original.isNull() and hasattr(self, 'image2_position')
                 
@@ -34537,11 +40296,15 @@ if __name__ == "__main__":
                 elif hasattr(self, 'interactive_overlay_button'):
                     self.interactive_overlay_button.setChecked(False)
 
-                if not (has_img1 or has_img2):
+                _placed_ids = [i for i in self._layer_ids() if self._overlay_layer_placed(i)]
+                if not _placed_ids:
                     QMessageBox.information(self, "Info", "No overlays are currently placed to rasterize.")
                     return
 
                 self.save_state()
+                # Image 1 is the open image itself (Main = both): after merging, its buffer is
+                # only a copy of what the image now contains (kept for Undo)
+                _was_composite = bool(getattr(self, '_main_is_composite', False))
                 # Everything from here on is part of THIS one operation: no nested snapshots,
                 # so a single undo returns to the composition exactly as it was placed.
                 self._suppress_state_save = True
@@ -34557,8 +40320,8 @@ if __name__ == "__main__":
                 
                 # --- 5. Update App State ---
                 self.image_master = final_canvas.copy()
-                self.image_before_contrast = self.image_master.copy()
-                self.image_contrasted = self.image_master.copy()
+                self.image_before_contrast = QImage(self.image_master)
+                self.image_contrasted = QImage(self.image_master)
                 self.image_before_padding = self.image_master.copy()
                 self.image_padded = False
                 self.is_modified = True
@@ -34601,8 +40364,8 @@ if __name__ == "__main__":
                 # as editable items (mapped through the layer's final placement) -- they are
                 # never burned into the pixels.
                 _imported = 0
-                for _idx, _placed in ((1, has_img1), (2, has_img2)):
-                    if _placed:
+                for _idx in self._layer_ids():
+                    if _idx in _placed_ids:
                         try:
                             _imported += self._import_overlay_annotations(_idx)
                         except Exception:
@@ -34611,12 +40374,18 @@ if __name__ == "__main__":
                         self._layer_unlink_items(_idx)   # v9.9.5.1: they now belong to the image
                     except Exception:
                         log_traceback()
-                self.remove_image1(); self.remove_image2()
+                for _idx in self._layer_ids():
+                    self._remove_layer(_idx)
                 self.clear_overlay_region()
                 # The master now CONTAINS Image 1's pixels, so Image 1 is no longer a
                 # duplicate of it and must not suppress it if it is placed again.
                 self._image1_shadows_master = False
                 self._main_is_composite = False
+                # ... and the next added image may make the (merged) open image Image 1
+                # again (_adopt_main_as_image1); a picture copied to Image 1 later is kept
+                _b1 = getattr(self, 'image1_original', None)
+                self._image1_merged_key = (_b1.cacheKey() if _was_composite and _b1 is not None
+                                           and not _b1.isNull() else None)
                 # Leave a slot's adjustment context selectable while it still holds an image;
                 # disabling it would strand a retained layer with no way to adjust it.
                 _img1_kept = bool(getattr(self, 'image1_original', None)
@@ -34628,7 +40397,7 @@ if __name__ == "__main__":
                 self.adjustment_context_combo.setCurrentText("Main Image")
                 # The layers are now part of the image: start every retained slot from neutral
                 # settings too (keeping its polarity), so placing it again is not re-adjusted.
-                for _i in (1, 2):
+                for _i in self._layer_ids():
                     _src = getattr(self, f'image{_i}_original', None)
                     if _src is not None and not _src.isNull():
                         _prev = getattr(self, f'image{_i}_adjustments', None) or {}
@@ -34662,12 +40431,12 @@ if __name__ == "__main__":
                            self, '_last_import_skipped_tops', 0) else ""))
 
             def _update_overlay_position_from_sliders(self):
-                if hasattr(self, 'image1_position'):
-                    self.image1_position = (self.image1_left_slider.value(), self.image1_top_slider.value())
-                
-                if hasattr(self, 'image2_position'):
-                    self.image2_position = (self.image2_left_slider.value(), self.image2_top_slider.value())
-                
+                for _i in self._layer_ids():
+                    if hasattr(self, f'image{_i}_position'):
+                        _xs = getattr(self, f'image{_i}_left_slider', None)
+                        _ys = getattr(self, f'image{_i}_top_slider', None)
+                        if _xs is not None and _ys is not None:
+                            setattr(self, f'image{_i}_position', (_xs.value(), _ys.value()))
                 self.update_live_view()
             
             def toggle_interactive_overlay_mode(self, checked):
@@ -35042,14 +40811,12 @@ if __name__ == "__main__":
                 # If not resizing, check for a click on ANY overlay body to select/move
                 # Hit-test the VISIBLE part of each layer, so a layer's invisible transparent
                 # margin can't steal clicks meant for the layer underneath.
-                rect2_ls = self._get_overlay_rect_in_label_space(2, content=True)
-                rect1_ls = self._get_overlay_rect_in_label_space(1, content=True)
-                
                 new_selection = 0
-                if rect2_ls and rect2_ls.contains(clicked_point_ls):
-                    new_selection = 2
-                elif rect1_ls and rect1_ls.contains(clicked_point_ls):
-                    new_selection = 1
+                for _li in reversed(self._layer_ids()):        # topmost image first
+                    _r = self._get_overlay_rect_in_label_space(_li, content=True)
+                    if _r and _r.contains(clicked_point_ls):
+                        new_selection = _li
+                        break
                 
                 self.selected_overlay_index = new_selection
                 
@@ -35432,6 +41199,26 @@ if __name__ == "__main__":
                 
                 self.cm_mono_checkbox = QCheckBox("Monochrome")
                 cm_layout.addWidget(self.cm_mono_checkbox, 3, 1)
+                # v9.9.7: display color of the image the sliders edit (Adjustment Target)
+                import gba_overlay as _GO
+                self.cm_color_combo = QComboBox()
+                _GO.fill_color_combo(self.cm_color_combo)
+                self.cm_color_combo.setCurrentIndex(max(0, self.cm_color_combo.findData('original')))
+                self.cm_color_combo.setToolTip(
+                    "Show the image (the Adjustment Target: Main Image, Overlay 1 or Overlay 2) in a\n"
+                    "stain color (Coomassie Blue, silver stain, Ponceau S ...: colored bands on white)\n"
+                    "or a fluorescence channel color (Cy5, Cy3, Alexa Fluor, DAPI ...: colored light on black;\n"
+                    "a gel with dark bands is then shown inverted, bright bands on black).\n"
+                    "Works on grayscale and color images; dark or light bands are recognized.\n"
+                    "Two overlapping images in fluorescence colors add up (red + green = yellow);\n"
+                    "a stain color over a light image darkens it.\n"
+                    "Display only: densitometry and every measurement use the recorded pixel values.")
+                self.cm_color_combo.currentIndexChanged.connect(lambda _i: self._commit_adjustments())
+                self.cm_color_combo.activated.connect(
+                    lambda _i: (_GO.channel_kind(self.cm_color_combo.currentData()) == "fluor"
+                                and self.statusBar().showMessage(_GO.FLUOR_NOTE, 9000)))
+                cm_layout.addWidget(QLabel("Color:"), 4, 0)
+                cm_layout.addWidget(self.cm_color_combo, 4, 1, 1, 2)
                 right_column_layout.addWidget(cm_group)
 
                 # Unsharp Mask
@@ -35539,7 +41326,7 @@ if __name__ == "__main__":
                     return
                 self.save_state()
                 if self._composite_mode():
-                    for _i in (1, 2):           # v9.9.5: every image of the composite
+                    for _i in self._layer_ids():           # v9.9.5: every image of the composite
                         if self._overlay_layer_placed(_i):
                             self._layer_gray_or_8bit(_i, '8bit')
 
@@ -35578,8 +41365,8 @@ if __name__ == "__main__":
                 if new_image and not new_image.isNull():
                     # Apply permanent transformation
                     self.image_master = new_image.copy()
-                    self.image_before_contrast = self.image_master.copy()
-                    self.image_contrasted = self.image_master.copy()
+                    self.image_before_contrast = QImage(self.image_master)
+                    self.image_contrasted = QImage(self.image_master)
                     self.image_before_padding = None
                     self.image_padded = False
                     self.is_modified = True
@@ -35634,12 +41421,44 @@ if __name__ == "__main__":
                     'clahe': {'clip_limit': 1.0, 'tile_size': 2}
                 }
 
+            def _channel_mixer_from_ui(self):
+                """Channel Mixer settings from the controls. 'color' is stored only when one is
+                chosen, so settings without a color stay equal to the defaults."""
+                d = {'r': self.cm_red_slider.value(), 'g': self.cm_green_slider.value(),
+                     'b': self.cm_blue_slider.value(), 'mono': self.cm_mono_checkbox.isChecked()}
+                cc = getattr(self, 'cm_color_combo', None)
+                key = cc.currentData() if cc is not None else None
+                if key and key != 'original':
+                    d['color'] = key
+                    # v9.9.7: the band polarity and brightness an image brought from
+                    # Multi-Image Overlay stay with it while its color is kept
+                    try:
+                        old = self._target_channel_mixer_settings()
+                    except Exception:
+                        old = {}
+                    if old.get('color') == key:
+                        for k_ in ('bands', 'color_gain'):
+                            if old.get(k_) is not None:
+                                d[k_] = old[k_]
+                return d
+
+            def _target_channel_mixer_settings(self):
+                """The stored Channel Mixer settings of the current Adjustment Target."""
+                ctx = getattr(self, 'adjustment_context', "Main Image")
+                if ctx == "Main Image":
+                    return dict(getattr(self, 'channel_mixer_data', None) or {})
+                i = self._context_layer_idx(ctx)
+                if ctx == "Overlay 1 (Base)":
+                    i = 1
+                adj = getattr(self, f'image{i}_adjustments', None) if i else None
+                return dict((adj or {}).get('channel_mixer') or {})
+
             def _save_current_ui_adjustments(self):
                 """Saves the current state of the UI sliders into the appropriate settings dictionary."""
                 target_dict = None
                 if self.adjustment_context == "Main Image":
                     # For main image, we save to the top-level attributes
-                    self.channel_mixer_data = {'r': self.cm_red_slider.value(), 'g': self.cm_green_slider.value(), 'b': self.cm_blue_slider.value(), 'mono': self.cm_mono_checkbox.isChecked()}
+                    self.channel_mixer_data = self._channel_mixer_from_ui()
                     self.unsharp_mask_data = {'amount': self.usm_amount_slider.value(), 'radius': self.usm_radius_slider.value() / 10.0, 'threshold': self.usm_threshold_slider.value()}
                     self.clahe_data = {'clip_limit': self.clahe_clip_slider.value() / 10.0, 'tile_size': self.clahe_tile_slider.value()}
                     # SAVE LEVELS for Main Image
@@ -35651,12 +41470,12 @@ if __name__ == "__main__":
                     return
                 elif self.adjustment_context == "Overlay 1 (Base)":
                     target_dict = self.image1_adjustments
-                elif self.adjustment_context == "Overlay 2 (Overlay)":
-                    target_dict = self.image2_adjustments
+                elif self._context_layer_idx(self.adjustment_context) >= 2:
+                    target_dict = getattr(self, f'image{self._context_layer_idx(self.adjustment_context)}_adjustments', None)
 
                 if target_dict:
                     target_dict['levels_gamma'] = {'black_point': self.black_point_slider.value(), 'white_point': self.white_point_slider.value(), 'gamma': self.gamma_slider.value()}
-                    target_dict['channel_mixer'] = {'r': self.cm_red_slider.value(), 'g': self.cm_green_slider.value(), 'b': self.cm_blue_slider.value(), 'mono': self.cm_mono_checkbox.isChecked()}
+                    target_dict['channel_mixer'] = self._channel_mixer_from_ui()
                     target_dict['unsharp_mask'] = {'amount': self.usm_amount_slider.value(), 'radius': self.usm_radius_slider.value() / 10.0, 'threshold': self.usm_threshold_slider.value()}
                     target_dict['clahe'] = {'clip_limit': self.clahe_clip_slider.value() / 10.0, 'tile_size': self.clahe_tile_slider.value()}
 
@@ -35681,8 +41500,9 @@ if __name__ == "__main__":
                     settings['clahe'] = self.clahe_data
                 elif context == "Overlay 1 (Base)" and self.image1_adjustments:
                     settings = self.image1_adjustments
-                elif context == "Overlay 2 (Overlay)" and self.image2_adjustments:
-                    settings = self.image2_adjustments
+                elif (self._context_layer_idx(context) >= 2
+                      and getattr(self, f'image{self._context_layer_idx(context)}_adjustments', None)):
+                    settings = getattr(self, f'image{self._context_layer_idx(context)}_adjustments')
                 else: # Fallback to defaults if dictionary is missing
                     settings = self._get_default_adjustments()
 
@@ -35702,6 +41522,11 @@ if __name__ == "__main__":
                 self.cm_green_slider.setValue(cm_settings.get('g', 100))
                 self.cm_blue_slider.setValue(cm_settings.get('b', 100))
                 self.cm_mono_checkbox.setChecked(cm_settings.get('mono', False))
+                _cc = getattr(self, 'cm_color_combo', None)
+                if _cc is not None:
+                    _cc.blockSignals(True)
+                    _cc.setCurrentIndex(max(0, _cc.findData(cm_settings.get('color') or 'original')))
+                    _cc.blockSignals(False)
 
                 # Update Unsharp Mask
                 usm_settings = settings.get('unsharp_mask', self._get_default_adjustments()['unsharp_mask'])
@@ -35771,9 +41596,9 @@ if __name__ == "__main__":
             def _on_adjustment_context_changed(self, new_context):
                 # 1. Save UI state from the old context before switching
                 self._save_current_ui_adjustments()
-                if new_context in ("Overlay 1 (Base)", "Overlay 2 (Overlay)"):
+                if self._context_layer_idx(new_context):
                     self._prewarm_clahe_async(getattr(
-                        self, 'image1_original' if new_context.startswith("Overlay 1") else 'image2_original', None))
+                        self, f'image{self._context_layer_idx(new_context)}_original', None))
 
                 # 2. Update the internal context tracker
                 self.adjustment_context = new_context
@@ -35783,7 +41608,7 @@ if __name__ == "__main__":
                     log_traceback()
 
                 # 3. Set the flag that tells the rendering engine if we are in an isolated editor view
-                if new_context in ["Overlay 1 (Base)", "Overlay 2 (Overlay)"]:
+                if self._context_layer_idx(new_context):
                     self.is_in_dedicated_edit_mode = True
                 else: # "Main Image"
                     self.is_in_dedicated_edit_mode = False
@@ -35811,12 +41636,53 @@ if __name__ == "__main__":
 
 
 
+            # ---- v9.9.7: display colors (Image and Contrast > Channel Mixer > Color) ------------
+            # A color belongs to an image's adjustments (channel_mixer['color']): Main Image,
+            # Overlay 1 or Overlay 2, so it works for Image 1 and Image 2 alike. Display only:
+            # the colored picture is what is shown, saved, copied and exported; measurement
+            # always reads uncolored pixels.
+
+            def _layer_display_color(self, idx):
+                """Display color key of Image `idx` ('original' = none)."""
+                adj = getattr(self, f'image{idx}_adjustments', None) or {}
+                return ((adj.get('channel_mixer') or {}).get('color')) or 'original'
+
+            def _main_display_color(self):
+                return (getattr(self, 'channel_mixer_data', None) or {}).get('color') or 'original'
+
+            def _layer_composition_mode(self, idx):
+                """How Image `idx` combines with what is under it, from the display colors
+                (no separate control): a fluorescence color over another fluorescence color
+                adds its light (Screen, as in a multichannel merge); a stain color over an
+                uncolored or stained image darkens it (Multiply, a blot over its gel);
+                everything else covers at its Mixing %. The bottom layer is always plain."""
+                import gba_overlay as _GO
+                if idx == 1 and self._overlay_base_layer_active():
+                    return QPainter.CompositionMode_SourceOver
+                kind = _GO.channel_kind(self._layer_display_color(idx))
+                if kind is None:
+                    return QPainter.CompositionMode_SourceOver
+                _below = self._layer_below(idx) if idx >= 2 else 0
+                if _below:
+                    under = _GO.channel_kind(self._layer_display_color(_below))
+                else:
+                    under = _GO.channel_kind(self._main_display_color())
+                if self._composite_mode():
+                    mk = _GO.channel_kind(self._main_display_color())
+                    if mk is not None:
+                        kind = under = mk       # Main Image's color is on both images
+                if kind == 'fluor' and under == 'fluor':
+                    return QPainter.CompositionMode_Screen
+                if kind == 'stain' and under in (None, 'stain'):
+                    return QPainter.CompositionMode_Multiply
+                return QPainter.CompositionMode_SourceOver
+
             def _update_overlay_preview(self, overlay_index):
                 """
                 Recalculates the adjusted 8-bit preview for a specific overlay and caches it.
                 This is the performance-intensive operation that is now called only when needed.
                 """
-                if overlay_index not in [1, 2]:
+                if overlay_index not in self._layer_ids():
                     return
 
                 source_image = getattr(self, f'image{overlay_index}_original', None)
@@ -35824,17 +41690,26 @@ if __name__ == "__main__":
 
                 if source_image and not source_image.isNull() and adjustments:
                     # Perform the full adjustment pipeline on the high-fidelity original
-                    adjusted_image = self._apply_all_adjustments_to_image(source_image, adjustments)
-                    if self._composite_mode() and adjusted_image is not None and not adjusted_image.isNull():
+                    # v9.9.7: the display color (Channel Mixer > Color) of this image, and of
+                    # the Main Image when it is the composite, is applied last; an uncolored
+                    # copy is kept for analysis of the displayed image.
+                    ms = None
+                    plain = self._apply_all_adjustments_to_image(source_image, adjustments, color=False)
+                    if self._composite_mode() and plain is not None and not plain.isNull():
                         # v9.9.5: Main Image settings act on the composite, i.e. over each image
-                        ms = self._composite_main_settings_for(adjusted_image)
+                        ms = self._composite_main_settings_for(plain)
                         if ms is not None:
-                            adjusted_image = self._apply_all_adjustments_to_image(adjusted_image, ms)
-                    # Store the 8-bit result in the preview cache attribute
+                            plain = self._apply_all_adjustments_to_image(plain, ms, color=False)
+                    key = self._layer_display_color(overlay_index)
+                    if self._composite_mode() and self._main_display_color() != 'original':
+                        key = self._main_display_color()     # Main Image = both images
+                    adjusted_image = plain if key == 'original' else self._pseudo_color_qimage(plain, key)
                     setattr(self, f'image{overlay_index}_adjusted_preview', adjusted_image)
+                    setattr(self, f'image{overlay_index}_adjusted_plain', plain)
                 else:
                     # If the overlay doesn't exist, clear its cache
                     setattr(self, f'image{overlay_index}_adjusted_preview', None)
+                    setattr(self, f'image{overlay_index}_adjusted_plain', None)
 
             def _schedule_adjustment_preview(self):
                 """Request a preview re-render of the current adjustment settings, at most as
@@ -35924,18 +41799,60 @@ if __name__ == "__main__":
 
                 # Then refresh whichever overlay preview the sliders are currently editing.
                 if self.adjustment_context == "Main Image" and self._composite_mode():
-                    for _i in (1, 2):           # the main settings act over every image
+                    for _i in self._layer_ids():           # the main settings act over every image
                         if self._overlay_layer_placed(_i):
                             self._update_overlay_preview(_i)
                 elif self.adjustment_context == "Overlay 1 (Base)":
                     self._update_overlay_preview(1)
-                elif self.adjustment_context == "Overlay 2 (Overlay)":
-                    self._update_overlay_preview(2)
+                elif self._context_layer_idx(self.adjustment_context) >= 2:
+                    self._update_overlay_preview(self._context_layer_idx(self.adjustment_context))
 
                 self.update_live_view()
                 self._update_levels_histogram()
 
-            def _apply_all_adjustments_to_image(self, source_image, settings_dict):
+            def _apply_all_adjustments_to_image(self, source_image, settings_dict, color=True):
+                """The adjustment pipeline (_apply_all_adjustments_to_image_core), then, when
+                `color` and the settings carry one (channel_mixer['color'], v9.9.7), the display
+                color: a stain (Coomassie, silver ...) or a fluorescence channel (Cy5 ...).
+                The color is display only: analysis paths pass color=False or never get here."""
+                out = self._apply_all_adjustments_to_image_core(source_image, settings_dict)
+                if not color:
+                    return out
+                cm = (settings_dict or {}).get('channel_mixer') or {}
+                key = cm.get('color') or 'original'
+                if key == 'original' or out is None or out.isNull():
+                    return out
+                return self._pseudo_color_qimage(out, key, bands=cm.get('bands'),
+                                                 gain=float(cm.get('color_gain', 1.0) or 1.0))
+
+            def _pseudo_color_qimage(self, qimg, key, bands=None, gain=1.0):
+                """qimg shown in display color `key` (gba_overlay.pseudo_color_array, the rule
+                Multi-Image Overlay uses). bands: 'light' / 'dark' (the bands in the picture
+                as shown), None = decide from the picture; gain brightens the bands. 8-bit,
+                alpha kept."""
+                try:
+                    import gba_overlay as _GO
+                    w, h = qimg.width(), qimg.height()
+                    if self._qimage_is_16bit(qimg):
+                        q = qimg.convertToFormat(QImage.Format_RGBA64)
+                        arr = np.frombuffer(q.constBits(), dtype=np.uint16, count=q.bytesPerLine() * h // 2)
+                        arr = arr.reshape(h, q.bytesPerLine() // 2)[:, :w * 4].reshape(h, w, 4)
+                    else:            # 8-bit: read as it is (widening to 16 bits only cost time)
+                        q = qimg.convertToFormat(QImage.Format_RGBA8888)
+                        arr = np.frombuffer(q.constBits(), dtype=np.uint8, count=q.bytesPerLine() * h)
+                        arr = arr.reshape(h, q.bytesPerLine())[:, :w * 4].reshape(h, w, 4)
+                    res = _GO.pseudo_color_array(arr, key,
+                                                 light_bands={'light': True, 'dark': False}.get(bands),
+                                                 gain=gain)
+                    if res is None:
+                        return qimg
+                    res = np.ascontiguousarray(res)
+                    return QImage(res.data, w, h, w * 4, QImage.Format_RGBA8888).copy().convertToFormat(QImage.Format_ARGB32)
+                except Exception:
+                    log_traceback()
+                    return qimg
+
+            def _apply_all_adjustments_to_image_core(self, source_image, settings_dict):
                 """
                 GPU-Accelerated image adjustment pipeline.
                 FIXED: Correctly handles BGR (8-bit) vs RGB (16-bit) channel order.
@@ -36429,8 +42346,8 @@ if __name__ == "__main__":
 
                 if self.adjustment_context == "Main Image":
                     # For the main image, we reset the top-level attributes
-                    self.image_before_contrast = self.image_master.copy() if self.image_master else None
-                    self.image_contrasted = self.image_master.copy() if self.image_master else None
+                    self.image_before_contrast = QImage(self.image_master) if self.image_master else None
+                    self.image_contrasted = QImage(self.image_master) if self.image_master else None
                     
                     self.channel_mixer_data = default_settings['channel_mixer'].copy()
                     self.unsharp_mask_data = default_settings['unsharp_mask'].copy()
@@ -36451,11 +42368,11 @@ if __name__ == "__main__":
                     self.unsharp_mask_data = default_settings['unsharp_mask'].copy()
                     self.clahe_data = default_settings['clahe'].copy()
                     
-                elif self.adjustment_context in ("Overlay 1 (Base)", "Overlay 2 (Overlay)"):
+                elif self._context_layer_idx(self.adjustment_context):
                     # Defaults sized to THIS overlay's bit depth, and the slider range
                     # re-derived to match, so a reset can't blow a 16-bit overlay out to
                     # white via an 8-bit (255) white point.
-                    idx = 1 if self.adjustment_context == "Overlay 1 (Base)" else 2
+                    idx = self._context_layer_idx(self.adjustment_context)
                     src = getattr(self, f'image{idx}_original', None)
                     prev = getattr(self, f'image{idx}_adjustments', None) or {}
                     fresh = self._get_default_adjustments(for_image=src)
@@ -36488,8 +42405,8 @@ if __name__ == "__main__":
                         self.main_levels_gamma = _lg
                     elif self.adjustment_context == "Overlay 1 (Base)" and isinstance(getattr(self, 'image1_adjustments', None), dict):
                         self.image1_adjustments['levels_gamma'] = _lg
-                    elif self.adjustment_context == "Overlay 2 (Overlay)" and isinstance(getattr(self, 'image2_adjustments', None), dict):
-                        self.image2_adjustments['levels_gamma'] = _lg
+                    elif self._context_layer_idx(self.adjustment_context) >= 2 and isinstance(getattr(self, f'image{self._context_layer_idx(self.adjustment_context)}_adjustments', None), dict):
+                        getattr(self, f'image{self._context_layer_idx(self.adjustment_context)}_adjustments')['levels_gamma'] = _lg
 
                 # Apply the reset adjustments to generate the new view
                 if not self._is_restoring_state:
@@ -36863,7 +42780,34 @@ if __name__ == "__main__":
                     log_traceback()
                     return None
 
-            def optimize_levels(self):
+            def _optimize_layer_levels(self, idx):
+                """Optimize Levels of placed Image `idx` on its own (its Black / White point at
+                the feet of its histogram after its own Invert; gamma kept). True if changed."""
+                src = getattr(self, f'image{idx}_original', None)
+                if src is None or src.isNull():
+                    return False
+                adj = getattr(self, f'image{idx}_adjustments', None)
+                if not isinstance(adj, dict):
+                    adj = {}; setattr(self, f'image{idx}_adjustments', adj)
+                a = self.qimage_to_numpy(src)
+                if a is None:
+                    return False
+                feet = self._levels_feet_from_array(a, bool(adj.get('is_inverted', False)))
+                if feet is None:
+                    return False
+                mx = int(self._level_max_for_image(src))
+                bp = int(np.clip(round(feet[0]), 0, mx - 1)); wp = int(np.clip(round(feet[1]), bp + 1, mx))
+                lg = dict(adj.get('levels_gamma') or {})
+                if lg.get('black_point') == bp and lg.get('white_point') == wp:
+                    return False
+                lg['black_point'], lg['white_point'] = bp, wp
+                lg.setdefault('gamma', 100)
+                adj['levels_gamma'] = lg
+                setattr(self, f'_layer{idx}_built_key', None)
+                self._update_overlay_preview(idx)
+                return True
+
+            def optimize_levels(self, save_history=True):
                 """Auto-set the Black/White points to the histogram's feet (troughs) so the used
                 tonal range fills the full scale — one-click 'auto levels'.
 
@@ -36879,21 +42823,32 @@ if __name__ == "__main__":
                     if self.adjustment_context == "Overlay 1 (Base)":
                         source = getattr(self, 'image1_original', None)
                         inv = bool(self.image1_adjustments.get('is_inverted', False))
-                    elif self.adjustment_context == "Overlay 2 (Overlay)":
-                        source = getattr(self, 'image2_original', None)
-                        inv = bool(self.image2_adjustments.get('is_inverted', False))
+                    elif self._context_layer_idx(self.adjustment_context) >= 2:
+                        _ci = self._context_layer_idx(self.adjustment_context)
+                        source = getattr(self, f'image{_ci}_original', None)
+                        inv = bool((getattr(self, f'image{_ci}_adjustments', None) or {}).get('is_inverted', False))
                     else:
+                        if self._composite_mode():
+                            # v9.9.7: Main Image = all the images: each image is optimized on its
+                            # own first, then the combination
+                            for _li in self._layer_ids():
+                                if self._overlay_layer_placed(_li):
+                                    try:
+                                        self._optimize_layer_levels(_li)
+                                    except Exception:
+                                        log_traceback()
+                            self._overlay_content_cache = {}
                         source = (self._composite_levels_source() if self._composite_mode()
                                   else self.image_master)
                         inv = bool(getattr(self, 'main_image_is_inverted', False))
                     if source is None or source.isNull():
-                        return
+                        return False
                     np_img = self.qimage_to_numpy(source)
                     if np_img is None:
-                        return
+                        return False
                     feet = self._levels_feet_from_array(np_img, inv)
                     if feet is None:
-                        return
+                        return False
                     lo, hi = feet
 
                     s_max = int(self.black_point_slider.maximum())
@@ -36905,9 +42860,12 @@ if __name__ == "__main__":
                         sl.blockSignals(True); sl.setValue(val); sl.blockSignals(False)
                         lbl.setText(str(val))
                     # Apply and refresh the histogram markers.
-                    self.apply_all_adjustments(save_history=True)
+                    self.apply_all_adjustments(save_history=save_history)
+                    self._update_levels_histogram()
+                    return True
                 except Exception:
                     log_traceback()
+                return False
 
             def update_image_levels_and_gamma(self):
                 """Applies levels and gamma adjustments based on current slider values."""
@@ -36915,16 +42873,16 @@ if __name__ == "__main__":
                     return
                 if not hasattr(self, 'image_contrasted') or not self.image_contrasted or self.image_contrasted.isNull():
                      if self.image_before_contrast and not self.image_before_contrast.isNull():
-                         self.image_contrasted = self.image_before_contrast.copy()
+                         self.image_contrasted = QImage(self.image_before_contrast)
                      elif self.image_master and not self.image_master.isNull():
-                         self.image_contrasted = self.image_master.copy()
+                         self.image_contrasted = QImage(self.image_master)
                      else: # Should not happen if self.image is valid
-                          self.image_contrasted = self.image.copy()
+                          self.image_contrasted = QImage(self.image)
 
 
                 if self.contrast_applied == False: # Ensure base image for contrast is set
-                    self.image_before_contrast = self.image.copy() # self.image is the one before any adjustments
-                    self.image_contrasted = self.image_before_contrast.copy()
+                    self.image_before_contrast = QImage(self.image) # self.image is the one before any adjustments
+                    self.image_contrasted = QImage(self.image_before_contrast)
                     self.contrast_applied = True
 
                 try:
@@ -36975,8 +42933,8 @@ if __name__ == "__main__":
                     target_img = self.image_master
                 elif self.adjustment_context == "Overlay 1 (Base)":
                     target_img = getattr(self, 'image1_original', None)
-                elif self.adjustment_context == "Overlay 2 (Overlay)":
-                    target_img = getattr(self, 'image2_original', None)
+                elif self._context_layer_idx(self.adjustment_context) >= 2:
+                    target_img = getattr(self, f'image{self._context_layer_idx(self.adjustment_context)}_original', None)
 
                 # 2. Check bit depth of that specific image
                 is_16bit = False
@@ -37757,7 +43715,7 @@ if __name__ == "__main__":
                     #    capped -- a panel placed beside the gel is deliberate and can be as
                     #    large as the gel itself. (Its labels were measured in step 1.)
                     lay = [0.0, 0.0, 0.0, 0.0]
-                    for _i in (1, 2):
+                    for _i in self._layer_ids():
                         try:
                             if _i == 1 and self._overlay_base_layer_active():
                                 continue            # a copy of the main image: it IS the content
@@ -37859,6 +43817,22 @@ if __name__ == "__main__":
                     pass
                 self.combo_box.currentTextChanged.connect(self.on_combobox_changed)
                 _preset_row.addWidget(self.combo_box)
+                # v9.9.7: with several images each gel has its own ladder. "For" names the
+                # image a preset (and Update Labels) applies to; the sizes of the other
+                # images are left exactly as they are. Shown only with two or more images.
+                self.preset_image_label = QLabel("For:")
+                self.preset_image_combo = QComboBox(self)
+                self.preset_image_combo.setToolTip(
+                    "The image this preset is for. Each gel keeps its own ladder: changing the "
+                    "preset (or Update Labels) relabels only the sizes of this image.\n"
+                    "Image N \u25b8 Left / Right / Middle: only the sizes on that side of the image.\n"
+                    "Selecting an image with Move/Resize picks it here too. 'All images' "
+                    "relabels the sizes of every image.")
+                self.preset_image_combo.currentIndexChanged.connect(self._on_preset_image_changed)
+                _preset_row.addWidget(self.preset_image_label)
+                _preset_row.addWidget(self.preset_image_combo)
+                self.preset_image_label.setVisible(False)
+                self.preset_image_combo.setVisible(False)
                 
                 self.rename_input = QLineEdit(self)
                 self.rename_input.setPlaceholderText("Enter new name...")
@@ -37937,13 +43911,13 @@ if __name__ == "__main__":
                 self.font_combo_box.currentFontChanged.connect(self.update_font)
                 
                 self.font_size_spinner = QSpinBox()
-                self.font_size_spinner.setRange(6, 72)
+                self.font_size_spinner.setRange(*self.STANDARD_TEXT_FONT_RANGE)
                 self.font_size_spinner.setValue(self.font_size)
                 self.font_size_spinner.setToolTip("Font size for Standard Markers.")
                 self.font_size_spinner.valueChanged.connect(self.update_font)
                 # +65 accounts for spin arrows + frame + margins cross-platform (Windows needs more than Mac)
                 _fm_sz = self.font_size_spinner.fontMetrics()
-                self.font_size_spinner.setMinimumWidth(_fm_sz.horizontalAdvance("72") + 65)
+                self.font_size_spinner.setMinimumWidth(_fm_sz.horizontalAdvance("500") + 65)
 
                 self.font_color_button = QPushButton("Color")
                 self.font_color_button.setToolTip("Click to change color for Standard Markers.")
@@ -38134,15 +44108,18 @@ if __name__ == "__main__":
                     QComboBox.AdjustToMinimumContentsLengthWithIcon)
                 self.custom_font_type_dropdown.setMinimumContentsLength(16)
                 self.custom_font_type_dropdown.currentFontChanged.connect(self.update_marker_text_font)
+                self.custom_font_type_dropdown.currentFontChanged.connect(self._on_custom_font_family_changed)
                 
                 self.custom_font_size_spinbox = QSpinBox()
-                self.custom_font_size_spinbox.setRange(1, 150)
+                self.custom_font_size_spinbox.setRange(*self.CUSTOM_TEXT_FONT_RANGE)
                 self.custom_font_size_spinbox.setValue(12)
                 self.custom_font_size_spinbox.setPrefix("Size: ")
-                self.custom_font_size_spinbox.setToolTip("Font size for Custom Markers.")
+                self.custom_font_size_spinbox.setToolTip("Font size for Custom Markers (line thickness for new shapes).\n"
+                                                         "In Move/Resize it changes the selected items (Ctrl+A / Cmd+A selects all).")
+                self.custom_font_size_spinbox.valueChanged.connect(self._on_custom_font_size_changed)
                 # Widest display is "Size: 150"; +65 for arrows/frame/margins cross-platform
                 _fm_csz = self.custom_font_size_spinbox.fontMetrics()
-                self.custom_font_size_spinbox.setMinimumWidth(_fm_csz.horizontalAdvance("Size: 150") + 65)
+                self.custom_font_size_spinbox.setMinimumWidth(_fm_csz.horizontalAdvance("Size: 500") + 65)
                 
                 self.custom_marker_color_button = QPushButton("Color")
                 self.custom_marker_color_button.setToolTip("Color for Custom Markers and Shapes.")
@@ -39233,8 +45210,8 @@ if __name__ == "__main__":
                     # baked the inversion in while main_image_is_inverted stayed True, so the next
                     # Reset / re-render inverted it a second time (a raw 16-bit gel turned negative).
                     self.image_master = self.image_master.transformed(transform)
-                    self.image_before_contrast = self.image_master.copy()
-                    self.image_contrasted = self.image_master.copy()
+                    self.image_before_contrast = QImage(self.image_master)
+                    self.image_contrasted = QImage(self.image_master)
                     self.apply_all_adjustments()
                     
                     # Placed images: v9.9.5 -- while the main image is their composite they
@@ -39270,8 +45247,8 @@ if __name__ == "__main__":
                     _w0, _h0 = float(self.image_master.width()), float(self.image_master.height())
                     # Flip the MASTER (raw pixels) and re-render -- see flip_vertical.
                     self.image_master = self.image_master.transformed(transform)
-                    self.image_before_contrast = self.image_master.copy()
-                    self.image_contrasted = self.image_master.copy()
+                    self.image_before_contrast = QImage(self.image_master)
+                    self.image_contrasted = QImage(self.image_master)
                     self.apply_all_adjustments()
                     
                     # Placed images: mirrored with the composite (see flip_vertical).
@@ -39301,7 +45278,8 @@ if __name__ == "__main__":
                     if arr is None or arr.ndim != 3:
                         return None
                     if arr.shape[2] == 4:
-                        g = cv2.cvtColor(np.ascontiguousarray(arr[..., :3]), cv2.COLOR_RGB2GRAY)
+                        g = cv2.cvtColor(np.ascontiguousarray(arr[..., :3]),
+                                         cv2.COLOR_BGR2GRAY if arr.dtype == np.uint8 else cv2.COLOR_RGB2GRAY)
                         new = self.numpy_to_qimage(np.dstack((g, g, g, arr[..., 3])))
                     else:
                         new = self.numpy_to_qimage(cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY))
@@ -39309,11 +45287,11 @@ if __name__ == "__main__":
                     if not self._qimage_is_16bit(src):
                         return None
                     adj = getattr(self, f'image{idx}_adjustments', None) or {}
-                    shown = self._apply_all_adjustments_to_image(src, adj)
+                    shown = self._apply_all_adjustments_to_image(src, adj, color=False)
                     if self._composite_mode():
                         ms = self._composite_main_settings_for(shown)
                         if ms is not None:
-                            shown = self._apply_all_adjustments_to_image(shown, ms)
+                            shown = self._apply_all_adjustments_to_image(shown, ms, color=False)
                     new = shown.convertToFormat(QImage.Format_Grayscale8 if src.format() == QImage.Format_Grayscale16
                                                 else QImage.Format_ARGB32)
                     setattr(self, f'image{idx}_adjustments', self._get_default_adjustments(for_image=new))
@@ -39366,7 +45344,7 @@ if __name__ == "__main__":
                 self.save_state()
                 if self._composite_mode():
                     # v9.9.5: the main image is the composite -- convert every image in it
-                    for _i in (1, 2):
+                    for _i in self._layer_ids():
                         if self._overlay_layer_placed(_i):
                             self._layer_gray_or_8bit(_i, 'gray')
 
@@ -39392,7 +45370,10 @@ if __name__ == "__main__":
                             alpha_part = np_img[..., 3]
                             
                             # Convert Color to Gray (Preserves uint8 or uint16 type)
-                            gray_data = cv2.cvtColor(rgb_part, cv2.COLOR_RGB2GRAY)
+                            # 8-bit: B, G, R order (ARGB32 bytes); 16-bit: R, G, B
+                            gray_data = cv2.cvtColor(np.ascontiguousarray(rgb_part),
+                                                     cv2.COLOR_BGR2GRAY if rgb_part.dtype == np.uint8
+                                                     else cv2.COLOR_RGB2GRAY)
                             
                             # Recombine: R=Gray, G=Gray, B=Gray, A=Alpha
                             # This preserves the transparency while making the image look black and white.
@@ -39420,8 +45401,8 @@ if __name__ == "__main__":
                 if converted_image and not converted_image.isNull():
                      self.image = converted_image
                      self.image_master = self.image.copy()
-                     self.image_before_contrast = self.image.copy()
-                     self.image_contrasted = self.image.copy()
+                     self.image_before_contrast = QImage(self.image)
+                     self.image_contrasted = QImage(self.image)
                      
                      if self.image_padded:
                          self.image_before_padding = None 
@@ -39456,15 +45437,69 @@ if __name__ == "__main__":
                         return
                     self.image1_adjustments['is_inverted'] = not self.image1_adjustments.get('is_inverted', False)
 
-                elif context == "Overlay 2 (Overlay)":
-                    if not hasattr(self, 'image2_original') or not self.image2_original:
-                        QMessageBox.warning(self, "Invert Error", "No image loaded in Overlay 2 buffer.")
+                elif self._context_layer_idx(context) >= 2:
+                    _ci = self._context_layer_idx(context)
+                    _src = getattr(self, f'image{_ci}_original', None)
+                    if _src is None or _src.isNull():
+                        QMessageBox.warning(self, "Invert Error", f"No image loaded in Overlay {_ci} buffer.")
                         return
-                    self.image2_adjustments['is_inverted'] = not self.image2_adjustments.get('is_inverted', False)
+                    _adj = getattr(self, f'image{_ci}_adjustments', None)
+                    if not isinstance(_adj, dict):
+                        _adj = {}; setattr(self, f'image{_ci}_adjustments', _adj)
+                    _adj['is_inverted'] = not _adj.get('is_inverted', False)
 
                 # After toggling the flag, re-run the entire adjustment pipeline.
                 # This will now apply inversion first, then all other effects.
-                self.apply_all_adjustments()
+                # v9.9.7: then Optimize Levels for the inverted image (same undo step)
+                self._optimize_after_invert()
+
+            def _queue_optimize_after_invert(self, idx):
+                """An image was inverted automatically while loading (light bands on dark):
+                Optimize Levels runs on it once the load is finished. idx 0 = the main image,
+                else Image idx."""
+                serial = getattr(self, '_image_load_serial', 0)
+
+                def run():
+                    try:
+                        if idx == 0:
+                            if getattr(self, '_image_load_serial', 0) > serial + 1:
+                                return                    # another image was opened meanwhile
+                            if self.image is None or self.image.isNull() or not self.main_image_is_inverted:
+                                return
+                            if self.adjustment_context != "Main Image" or self._composite_mode():
+                                return
+                            fresh = len(getattr(self, 'undo_stack', []) or []) <= 1
+                            self.optimize_levels(save_history=False)
+                            if fresh:
+                                # part of opening the image: the optimized view is where Undo starts
+                                self._clear_undo_history()
+                                self.save_state()
+                        else:
+                            if not self._overlay_layer_placed(idx) and getattr(self, f'image{idx}_original', None) is None:
+                                return
+                            if self._optimize_layer_levels(idx):
+                                self._overlay_content_cache = {}
+                                if self._context_layer_idx(self.adjustment_context) == idx:
+                                    self._load_adjustments_to_ui(self.adjustment_context)
+                                self._update_levels_histogram()
+                                self.update_live_view()
+                    except Exception:
+                        log_traceback()
+                if idx == 0:
+                    QTimer.singleShot(0, run)        # after the open has finished
+                else:
+                    run()                            # inside the paste / load step (one undo)
+
+            def _optimize_after_invert(self):
+                """Invert (button or automatic on load) is followed by Optimize Levels of the
+                image it acted on, so the inverted picture uses the whole range at once."""
+                ok = False
+                try:
+                    ok = bool(self.optimize_levels(save_history=False))
+                except Exception:
+                    log_traceback()
+                if not ok:
+                    self.apply_all_adjustments()
                 self._update_levels_histogram()
 
             def _is_interaction_mode_armed(self):
@@ -39472,6 +45507,7 @@ if __name__ == "__main__":
                 green 'armed' tool button is showing). Used by the app-level Esc filter so it
                 only steals Esc when there is actually a mode to exit."""
                 try:
+                    if getattr(self, '_layer_edit', None) is not None: return True
                     if getattr(self, '_active_tool_button', None) is not None: return True
                     if getattr(self, 'measurement_mode', None): return True
                     if getattr(self, 'drawing_mode', None): return True
@@ -39552,6 +45588,34 @@ if __name__ == "__main__":
                             and event.button() == Qt.LeftButton
                             and any(obj is b for b in self._rect_tool_buttons())):
                         self.add_gel_border_rectangle()
+                        return True
+                except Exception:
+                    pass
+                try:
+                    # v9.9.7: Ctrl+A / Cmd+A in Move/Resize selects every custom marker and shape
+                    # (a text box with the keyboard focus keeps its own Select All)
+                    if (event.type() in (QEvent.KeyPress, QEvent.ShortcutOverride)
+                            and event.key() == Qt.Key_A
+                            and (event.modifiers() & Qt.ControlModifier)
+                            and not (event.modifiers() & (Qt.AltModifier | Qt.ShiftModifier))
+                            and self.current_selection_mode in self._MOVE_RESIZE_MODES
+                            and QApplication.activeWindow() in (self, None)
+                            and not isinstance(QApplication.focusWidget(),
+                                               (QLineEdit, QTextEdit, QAbstractSpinBox))
+                            and not isinstance(obj, (QLineEdit, QTextEdit, QAbstractSpinBox))):
+                        if event.type() == QEvent.ShortcutOverride:
+                            event.accept()
+                            return True
+                        self._select_all_custom_items()
+                        return True
+                except Exception:
+                    log_traceback()
+                try:
+                    # Enter applies the Move/Resize double-click crop / rotation of an image.
+                    if (event.type() == QEvent.KeyPress and event.key() in (Qt.Key_Return, Qt.Key_Enter)
+                            and getattr(self, '_layer_edit', None) is not None
+                            and QApplication.activeWindow() in (self, None)):
+                        self.end_layer_edit(apply=True)
                         return True
                 except Exception:
                     pass
@@ -39709,6 +45773,9 @@ if __name__ == "__main__":
                     a_mode_was_cancelled_or_view_reset = False
                     self._deactivate_all_previews()
 
+                    if getattr(self, '_layer_edit', None) is not None:
+                        self.end_layer_edit(apply=False)          # Esc ends only the image edit
+                        event.accept(); return
                     if self.measurement_mode:
                         self.clear_measurement_mode()
                         a_mode_was_cancelled_or_view_reset = True
@@ -39838,7 +45905,7 @@ if __name__ == "__main__":
                         # slot, so Place puts it back (and Undo restores it too).
                         _i = self.selected_overlay_index
                         self.save_state()
-                        (self.remove_image1 if _i == 1 else self.remove_image2)()
+                        self._remove_layer(_i)
                         self.is_modified = True
                         self.update_live_view(); event.accept(); return
                     if pos_slider_x and pos_slider_y:
@@ -40006,8 +46073,8 @@ if __name__ == "__main__":
                 self.live_view_label.mode = None
                 self.moving_custom_item_info = None
                 self.multi_selected_items = []
-                if not getattr(self, 'overlay_mode_active', False):
-                    self.selected_overlay_index = 0   # a layer picked with Move/Resize
+                # v9.9.7: the image picked with Move / Resize stays selected (and stays the
+                # Adjustment Target) after Esc, until another one is picked
                 self.resizing_corner_index = -1
                 self.shape_points_at_drag_start_label = []
                 self._marquee = None; self._pending_toggle = None
@@ -40156,7 +46223,13 @@ if __name__ == "__main__":
             def handle_text_item_double_click(self, event):
                 """Move/Resize mode: double-click a text item (custom marker, left/right MW
                 label, top label) or a shape (line, arrow, rectangle) to open its editor.
-                Returns True when it handled the event."""
+                Returns True when it handled the event. v9.9.7: a double-click on a placed
+                image crops / rotates it (begin_layer_edit); another one applies."""
+                if getattr(self, '_layer_edit', None) is not None:
+                    if event.button() != Qt.LeftButton:
+                        return False
+                    self.end_layer_edit(apply=True)
+                    return True
                 if getattr(self, 'current_selection_mode', None) not in self._MOVE_RESIZE_MODES:
                     return False
                 if event.button() != Qt.LeftButton:
@@ -40166,7 +46239,10 @@ if __name__ == "__main__":
                 if info is None:
                     si = self._shape_at_ls(pt)
                     if si is None:
-                        return False
+                        # the same images a drag picks up (Image 1 too, when it is one of
+                        # several images and not just a copy of the main image)
+                        li = self._layer_at_ls(pt, include_base_copy=self._base_layer_pickable())
+                        return bool(li) and self.begin_layer_edit(li)
                     info = {'type': 'shape', 'index': si}
                 # The double-click's first press started a (zero-length) drag; end it cleanly
                 # so the modal editor can't leave the view stuck in drag mode.
@@ -40249,8 +46325,22 @@ if __name__ == "__main__":
                 Changes preview live on the image; Cancel restores everything."""
                 t, i = info['type'], info['index']
                 is_custom = (t == 'marker')
+                # v9.9.7: several custom markers selected (Move/Resize) and one of them
+                # double-clicked: font, size, style, color and anchor apply to all of them;
+                # each keeps its own text
+                group = []
+                if is_custom:
+                    try:
+                        group = sorted({int(it['index']) for it in self._move_resize_selection()
+                                        if it.get('type') == 'marker'
+                                        and 0 <= int(it['index']) < len(self.custom_markers)})
+                    except Exception:
+                        group = []
+                    if i not in group or len(group) < 2:
+                        group = []
                 dlg = ManagedDialog(self._modal_dialog_parent())
-                dlg.setWindowTitle(f"Edit {self._TEXT_ITEM_NAMES.get(t, 'Text')}")
+                dlg.setWindowTitle(f"Edit {len(group)} Custom Markers" if group
+                                   else f"Edit {self._TEXT_ITEM_NAMES.get(t, 'Text')}")
                 form = QFormLayout(dlg)
                 live = lambda *_a: dlg._live_preview()
 
@@ -40286,7 +46376,13 @@ if __name__ == "__main__":
 
                 if is_custom:
                     _x, _y, _txt, color0, family0, size0, bold0, italic0 = self.custom_markers[i][:8]
-                    scope = "this marker only"
+                    scope = ("all %d selected markers" % len(group)) if group else "this marker only"
+                    if group:
+                        text_edit.setText("")
+                        text_edit.setEnabled(False)
+                        text_edit.setPlaceholderText("%d markers: each keeps its own text" % len(group))
+                        text_edit.setToolTip("Several markers are selected: each keeps its own text. "
+                                             "Double-click one marker alone to change its text.")
                 else:
                     family0 = self.font_family; size0 = self.font_size
                     color0 = getattr(self, 'font_color', QColor(Qt.black))
@@ -40302,7 +46398,7 @@ if __name__ == "__main__":
 
                 font_box = QFontComboBox(); font_box.setCurrentFont(QFont(str(family0)))
                 font_box.setToolTip(f"Font family — applies to {scope}.")
-                size_spin = QSpinBox(); size_spin.setRange(1, 150); size_spin.setValue(int(size0))
+                size_spin = QSpinBox(); size_spin.setRange(1, self.TEXT_FONT_MAX); size_spin.setValue(int(size0))
                 size_spin.setToolTip(f"Font size in points (as it appears when the saved/copied "
                                      f"figure is inserted at 100%) — applies to {scope}.")
                 bold_cb = QCheckBox("Bold"); bold_cb.setChecked(bool(bold0))
@@ -40367,8 +46463,26 @@ if __name__ == "__main__":
                 original = (self._text_item_value(info), str(family0), int(size0), bool(bold0),
                             bool(italic0), QColor(color0).name(),
                             (self._marker_align(marker0) if is_custom else 'center'))
+                group0 = {j: list(self.custom_markers[j]) for j in group}
+                if group:
+                    # OK always applies to all (their sizes may differ from the one shown)
+                    original = ('__group_original__',)
 
                 def apply_values(v):
+                    if group:
+                        restore = (v == ('__group_original__',))
+                        for j in group:
+                            _prev = (self.custom_markers[j][0], self.custom_markers[j][1])
+                            if restore:
+                                m = list(group0[j])
+                            else:
+                                _t, fam, size, bold, italic, cname, align = v
+                                m = self._marker_realigned(group0[j], align)
+                                m[3] = QColor(cname); m[4] = fam; m[5] = size; m[6] = bold; m[7] = italic
+                            self.custom_markers[j] = m
+                            if (m[0], m[1]) != _prev:
+                                self._follow_marker_links(_prev, (m[0], m[1]))
+                        return
                     text, fam, size, bold, italic, cname, align = v
                     if is_custom:
                         # Always rebuilt from the marker as it was when the dialog opened:
@@ -40391,6 +46505,10 @@ if __name__ == "__main__":
                 def on_commit(final):
                     # Top labels have their own source list; keep it (and its text box) in
                     # step so a later relabel does not undo the edit.
+                    if group:
+                        self.show_mode_status(f"Edited {len(group)} custom markers — Ctrl+Z to undo.",
+                                              active_button=getattr(self, 'move_resize_button', None))
+                        return
                     if t == 'top_marker' and final[0] != original[0]:
                         src = list(getattr(self, 'top_label', []) or [])
                         if i < len(src) and str(src[i]) == str(original[0]):
@@ -40638,7 +46756,7 @@ if __name__ == "__main__":
                         return self._point_segment_distance_ls(point_ls, handles_ls[0], handles_ls[1]) <= tol
                     if stype == 'rectangle' and body_ls is not None and not self.custom_shapes[shape_index].get('table'):
                         # A plain rectangle is an OUTLINE: it is grabbed by its border, like in
-                        # PowerPoint, so a box drawn around the gel no longer swallows every
+                        # slide programs, so a box drawn around the gel no longer swallows every
                         # click inside it (which made it impossible to start a selection
                         # rectangle, or to reach anything, inside such a box). Its inside
                         # still counts while the rectangle is selected (drag it from anywhere)
@@ -40659,7 +46777,7 @@ if __name__ == "__main__":
                         return {'type': 'shape', 'index': shape_index} in self._move_resize_selection()
                     if stype == 'rectangle' and body_ls is not None:
                         # a table: anywhere inside, plus a band around its frame (grab the
-                        # border to move it, as in PowerPoint)
+                        # border to move it, as in slide programs)
                         g = self._hit_px(6.0)
                         return body_ls.adjusted(-g, -g, g, g).contains(point_ls)
                     return bool(body_ls and body_ls.contains(point_ls))
@@ -40793,6 +46911,91 @@ if __name__ == "__main__":
                 self.live_view_label._custom_mouseReleaseEvent_from_app = self.handle_custom_item_drag_release
                 self.update_live_view()
 
+            def _select_all_custom_items(self):
+                """Move/Resize: select every custom marker and shape (Ctrl+A / Cmd+A). The Font,
+                Size and Color of Custom Markers, Shapes and Grid then apply to all of them."""
+                sel = ([{'type': 'marker', 'index': i} for i in range(len(getattr(self, 'custom_markers', []) or []))]
+                       + [{'type': 'shape', 'index': i} for i in range(len(getattr(self, 'custom_shapes', []) or []))])
+                sel = [it for it in sel if self._custom_item_valid(it)]
+                self.resizing_corner_index = -1
+                if not sel:
+                    self.multi_selected_items = []
+                    self.moving_custom_item_info = None
+                    self.show_mode_status("MOVE/RESIZE — there are no custom markers or shapes to select.",
+                                          active_button=getattr(self, 'move_resize_button', None))
+                    self.update_live_view()
+                    return 0
+                self.multi_selected_items = [dict(it) for it in sel]
+                self.moving_custom_item_info = dict(sel[-1])
+                n = len(sel)
+                self.show_mode_status(f"MOVE/RESIZE — {n} item(s) selected. Drag any of them to move them "
+                                      "together, arrow keys nudge, Delete removes them; Font, Size and Color "
+                                      "change them all.",
+                                      active_button=getattr(self, 'move_resize_button', None))
+                self.update_live_view()
+                return n
+
+            def _style_targets(self):
+                """Custom markers / shapes selected in Move/Resize, for the Font, Size and Color
+                controls; [] outside Move/Resize (the controls then set the next item only)."""
+                try:
+                    if self.current_selection_mode not in self._MOVE_RESIZE_MODES:
+                        return []
+                    return [it for it in self._move_resize_selection() if it['type'] in ('marker', 'shape')]
+                except Exception:
+                    return []
+
+            def _apply_style_to_selection(self, family=None, size=None, color=None):
+                """Give the selected custom markers the font family / size / color, and the
+                selected shapes the color (and the size as line thickness when only shapes are
+                selected). One undo step. Returns how many items changed."""
+                sel = self._style_targets()
+                if not sel:
+                    return 0
+                only_shapes = all(it['type'] == 'shape' for it in sel)
+                changed = 0
+                before = None
+                for it in sel:
+                    i = it['index']
+                    if it['type'] == 'marker':
+                        m = list(self.custom_markers[i])
+                        new = list(m)
+                        if family:
+                            new[4] = str(family)
+                        if size is not None:
+                            lo, hi = self.CUSTOM_TEXT_FONT_RANGE
+                            new[5] = int(max(lo, min(int(size), hi)))
+                        if color is not None:
+                            new[3] = QColor(color)
+                        if new != m:
+                            if before is None:
+                                self.save_state(); before = True
+                            self.custom_markers[i] = new
+                            changed += 1
+                    else:
+                        sd = self.custom_shapes[i]
+                        upd = {}
+                        if color is not None and sd.get('color') != QColor(color).name():
+                            upd['color'] = QColor(color).name()
+                        if size is not None and only_shapes and sd.get('type') != 'leader' \
+                                and float(sd.get('thickness', 1) or 1) != float(size):
+                            upd['thickness'] = float(size)
+                        if upd:
+                            if before is None:
+                                self.save_state(); before = True
+                            sd.update(upd)
+                            changed += 1
+                if changed:
+                    self.is_modified = True
+                    self.update_live_view()
+                return changed
+
+            def _on_custom_font_family_changed(self, font):
+                self._apply_style_to_selection(family=font.family())
+
+            def _on_custom_font_size_changed(self, v):
+                self._apply_style_to_selection(size=int(v))
+
             def _toggle_multi_selection(self, point_ls):
                 """Shift+click: add the item under the cursor to the selection, or take it out."""
                 hit = self._item_under_point_ls(point_ls)
@@ -40849,7 +47052,7 @@ if __name__ == "__main__":
 
             def _items_in_rect_ls(self, rect_ls):
                 """Custom markers and shapes lying completely inside a label-space rectangle
-                (PowerPoint's rule). Fixed oligomer/glyco arrows are skipped -- their labels
+                (the slide program's rule). Fixed oligomer/glyco arrows are skipped -- their labels
                 carry them. Standard left/right/top labels are band-tied and are left to
                 Shift+click."""
                 out = []
@@ -41227,7 +47430,7 @@ if __name__ == "__main__":
                 self._marquee = None
 
                 # Several items selected (Shift+click) and the press lands on ONE OF THEM:
-                # drag the whole group, like PowerPoint. This must win over the normal
+                # drag the whole group, like slide programs. This must win over the normal
                 # hit order below, which checks shape handles and shape bodies before text
                 # (a rectangle counts as hit anywhere inside it) — so pressing a selected
                 # label that sits inside a box used to grab the box and drop the selection.
@@ -41310,7 +47513,7 @@ if __name__ == "__main__":
 
                 # Check shape bodies if no handle was clicked
                 # Text is drawn ON TOP of shapes, so a label sitting inside a rectangle wins
-                # over that rectangle's interior (the topmost object, as in PowerPoint).
+                # over that rectangle's interior (the topmost object, as in slide programs).
                 text_on_top = self._text_item_at_ls(clicked_point_ls) is not None
                 if not item_selected:
                     for i in range(len(self.custom_shapes) - 1, -1, -1):
@@ -41427,7 +47630,8 @@ if __name__ == "__main__":
                     # with a marquee -- an already selected layer is always grabbed.
                     _shift_only = bool(event.modifiers() & Qt.ShiftModifier) and not (
                         event.modifiers() & (Qt.ControlModifier | Qt.MetaModifier))
-                    _lay_hit = self._layer_at_ls(clicked_point_ls) if _shift_only else 0
+                    _lay_hit = (self._layer_at_ls(clicked_point_ls, include_base_copy=self._base_layer_pickable())
+                                if _shift_only else 0)
                     _grab_ok = (not toggle_mod) or (_shift_only and _lay_hit and (
                         not group_before or _lay_hit == getattr(self, 'selected_overlay_index', 0)))
                     if _grab_ok and self._move_resize_grab_layer(event, clicked_point_ls):
@@ -41492,7 +47696,7 @@ if __name__ == "__main__":
             def _table_divider_at_ls(self, shape_index, point_ls):
                 """('col', k) / ('row', k) when the point is on an INNER vertical / horizontal
                 line of this table (k = 1 .. n-1), else None. The outer edges are not
-                dividers: pressing the frame moves the table (as in PowerPoint) and the
+                dividers: pressing the frame moves the table (as in slide programs) and the
                 first / last row or column is resized with the handle on the middle of that
                 edge. The grab width is 6 screen px but never more than a fifth of the
                 smaller neighboring cell, so most of every cell stays a "move" area."""
@@ -41532,7 +47736,7 @@ if __name__ == "__main__":
             def _drag_table_divider(self, mouse_img):
                 """Move the grabbed table line to the mouse (image px). An inner divider
                 trades size between its two neighbors (the table keeps its size, as in
-                PowerPoint); the right / bottom edge resizes the last column / row and the
+                slide programs); the right / bottom edge resizes the last column / row and the
                 left / top edge the first one, the table growing or shrinking with it."""
                 dd = getattr(self, '_table_divider_drag', None)
                 if not dd:
@@ -41775,6 +47979,17 @@ if __name__ == "__main__":
                     label_source_list = self.top_label
                 else:
                     return # Not a standard marker type
+                if marker_type != 'top_marker' and marker_list_to_update:
+                    # v9.9.7: with several images the sizes are on one gel, which can have
+                    # its own ladder (Preset ▸ For); the main values can be another gel's
+                    try:
+                        if self._mw_image_spans():
+                            _sd = 'left' if marker_type == 'left_marker' else 'right'
+                            _own = self._mw_values_for_image(self._main_mw_owner(_sd), _sd)
+                            if _own:
+                                label_source_list = _own
+                    except Exception:
+                        log_traceback()
 
                 # Iterate through the remaining markers and assign new labels from the source list
                 for i in range(len(marker_list_to_update)):
@@ -42350,6 +48565,8 @@ if __name__ == "__main__":
                 color = QColorDialog.getColor(self.custom_marker_color, self, "Select Custom Marker Color")
                 if color.isValid():
                     self.custom_marker_color = color  # Update the custom marker color
+                    # v9.9.7: also the custom markers / shapes selected in Move/Resize
+                    self._apply_style_to_selection(color=color)
                 self._update_color_button_style(self.custom_marker_color_button, self.custom_marker_color)
             
             def top_labels_user_set(self):
@@ -42379,6 +48596,17 @@ if __name__ == "__main__":
                         self.top_markers[i] = (self.top_markers[i][0], self.top_label[i])
                     except:
                         self.top_markers[i] = (self.top_markers[i][0], str(""))
+
+                # v9.9.7: a preset "For" one image relabels only that image's sizes
+                _tk = self._preset_target_image()
+                if _tk:
+                    self._relabel_image_mw(_tk, self.marker_values, self._preset_target_side())
+                    self.update_live_view()
+                    return
+                if self._preset_target_all():
+                    # All images: every image's sizes (all sides), then the main ones below
+                    for _b, _li in self._mw_image_spans():
+                        self._relabel_image_mw(_li, self.marker_values)
 
                 # if len(self.marker_values) < len(self.left_markers):
                 #     self.left_markers = self.left_markers[:len(self.marker_values)]
@@ -42559,7 +48787,15 @@ if __name__ == "__main__":
                         self.custom_shapes = [dict(s) for s in custom_shapes_config_from_preset if isinstance(s, dict)]
                     # --- END FIX ---
                     
-                    self.update_all_labels() 
+                    _tk = self._preset_target_image()
+                    if not getattr(self, '_preset_image_syncing', False):
+                        if _tk:
+                            self._set_image_preset(_tk, preset_name, self._preset_target_side())
+                        elif self._preset_target_all():
+                            for _b, _li in self._mw_image_spans():
+                                self._set_image_preset(_li, preset_name)
+                    if not getattr(self, '_preset_image_syncing', False):
+                        self.update_all_labels() 
                     
                 else: # Preset name not found in data
                     self.marker_values_textbox.setEnabled(False)
@@ -42585,7 +48821,7 @@ if __name__ == "__main__":
                 try:
                     if self.image_before_contrast==None:
                         self.image_before_contrast=self.image_master.copy()
-                    self.image_contrasted = self.image_before_contrast.copy()  # Update the contrasted image
+                    self.image_contrasted = QImage(self.image_before_contrast)  # Update the contrasted image
                     self.image_before_padding = self.image_before_contrast.copy()  # Ensure padding resets use the correct base
                     self.high_slider.setValue(100)  # Reset contrast to default
                     self.low_slider.setValue(100)  # Reset contrast to default
@@ -43046,7 +49282,48 @@ if __name__ == "__main__":
                 else:
                     g = arr.astype(np.float64)
                 import gba_ai_gel as _G
-                return _G.band_polarity(g)
+                res = _G.band_polarity(g)
+                # v9.9.7: a stained color gel cropped to its lanes (Coomassie blue, Ponceau,
+                # silver) is mostly bands, so the most common grey is a band and the pale gaps
+                # between lanes read as light bands. The color says otherwise: the stained
+                # (saturated) pixels are clearly darker than the pale, unstained ones.
+                try:
+                    if res.get('polarity') == 'light_bands' and arr.ndim == 3 and arr.shape[2] >= 3:
+                        if self._color_says_dark_bands(arr):
+                            res = {'polarity': 'dark_bands', 'confidence': 0.6,
+                                   'background_level': res.get('background_level'),
+                                   'reason': "stained color gel: the colored bands are darker "
+                                             "than the pale unstained background"}
+                except Exception:
+                    log_traceback()
+                return res
+
+            @staticmethod
+            def _color_says_dark_bands(arr):
+                """True when a color picture looks like a stained gel: its most saturated
+                pixels (the stain) are clearly darker than its least saturated ones, and those
+                are light (unstained gel / membrane). Channel order does not matter."""
+                a = np.asarray(arr)
+                mxv = 65535.0 if a.dtype == np.uint16 else 255.0
+                rgb = a[..., :3].astype(np.float64) / mxv
+                if a.shape[2] == 4:
+                    keep = a[..., 3] > (a[..., 3].max() * 0.5)
+                    if keep.any() and not keep.all():
+                        rgb = rgb[keep]
+                rgb = rgb.reshape(-1, 3)
+                if rgb.shape[0] > 400000:
+                    rgb = rgb[::int(np.ceil(rgb.shape[0] / 400000.0))]
+                mx = rgb.max(axis=1); mn = rgb.min(axis=1)
+                sat = (mx - mn) / np.maximum(mx, 1.0 / 255.0)
+                lo, hi = np.percentile(sat, [10, 90])
+                if hi - lo < 0.25:
+                    return False                     # hardly any color: the grey rule decides
+                v = rgb.mean(axis=1)
+                s_hi = sat >= np.percentile(sat, 80)
+                s_lo = sat <= np.percentile(sat, 20)
+                if not s_hi.any() or not s_lo.any():
+                    return False
+                return bool(v[s_hi].mean() - v[s_lo].mean() <= -0.2 and v[s_lo].mean() >= 0.55)
 
             def _polarity_prompt_suppressed(self):
                 """No polarity question while the AI assistant is working (it decides the
@@ -43120,10 +49397,18 @@ if __name__ == "__main__":
                     if kind == 'overlay':
                         try:
                             m = getattr(self, 'image_master', None)
+                            m_inv = bool(getattr(self, 'main_image_is_inverted', False))
+                            i1 = getattr(self, 'image1_original', None)
+                            if (i1 is not None and not i1.isNull()
+                                    and (self._overlay_layer_placed(1) or bool(getattr(self, '_main_is_composite', False)))):
+                                # v9.9.7: the open image is Image 1 now (its Invert moved to
+                                # Image 1's settings): match the look of Image 1
+                                m = i1
+                                m_inv = bool((getattr(self, 'image1_adjustments', None) or {}).get('is_inverted', False))
                             if m is not None and not m.isNull():
                                 mp = self._image_band_polarity(m).get('polarity')
                                 if mp in ('dark_bands', 'light_bands'):
-                                    shown_dark = (mp == 'dark_bands') != bool(getattr(self, 'main_image_is_inverted', False))
+                                    shown_dark = (mp == 'dark_bands') != m_inv
                                     target = 'dark_bands' if shown_dark else 'light_bands'
                         except Exception:
                             log_traceback()
@@ -43174,6 +49459,20 @@ if __name__ == "__main__":
                     log_traceback()
                 return None
 
+            def _pil_file_qimage(self, fp):
+                """An image file read with Pillow, as a QImage with the right colors. Pillow
+                gives RGBA byte order; numpy_to_qimage takes 4-channel 8-bit arrays in the
+                ARGB32 byte order (B, G, R, A in memory, as qimage_to_numpy returns them), so
+                red and blue are swapped here. Without it a picture Qt could not read itself
+                (over its size limit) opened with red and blue exchanged."""
+                pil = Image.open(fp)
+                if pil.mode in ("P", "PA", "LA", "CMYK", "YCbCr", "HSV", "LAB", "1", "RGBa", "La"):
+                    pil = pil.convert("RGBA" if ("A" in pil.mode or pil.mode == "P") else "RGB")
+                arr = np.array(pil)
+                if arr.ndim == 3 and arr.shape[2] == 4 and arr.dtype == np.uint8:
+                    arr = np.ascontiguousarray(arr[..., [2, 1, 0, 3]])
+                return self.numpy_to_qimage(arr)
+
             def _read_image_file_qimage(self, fp):
                 """An image file as a QImage at its own bit depth (16-bit TIFFs keep their
                 recorded values), or None. Used for an image added as an overlay layer."""
@@ -43186,7 +49485,7 @@ if __name__ == "__main__":
                     if img is None or img.isNull():
                         img = QImage(fp)
                     if img is None or img.isNull():
-                        img = self.numpy_to_qimage(np.array(Image.open(fp)))
+                        img = self._pil_file_qimage(fp)
                     return img if img is not None and not img.isNull() else None
                 except Exception:
                     log_traceback()
@@ -43217,16 +49516,23 @@ if __name__ == "__main__":
                     log_traceback()
                 return None
 
-            def _ask_paste_placement(self):
+            def _ask_paste_placement(self, default=None, note=None, allow_multi=False):
                 """Pasting / dropping while an image is open: Replace it, or Place as Overlay
                 at a position picked from a drop-down (greyed out while Replace is chosen).
-                Returns 'replace', a PASTE_POSITIONS key, or None (cancel)."""
+                `default` 'replace' / 'overlay' preselects one (else the last choice); `note`
+                is an extra line under the question.
+                allow_multi (v9.9.7): a third choice, open the image(s) on the canvas and the new
+                one in Multi-Image Overlay ('multi').
+                Returns 'replace', a PASTE_POSITIONS key, 'multi' or None (cancel)."""
                 dlg = ManagedDialog(self._modal_dialog_parent())
                 dlg.setWindowTitle("Add Image")
                 lay = QVBoxLayout(dlg)
                 lay.setSpacing(10)
                 lay.setContentsMargins(16, 14, 16, 12)
                 lay.addWidget(QLabel("An image is already open. The new image should:"))
+                if note:
+                    _nl = QLabel(note); _nl.setWordWrap(True)
+                    lay.addWidget(_nl)
                 rb_replace = QRadioButton("Replace the current image")
                 rb_overlay = QRadioButton("Place as overlay:")
                 mode_group = QButtonGroup(dlg)
@@ -43245,6 +49551,14 @@ if __name__ == "__main__":
                 row = QHBoxLayout(); row.setSpacing(8)
                 row.addWidget(rb_overlay); row.addWidget(pos_combo, 1)
                 lay.addLayout(row)
+                rb_multi = None
+                if allow_multi:
+                    rb_multi = QRadioButton("Open with the current image(s) in Multi-Image Overlay")
+                    rb_multi.setToolTip("Multi-Image Overlay: place, line up, overlap, crop and color "
+                                        "several images; the main window shows the result as separate images.")
+                    mode_group.addButton(rb_multi)
+                    lay.addWidget(rb_multi)
+                self._paste_dialog_multi = rb_multi          # for tests
 
                 bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
                 bb.accepted.connect(dlg.accept); bb.rejected.connect(dlg.reject)
@@ -43254,7 +49568,7 @@ if __name__ == "__main__":
                 def _sync(_checked=None):
                     pos_combo.setEnabled(rb_overlay.isChecked())
                 rb_overlay.toggled.connect(_sync)
-                if getattr(self, '_last_paste_mode', 'replace') == 'overlay':
+                if (default or getattr(self, '_last_paste_mode', 'replace')) == 'overlay':
                     rb_overlay.setChecked(True)
                 else:
                     rb_replace.setChecked(True)
@@ -43262,6 +49576,8 @@ if __name__ == "__main__":
                 self._paste_dialog_widgets = (rb_replace, rb_overlay, pos_combo)  # for tests
                 if dlg.exec() != QDialog.Accepted:
                     return None
+                if rb_multi is not None and rb_multi.isChecked():
+                    return 'multi'
                 if rb_replace.isChecked():
                     self._last_paste_mode = 'replace'
                     return 'replace'
@@ -43415,15 +49731,497 @@ if __name__ == "__main__":
                 except Exception:
                     return None
 
-            def _paste_as_layer(self, img, placement, ann=None, src_path=None):
+            def _ask_third_image(self, other_label="Merge the Two, Then Add"):
+                """Two images are on the canvas and a third one comes: 'layer' (add it as Image 3,
+                4 ...), 'multi' (open all of them in Multi-Image Overlay), 'other' (the old way:
+                other_label) or None (cancel)."""
+                box = QMessageBox(self._modal_dialog_parent() if hasattr(self, '_modal_dialog_parent') else self)
+                box.setWindowTitle("Add Image")
+                box.setIcon(QMessageBox.Question)
+                _n = self._next_layer_number()
+                box.setText(f"Two images are already on the canvas.\n\nAdd the new one as Image {_n} "
+                            "(a third image on the canvas, edited like the others on the Overlap "
+                            "Images tab), or open all of them in Multi-Image Overlay? Multi-Image "
+                            "Overlay is made for 3 or more images: drag them into place, line them "
+                            "up by their MW markers or overlap them, crop and turn each one.")
+                b_layer = box.addButton(f"Add as Image {_n}", QMessageBox.AcceptRole)
+                b_multi = box.addButton("Use Multi-Image Overlay", QMessageBox.AcceptRole)
+                b_other = box.addButton(other_label, QMessageBox.DestructiveRole)
+                box.addButton(QMessageBox.Cancel)
+                box.setDefaultButton(b_layer)
+                box.exec()
+                c = box.clickedButton()
+                if c is b_layer:
+                    return 'layer'
+                if c is b_multi:
+                    return 'multi'
+                if c is b_other:
+                    return 'other'
+                return None
+
+            def _open_multi_with_new_image(self, img, src_path=None):
+                """Multi-Image Overlay with the images on the canvas and the new one."""
+                nm = os.path.basename(src_path) if src_path else "New image"
+                dlg = self.open_multi_image_overlay(extra=[(img, nm, src_path)])
+                return dlg
+
+            def _replace_main_image(self, given=None, name=None):
+                """The new main image: the clipboard's (Paste ▸ Replace), or `given` (see
+                load_image_from_clipboard). The caller has already asked about unsaved changes."""
+                self.is_modified = True
+                self._adjustment_context_to_main()
+                self.reset_image() # Clear previous state first
+                self._unplace_layers_for_new_image()
+                self.load_image_from_clipboard(given=given, given_name=name)
+                self._update_overlay_slider_ranges()
+                # UI updates (label size, sliders) happen within load_image_from_clipboard
+                self.update_live_view()
+                self.save_state() # Save state after pasting
+
+            def open_picture_as_main(self, qimg, name=None):
+                """Make `qimg` (a picture made in the program, such as the Multi-Image Overlay
+                merge) the main image, without a file: shown exactly as made (no automatic
+                invert). Asks first when the open image has unsaved changes. Returns True when
+                done."""
+                if qimg is None or qimg.isNull():
+                    return False
+                if self.image_master is not None and not self.image_master.isNull():
+                    if not self.prompt_save_if_needed():
+                        return False
+                self._replace_main_image(qimg, name)
+                return self.image is not None and not self.image.isNull()
+
+            def _layer_adjustments_from(self, img, adj):
+                """Main-window adjustments of an image from Multi-Image Overlay settings
+                (see MultiImageOverlayDialog._row_layer)."""
+                d = self._get_default_adjustments(for_image=img)
+                adj = adj or {}
+                d['is_inverted'] = bool(adj.get('is_inverted', False))
+                lg = adj.get('levels_gamma')
+                if isinstance(lg, dict):
+                    mx = int(self._level_max_for_image(img))
+                    d['levels_gamma'] = {
+                        'black_point': max(0, min(mx, int(lg.get('black_point', 0)))),
+                        'white_point': max(0, min(mx, int(lg.get('white_point', mx)))),
+                        'gamma': int(lg.get('gamma', 100))}
+                ex = adj.get('_extra')
+                if isinstance(ex, dict):
+                    # v9.9.7: the settings Multi-Image Overlay does not edit (CLAHE, sharpening,
+                    # channel gains ...) come back as they were in the main window
+                    import copy as _copy
+                    for _k, _v in ex.items():
+                        if _k in ('is_inverted', 'levels_gamma'):
+                            continue
+                        if _k == 'channel_mixer' and isinstance(_v, dict):
+                            cm0 = dict(_v); cm0.pop('color', None); cm0.pop('bands', None); cm0.pop('color_gain', None)
+                            d['channel_mixer'] = dict(d.get('channel_mixer') or {}, **cm0)
+                            continue
+                        d[_k] = _copy.deepcopy(_v)
+                col = adj.get('color') or 'original'
+                if col != 'original':
+                    cm = dict(d.get('channel_mixer') or {})
+                    cm['color'] = col
+                    if adj.get('bands') in ('light', 'dark'):
+                        cm['bands'] = adj['bands']
+                    if adj.get('color_gain') is not None and abs(float(adj['color_gain']) - 1.0) > 1e-6:
+                        cm['color_gain'] = float(adj['color_gain'])
+                    d['channel_mixer'] = cm
+                return d
+
+            def _file_has_saved_markers(self, path):
+                """True when a GBA image file has markers, labels or shapes saved with it."""
+                try:
+                    if not path or os.path.splitext(os.path.basename(path))[0].endswith("_modified"):
+                        return False
+                    bn = os.path.splitext(os.path.basename(path))[0]
+                    if bn.endswith("_original"):
+                        bn = bn[:-len("_original")]
+                    cfg = os.path.join(os.path.dirname(path), bn + "_config.txt")
+                    if not os.path.isfile(cfg):
+                        return False
+                    with open(cfg, "r", encoding="utf-8") as fh:
+                        c = json.load(fh) or {}
+                    mp = c.get("marker_positions") or {}
+                    return bool(mp.get("left") or mp.get("right") or mp.get("top")
+                                or c.get("custom_markers_config") or c.get("custom_markers")
+                                or c.get("custom_shapes_config") or c.get("custom_shapes"))
+                except Exception:
+                    return False
+
+            def _bring_file_markers(self, idx, path, A):
+                """v9.9.7: the markers, labels and shapes saved with image file `path` become
+                custom markers and shapes linked to Image `idx` (they follow it). A (3x3) maps
+                the file's pixels to the canvas. Returns how many items were added."""
+                try:
+                    if not path or A is None or not self._overlay_layer_placed(idx):
+                        return 0
+                    from PySide6.QtGui import QImageReader
+                    r = QImageReader(path)
+                    sz = r.size()
+                    img = QImage(max(1, sz.width()), max(1, sz.height()), QImage.Format_ARGB32) \
+                        if sz.isValid() else QImage(path)
+                    ann = self._overlay_annotations_from_file(path, img)
+                    if not ann:
+                        return 0
+                    ann['include'] = {'custom', 'shapes', 'lr', 'top'}
+                    ann['serial'] = -1
+                    A = np.asarray(A, dtype=np.float64)
+                    ox, oy = ann.get('offset', (0, 0))
+                    ox, oy = float(ox), float(oy)
+                    def mp(x, y):
+                        q = A @ np.array([float(x) - ox, float(y) - oy, 1.0])
+                        return float(q[0]), float(q[1])
+                    sc = float(np.sqrt(abs(np.linalg.det(A[:2, :2]))))
+                    rot = float(np.degrees(np.arctan2(A[1, 0], A[0, 0])))
+                    setattr(self, f'image{idx}_annotations', ann)
+                    return self._materialize_layer_annotations(idx, mapping=(mp, sc, rot))
+                except Exception:
+                    log_traceback()
+                    return 0
+
+            _LIVE_ANN_KEYS = ('custom_markers', 'custom_shapes', 'left_markers', 'right_markers', 'top_markers',
+                              'left_marker_shift_added', 'right_marker_shift_added', 'top_marker_shift_added',
+                              'font_family', 'font_size', 'font_color', 'font_bold', 'font_italic',
+                              'font_rotation', 'top_label', 'font_reference_size')
+
+            def _layers_content_box(self):
+                """(x0, y0, x1, y1) on the canvas covered by the placed images (None when no
+                image is placed)."""
+                pts = []
+                for i in self._layer_ids():
+                    if not self._overlay_layer_placed(i):
+                        continue
+                    F = self._layer_link_frame(i)
+                    if F is None:
+                        continue
+                    pts += [F[0], F[1], F[2], F[1] + F[2] - F[0]]
+                if not pts:
+                    return None
+                P = np.asarray(pts, np.float64)
+                return (float(P[:, 0].min()), float(P[:, 1].min()), float(P[:, 0].max()), float(P[:, 1].max()))
+
+            def _live_annotations_snapshot(self):
+                """Markers, shapes and labels of the open picture (Multi-Image Overlay updates
+                the picture under them)."""
+                import copy as _copy
+                out = {}
+                for k in self._LIVE_ANN_KEYS:
+                    if hasattr(self, k):
+                        v = getattr(self, k)
+                        try:
+                            out[k] = QColor(v) if isinstance(v, QColor) else _copy.deepcopy(v)
+                        except Exception:
+                            out[k] = v
+                # v9.9.7: the densitometry boxes too (by their image-space corners: the screen
+                # ones are rebuilt), with where each image was, so a box measured on an image
+                # stays on it. Opening replaced the picture and the boxes were lost.
+                try:
+                    # (a box without image corners -- only from very old files -- gets them
+                    # from the screen; the others keep theirs, which are always up to date)
+                    if any(isinstance(d, dict) and not d.get('points_image')
+                           for d in getattr(self, 'multi_lane_definitions', []) or []):
+                        self._capture_multilane_anchors()
+                    lanes = []
+                    for d in getattr(self, 'multi_lane_definitions', []) or []:
+                        if isinstance(d, dict) and d.get('points_image'):
+                            lanes.append({k: _copy.deepcopy(v) for k, v in d.items() if k != 'points_label'})
+                    out['_lanes'] = lanes
+                    out['_lane_boxes'] = {i: tuple(float(t) for t in self._layer_visible_box(i))
+                                          for i in self._layer_ids() if self._overlay_layer_placed(i)}
+                except Exception:
+                    log_traceback()
+                return out
+
+            def _live_annotations_restore(self, snap, d, slot_map=None):
+                """Put back what _live_annotations_snapshot kept. d = (dx, dy): how far the
+                picture's top-left moved (old - new frame origin); items linked to an image
+                follow that image: slot_map {old slot: (new slot, T 3x3 picture -> picture,
+                old frame origin, new frame origin)}; items of a removed image stay where they
+                are, no longer linked."""
+                if not snap:
+                    return
+                moved = self._live_annotations_moved(snap, d, slot_map)
+                for k, v in snap.items():
+                    if k.startswith('_'):
+                        continue
+                    if k not in moved:
+                        try:
+                            setattr(self, k, v)
+                        except Exception:
+                            pass
+                for k, v in moved.items():
+                    setattr(self, k, v)
+                if 'multi_lane_definitions' in moved:
+                    try:
+                        geom = self._multilane_current_geometry()
+                        for ld in self.multi_lane_definitions:
+                            if geom:
+                                self._reproject_lane_def_to_label(ld, *geom)
+                        self._multilane_reproject_pending = True
+                        self._lane_definitions_replaced()
+                    except Exception:
+                        log_traceback()
+                try:   # the links start again from where the images are now
+                    self._layer_link_frames = {}
+                    self._sync_layer_links()
+                except Exception:
+                    log_traceback()
+
+            def _live_annotations_moved(self, snap, d, slot_map=None):
+                """Where the kept markers, shapes and labels go (see _live_annotations_restore):
+                {name: new list / value} for the moved ones, nothing changed yet."""
+                dx, dy = float(d[0]), float(d[1])
+                slot_map = slot_map or {}
+                out = {}
+
+                def mover(link):
+                    lk = link if isinstance(link, dict) else None
+                    if lk is not None and int(lk.get('layer', -1)) in slot_map:
+                        ns, T, Fo, Fn = slot_map[int(lk['layer'])]
+                        def mv(x, y):
+                            q = np.asarray(T, np.float64) @ np.array([float(x) + Fo[0], float(y) + Fo[1], 1.0])
+                            return float(q[0] - Fn[0]), float(q[1] - Fn[1])
+                        nl = dict(lk); nl['layer'] = int(ns)
+                        return mv, nl
+                    return (lambda x, y: (float(x) + dx, float(y) + dy)), None
+
+                ms = []
+                for m in snap.get('custom_markers', []) or []:
+                    try:
+                        m = list(m)
+                        mv, nl = mover(self._marker_layer_link(m))
+                        m[0], m[1] = mv(m[0], m[1])
+                        if self._marker_layer_link(m) is not None:
+                            m = self._marker_set_layer_link(m, nl)
+                        ms.append(m)
+                    except Exception:
+                        log_traceback()
+                out['custom_markers'] = ms
+                sh = []
+                for sd in snap.get('custom_shapes', []) or []:
+                    try:
+                        sd = dict(sd)
+                        mv, nl = mover(sd.get('_layer_link'))
+                        if 'start' in sd and 'end' in sd:
+                            sd['start'] = mv(*sd['start']); sd['end'] = mv(*sd['end'])
+                        if 'rect' in sd:
+                            x, y, w, h = [float(t) for t in sd['rect']]
+                            pts = [mv(x, y), mv(x + w, y), mv(x, y + h), mv(x + w, y + h)]
+                            xs = [p_[0] for p_ in pts]; ys = [p_[1] for p_ in pts]
+                            sd['rect'] = (min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+                        if sd.get('_layer_link') is not None:
+                            if nl is None:
+                                sd.pop('_layer_link', None)
+                            else:
+                                sd['_layer_link'] = nl
+                        sh.append(sd)
+                    except Exception:
+                        log_traceback()
+                out['custom_shapes'] = sh
+                if snap.get('_lanes') is not None:
+                    boxes = snap.get('_lane_boxes') or {}
+                    lanes = []
+                    for ld in snap.get('_lanes') or []:
+                        try:
+                            ld = dict(ld)
+                            pi = ld['points_image']
+                            if pi[0] == 'rectangle':
+                                x0, y0, x1, y1 = (float(t) for t in pi[1:5])
+                                src = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+                            else:
+                                src = [(float(px), float(py)) for px, py in pi[1]]
+                            lk = ld.get('layer_link')
+                            if not isinstance(lk, dict):
+                                # not linked: it belongs to the image it was measured on
+                                cx = sum(p_[0] for p_ in src) / len(src); cy = sum(p_[1] for p_ in src) / len(src)
+                                own = [i for i, b in boxes.items() if b[0] <= cx <= b[2] and b[1] <= cy <= b[3]]
+                                own = [i for i in own if i in slot_map]
+                                mv = mover({'layer': own[-1]})[0] if own else mover(None)[0]
+                                nl = None
+                            else:
+                                mv, nl = mover(lk)
+                            pts = [mv(px, py) for px, py in src]
+                            if pi[0] == 'rectangle' and abs(pts[0][1] - pts[1][1]) < 1e-6 and abs(pts[0][0] - pts[3][0]) < 1e-6:
+                                xs = [p_[0] for p_ in pts]; ys = [p_[1] for p_ in pts]
+                                ld['type'] = 'rectangle'
+                                ld['points_image'] = ('rectangle', min(xs), min(ys), max(xs), max(ys))
+                                ld['points_label'] = [QRectF()]
+                            else:
+                                ld['type'] = 'quad'
+                                ld['points_image'] = ('quad', pts)
+                                ld['points_label'] = [QPointF() for _ in pts]
+                            if isinstance(lk, dict):
+                                if nl is None:
+                                    ld.pop('layer_link', None)
+                                else:
+                                    nl['last'] = [list(p_) for p_ in pts]
+                                    ld['layer_link'] = nl
+                            lanes.append(ld)
+                        except Exception:
+                            log_traceback()
+                    out['multi_lane_definitions'] = lanes
+                out['left_markers'] = [(float(y) + dy, t) for y, t in snap.get('left_markers', []) or []]
+                out['right_markers'] = [(float(y) + dy, t) for y, t in snap.get('right_markers', []) or []]
+                out['top_markers'] = [(float(x) + dx, t) for x, t in snap.get('top_markers', []) or []]
+                for _lst, _att, _dd in (('left_markers', 'left_marker_shift_added', dx),
+                                        ('right_markers', 'right_marker_shift_added', dx),
+                                        ('top_markers', 'top_marker_shift_added', dy)):
+                    if snap.get(_lst):
+                        out[_att] = float(snap.get(_att, 0) or 0) + _dd
+                return out
+
+            def _annotation_counts(self, snap=None):
+                """(MW markers, lane labels, custom markers, shapes, densitometry boxes) of the
+                open picture."""
+                g = (lambda k: (snap or {}).get(k)) if snap is not None else (lambda k: getattr(self, k, None))
+                lanes = g('_lanes') if snap is not None else g('multi_lane_definitions')
+                return (len(g('left_markers') or []) + len(g('right_markers') or []), len(g('top_markers') or []),
+                        len(g('custom_markers') or []), len(g('custom_shapes') or []), len(lanes or []))
+
+            @staticmethod
+            def _annotation_count_text(c):
+                parts = []
+                for n, one, many in ((c[0], "MW marker", "MW markers"), (c[1], "lane label", "lane labels"),
+                                     (c[2], "custom marker", "custom markers"), (c[3], "shape", "shapes"),
+                                     (c[4] if len(c) > 4 else 0, "densitometry box", "densitometry boxes")):
+                    if n:
+                        parts.append("%d %s" % (n, one if n == 1 else many))
+                if not parts:
+                    return ""
+                return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+
+            def _annotations_outside(self, moved, W, H):
+                """How many of the moved items (_live_annotations_moved) would be off a W x H
+                picture (custom markers / shapes) or past its top / bottom (MW markers)."""
+                n = 0
+                for m in moved.get('custom_markers', []) or []:
+                    try:
+                        if not (-1 <= float(m[0]) <= W + 1 and -1 <= float(m[1]) <= H + 1):
+                            n += 1
+                    except Exception:
+                        pass
+                for sd in moved.get('custom_shapes', []) or []:
+                    try:
+                        if 'rect' in sd:
+                            x, y, w, h = [float(t) for t in sd['rect']]; pts = [(x, y), (x + w, y + h)]
+                        else:
+                            pts = [sd['start'], sd['end']]
+                        if all(not (-1 <= float(px) <= W + 1 and -1 <= float(py) <= H + 1) for px, py in pts):
+                            n += 1
+                    except Exception:
+                        pass
+                for k in ('left_markers', 'right_markers'):
+                    n += sum(1 for y, _t in moved.get(k, []) or [] if not (-1 <= float(y) <= H + 1))
+                n += sum(1 for x, _t in moved.get('top_markers', []) or [] if not (-1 <= float(x) <= W + 1))
+                return n
+
+            def open_layers_as_main(self, layers, name=None, markers=None):
+                """Open several images as separate images (v9.9.7, Multi-Image Overlay > Open in
+                GBA > Separate Images). layers = [(QImage, x, y, adjustments, name)], the first
+                one the size of the whole picture: it becomes Image 1 (the open image, Main =
+                all of them), the others Image 2, Image 3 ... at (x, y). Returns True when done."""
+                if not layers:
+                    return False
+                q0, _x0, _y0, adj0, _n0 = layers[0]
+                if not self.open_picture_as_main(q0, name):
+                    return False
+                self._suppress_state_save = True
+                try:
+                    if not self._adopt_main_as_image1():
+                        self.clear_image1()                 # a copied picture held the slot
+                        self._adopt_main_as_image1()
+                    self.image1_adjustments = self._layer_adjustments_from(self.image1_original, adj0)
+                    self._layer1_user_filled = True
+                    self._layer1_opaque_picture = bool(adj0.get('opaque_picture', False))
+                    if hasattr(self, 'image1_blend_slider'):
+                        self.image1_blend_slider.setValue(int(adj0.get('mixing', 100)))
+                    self._update_overlay_preview(1)
+                    if hasattr(self, 'blend_slider'):
+                        self.blend_slider.setValue(100)
+                        if hasattr(self, 'blend_value_label'):
+                            self.blend_value_label.setText("100%")
+                    for k, (q, x, y, adj, _nm) in enumerate(layers[1:], start=2):
+                        if k > 2:
+                            self._add_layer_slot(k)
+                        setattr(self, f'image{k}_annotations', None)
+                        setattr(self, f'image{k}_original', q)
+                        setattr(self, f'_layer{k}_built_key', None)
+                        self._layer_sync_source(k)
+                        if adj.get('opaque_picture'):
+                            self._mark_layer_opaque(k)
+                        setattr(self, f'_layer{k}_user_filled', True)
+                        setattr(self, f'_layer{k}_copied_for_place', False)
+                        setattr(self, f'image{k}_adjustments', self._layer_adjustments_from(q, adj))
+                        self.reset_layer_transform(k)
+                        bs = getattr(self, f'image{k}_blend_slider', None)
+                        if bs is not None:
+                            bs.setValue(int(adj.get('mixing', 100)))
+                        self._set_layer_position(k, (float(x), float(y)), exact=True)
+                        try:
+                            self.adjustment_context_combo.model().item(k).setEnabled(True)
+                        except Exception:
+                            pass
+                        self._update_overlay_preview(k)
+                    self._overlay_content_cache = {}
+                    # each image the size of what it shows (Image 1 came the size of the whole
+                    # picture), so the Transform tools work on the gel itself
+                    for _k in range(1, len(layers) + 1):
+                        self._layer_trim_transparent(_k)
+                    self._update_overlay_slider_ranges()
+                    self._sync_adjustment_targets()
+                    self._update_overlay_size_labels()
+                    # v9.9.7: markers saved with the files, as custom markers and shapes
+                    if markers:
+                        n_m = 0
+                        for k, mk in enumerate(markers[:len(layers)], start=1):
+                            if mk and mk[0] and mk[1] is not None:
+                                n_m += self._bring_file_markers(k, mk[0], mk[1])
+                        if n_m:
+                            try:
+                                self._apply_recommended_padding()
+                            except Exception:
+                                log_traceback()
+                    self.is_modified = True
+                finally:
+                    self._suppress_state_save = False
+                self.update_live_view()
+                self.save_state()
+                return True
+
+            def _paste_as_layer(self, img, placement, ann=None, src_path=None, allow_multi=True,
+                                as_made=False, quiet_merge=False):
                 """Add `img` as the Image 2 layer beside (placement right/left/top/bottom) or
                 on top of ('overlap') the current image, extending the padding to fit.
                 `ann`: markers saved with the image (_overlay_annotations_from_file); the
-                user picks which of them come along, as with Copy Current + Place."""
+                user picks which of them come along, as with Copy Current + Place.
+                With two images already on the canvas the user may open all three in
+                Multi-Image Overlay instead (allow_multi). `as_made`: a picture made in the
+                program (no automatic invert); `quiet_merge`: two images already on the
+                canvas are merged without asking (a status note says so)."""
                 if img is None or img.isNull():
                     QMessageBox.information(self, "Add Image", "There is no image to add.")
                     return False
-                if self._overlay_layer_placed(2):
+                _slot = 2
+                if self._overlay_layer_placed(2) and allow_multi:
+                    ch = self._ask_third_image()
+                    if ch is None:
+                        return False
+                    if ch == 'layer':
+                        _slot = self._next_layer_number()
+                    elif ch == 'multi':
+                        self._open_multi_with_new_image(img, src_path)
+                        return False
+                    else:
+                        # 'other': merge the two (below, without asking again)
+                        self.finalize_combined_image(quiet=True)
+                        if self._overlay_layers_live():
+                            return False
+                        self._image1_shadows_master = True
+                elif self._overlay_layer_placed(2) and quiet_merge:
+                    # v9.9.7: the images on the canvas stay as they are; the new picture is
+                    # the next image layer (Image 3, Image 4 ...)
+                    _slot = self._next_layer_number()
+                elif self._overlay_layer_placed(2):
                     # v9.9.5: a figure holds two images at a time. The two already on the
                     # canvas are merged first (Rasterize); the result then becomes Image 1 and
                     # the new image Image 2, as for any paste / drop.
@@ -43441,12 +50239,14 @@ if __name__ == "__main__":
                     # the Image 1 buffer only holds a picture that is now merged into the image
                     self._image1_shadows_master = True
                 if ann:
-                    prev = getattr(self, 'image2_annotations', None)
-                    self.image2_annotations = ann
+                    if _slot > 2:
+                        self._add_layer_slot(_slot)
+                    prev = getattr(self, f'image{_slot}_annotations', None)
+                    setattr(self, f'image{_slot}_annotations', ann)
                     try:
-                        ok = self._ask_overlay_annotation_choice(2)
+                        ok = self._ask_overlay_annotation_choice(_slot)
                     finally:
-                        self.image2_annotations = prev
+                        setattr(self, f'image{_slot}_annotations', prev)
                     if not ok:
                         return False
                     if not ann.get('include'):
@@ -43455,26 +50255,27 @@ if __name__ == "__main__":
                 # One undo step for the whole paste (layer + padding), like Rasterize.
                 self._suppress_state_save = True
                 # v9.9.5.1: a GBA project file keeps its own saved Invert setting
-                self._paste_saved_adjustments = self._saved_adjustments_for_file(src_path)
+                self._paste_saved_adjustments = ({'is_inverted': False} if as_made
+                                                 else self._saved_adjustments_for_file(src_path))
                 try:
-                    done = self._paste_as_layer_impl(img, placement)
+                    done = self._paste_as_layer_impl(img, placement, idx=_slot)
                     if done and ann:
-                        self.image2_annotations = ann
+                        setattr(self, f'image{_slot}_annotations', ann)
                         # v9.9.5.1: the chosen items are added right away as editable items
                         # that follow the image; it is moved out until its labels clear the
                         # current image's labels, then the padding is set as Set Recommended
                         # Values would.
-                        self._materialize_layer_annotations(2)
-                        self._separate_layer_from_labels(2, placement)
+                        self._materialize_layer_annotations(_slot)
+                        self._separate_layer_from_labels(_slot, placement)
                     if done:
-                        self._make_room_for_layers([2])
+                        self._make_room_for_layers([_slot])
                         self._apply_recommended_padding()
                     return done
                 finally:
                     self._suppress_state_save = False
                     self.update_live_view()
 
-            def _paste_as_layer_impl(self, img, placement):
+            def _paste_as_layer_impl(self, img, placement, idx=2):
                 # Leave Interactive Alignment / an Overlay adjustment context first: both hold
                 # on to the Image 2 that is about to be replaced (stale sliders, selection box).
                 if getattr(self, 'overlay_mode_active', False):
@@ -43489,34 +50290,47 @@ if __name__ == "__main__":
                 adopted = self._adopt_main_as_image1()
                 if adopted:
                     self.apply_all_adjustments(save_history=False)
-                self.image2_annotations = None
-                self.image2_original = img
-                self._layer2_user_filled = True
-                self.image2_adjustments = self._get_default_adjustments(for_image=img)
+                if idx > 2:
+                    self._add_layer_slot(idx)
+                setattr(self, f'image{idx}_annotations', None)
+                setattr(self, f'image{idx}_original', img)
+                setattr(self, f'_layer{idx}_user_filled', True)
+                setattr(self, f'_layer{idx}_copied_for_place', False)
+                setattr(self, f'image{idx}_adjustments', self._get_default_adjustments(for_image=img))
                 # same polarity rule as the main image and File-loaded overlays; a file
                 # saved by GBA keeps the Invert setting it was saved with
                 _saved = getattr(self, '_paste_saved_adjustments', None) or {}
                 self._paste_saved_adjustments = None
                 _inv = _saved.get('is_inverted')
+                _auto_inv = _inv is None
                 if _inv is None:
                     _inv = self._auto_polarity_inverted(img, kind='overlay')
                 if _inv:
-                    self.image2_adjustments['is_inverted'] = True
+                    getattr(self, f'image{idx}_adjustments')['is_inverted'] = True
+                    if _auto_inv:
+                        self._queue_optimize_after_invert(idx)
                 try:
                     _mx = int(self._level_max_for_image(img))
                     for _k in ('levels_gamma', 'channel_mixer', 'unsharp_mask', 'clahe'):
                         if isinstance(_saved.get(_k), dict):
-                            _v = dict(self.image2_adjustments.get(_k) or {}); _v.update(_saved[_k])
+                            _v = dict(getattr(self, f'image{idx}_adjustments').get(_k) or {}); _v.update(_saved[_k])
                             if _k == 'levels_gamma':
-                                _v['black_point'] = max(0, min(_mx, int(_v.get('black_point', 0))))
-                                _v['white_point'] = max(0, min(_mx, int(_v.get('white_point', _mx))))
-                            self.image2_adjustments[_k] = _v
+                                _v = gba_fit_saved_levels(_saved[_k], _mx)
+                                _v.setdefault('gamma', 100)
+                            getattr(self, f'image{idx}_adjustments')[_k] = _v
                 except Exception:
                     log_traceback()
-                self.reset_overlay2_transform()          # 100% size, no rotation, centred
+                self.reset_layer_transform(idx)          # 100% size, no rotation, centred
                 # Beside: shown exactly (100%). On top: half blended so both are visible.
                 want_mix = 50 if placement == 'overlap' else 100
-                if hasattr(self, 'blend_slider'):
+                if idx > 2:
+                    # Image 3, 4 ...: its own Mixing %, so the images already there keep theirs
+                    _g = self.blend_slider.value() if hasattr(self, 'blend_slider') else 100
+                    _own = int(min(100, round(want_mix * 100.0 / max(1, _g))))
+                    _bs = getattr(self, f'image{idx}_blend_slider', None)
+                    if _bs is not None:
+                        _bs.setValue(_own)
+                elif hasattr(self, 'blend_slider'):
                     self.blend_slider.setValue(want_mix)
                     if hasattr(self, 'blend_value_label'):
                         self.blend_value_label.setText(f"{want_mix}%")
@@ -43529,8 +50343,8 @@ if __name__ == "__main__":
                 x0, y0, x1, y1 = cl, ct, W - cr, H - cb              # the current image content
                 # Place by the layer's VISIBLE box (its own transparent border is not
                 # counted): put it at 0,0, measure, then move it to where it belongs.
-                self._set_layer_position(2, (0, 0))
-                b = self._layer_polygon_image(2).boundingRect()
+                self._set_layer_position(idx, (0, 0))
+                b = self._layer_polygon_image(idx).boundingRect()
                 bw, bh = b.width(), b.height()
                 gap = 10
                 if placement == 'overlap':
@@ -43540,19 +50354,24 @@ if __name__ == "__main__":
                     # padding) stay clear of the pasted picture; aligned with its content.
                     want = {'right': (W + gap, y0), 'left': (-gap - bw, y0),
                             'top': (x0, -gap - bh), 'bottom': (x0, H + gap)}[placement]
-                self._set_layer_position(2, (want[0] - b.left(), want[1] - b.top()))
+                self._set_layer_position(idx, (want[0] - b.left(), want[1] - b.top()))
                 try:
-                    self.adjustment_context_combo.model().item(2).setEnabled(True)
+                    self.adjustment_context_combo.model().item(idx).setEnabled(True)
                 except Exception:
                     pass
                 self._update_overlay_size_labels()
-                self._update_overlay_preview(2)
-                self._make_room_for_layers([2])          # Transform > Padding, auto-sized
+                self._update_overlay_preview(idx)
+                self._make_room_for_layers([idx])          # Transform > Padding, auto-sized
                 self.is_modified = True
                 self.update_live_view()
                 where = dict(right="to the right of", left="to the left of", top="above",
                              bottom="below", overlap="on top of")[placement]
-                if self._composite_mode():
+                if idx > 2:
+                    self.show_mode_status(
+                        f"New image placed {where} the current images as Image {idx} (Overlap Images tab; "
+                        f"Adjustment Target: Overlay {idx} changes it alone). Move/Resize moves it; "
+                        f"Save keeps every image.")
+                elif self._composite_mode():
                     self.show_mode_status(
                         f"New image placed {where} the current image. The current image is now Image 1 "
                         f"and the new one Image 2; Main Image is both together (Adjustment Target: "
@@ -43565,6 +50384,14 @@ if __name__ == "__main__":
 
             def paste_image(self):
                 """Handle pasting image from clipboard."""
+                try:
+                    _all = [p for p in self._droppable_images(QApplication.clipboard().mimeData())
+                            if os.path.isfile(p)]
+                except Exception:
+                    _all = []
+                if len(_all) >= 2:                  # several copied image files
+                    self._handle_dropped_images(_all, "pasted")
+                    return
                 if self.image_master is not None and not self.image_master.isNull():
                     pasted = self._clipboard_qimage()
                     if pasted is None:
@@ -43590,21 +50417,16 @@ if __name__ == "__main__":
                     # Replacing: same unsaved-changes check as Open and drag-and-drop.
                     if not self.prompt_save_if_needed():
                         return
-                self.is_modified = True
-                self._adjustment_context_to_main()
-                self.reset_image() # Clear previous state first
-                self._unplace_layers_for_new_image()
-                self.load_image_from_clipboard()
-                self._update_overlay_slider_ranges()
-                # UI updates (label size, sliders) should happen within load_image_from_clipboard
-                self.update_live_view()
-                self.save_state() # Save state after pasting
+                self._replace_main_image()
             
-            def load_image_from_clipboard(self):
+            def load_image_from_clipboard(self, given=None, given_name=None):
                 """
                 Load an image from the clipboard into self.image, preserving format.
                 Prioritizes file paths over raw image data to handle macOS file copying correctly.
                 If loaded from a file path, attempts to load an associated config file.
+                `given`: load this QImage instead (a picture made in the program, such as the
+                Multi-Image Overlay merge): shown exactly as it is (no automatic invert), with
+                no file behind it, and the clipboard is not touched.
                 """
                 # Check for unsaved changes before proceeding
                 # if not self.prompt_save_if_needed(): # Optional: uncomment if needed
@@ -43613,12 +50435,16 @@ if __name__ == "__main__":
                 self.reset_image() # Clear previous state first
 
                 clipboard = QApplication.clipboard()
-                mime_data = clipboard.mimeData()
+                mime_data = QMimeData() if given is not None else clipboard.mimeData()
                 if mime_data is None:
                     QMessageBox.information(self, "Paste", "The clipboard is empty.")
                     return
                 loaded_image = None
                 source_info = "Clipboard" # Default source
+                if given is not None:
+                    loaded_image = QImage(given)
+                    source_info = given_name or "Merged image"
+                    self.image_path = None
                 config_loaded_from_paste = False # Flag to track if config was loaded
                 paste_loaded_config_data = None  # Holds the loaded config for final marker re-assert
                 
@@ -43634,10 +50460,8 @@ if __name__ == "__main__":
 
                             if loaded_image.isNull():
                                 try:
-                                    pil_image = Image.open(file_path)
-                                    # Use our numpy converter which correctly handles 16-bit arrays
-                                    np_array = np.array(pil_image)
-                                    loaded_image = self.numpy_to_qimage(np_array)
+                                    # Pillow, with the colors in the right order (16-bit kept)
+                                    loaded_image = self._pil_file_qimage(file_path)
                                     if loaded_image.isNull():
                                         loaded_image = None # Ensure it's None if conversion failed
                                     else:
@@ -43717,15 +50541,20 @@ if __name__ == "__main__":
                     self.image = loaded_image
 
                     # --- ADDED: Auto-invert 16-bit (Only if no config loaded) ---
-                    if not config_loaded_from_paste:
+                    if given is not None:
+                        self.main_image_is_inverted = False     # a finished picture: as made
+                        self._dens_polarity_user = None
+                    elif not config_loaded_from_paste:
                         # polarity from the picture itself (not just its bit depth)
                         self.main_image_is_inverted = self._auto_polarity_inverted(self.image)
+                        if self.main_image_is_inverted:
+                            self._queue_optimize_after_invert(0)
                     # -----------------------------------------------------------
 
                     # Initialize backups
                     self._clear_font_reference()   # content changed: fonts follow the new canvas
                     self.image_master = self.image.copy()
-                    self.original_image = self.image.copy()
+                    self.original_image = QImage(self.image)
                     # A DIFFERENT picture is now the master, so any Image 1 still sitting in
                     # the buffer is no longer a duplicate of it and must not suppress it.
                     self._image1_shadows_master = False
@@ -43734,8 +50563,8 @@ if __name__ == "__main__":
                     self._oligo_layout_memory = {}   # remembered callout labels belong to the old image
                     self._image_load_serial = getattr(self, '_image_load_serial', 0) + 1
                     self.image_before_padding = None
-                    self.image_contrasted = self.image.copy()
-                    self.image_before_contrast = self.image.copy()
+                    self.image_contrasted = QImage(self.image)
+                    self.image_before_contrast = QImage(self.image)
                     self.image_padded = False
                     self._update_level_slider_ranges_and_defaults()
                     # self.image_path is set earlier if loaded from file
@@ -43884,6 +50713,10 @@ if __name__ == "__main__":
                     return ""             # empty/blank value → render nothing (no symbol)
                 if not sym:
                     return v
+                if side == 'middle':
+                    # v9.9.7: sizes between two images (or on the ladder): a tick on both sides
+                    s0 = getattr(self, 'marker_symbol', '⎯')
+                    return f"← {v} →" if s0 == 'arrow' else f"{sym} {v} {sym}"
                 return f"{v} {sym}" if side == 'left' else f"{sym} {v}"
 
             def marker_baseline_offset(self, fm, text):
@@ -43934,30 +50767,38 @@ if __name__ == "__main__":
 
             IMAGE_DROP_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff')
 
-            def _first_droppable_image(self, mime_data):
-                """Return the first local image path in a drag payload, else None.
+            def _droppable_images(self, mime_data):
+                """Every local image path in a drag / clipboard payload, in order ([] if none).
 
                 Scans EVERY url rather than just the first: dragging a multi-file
                 selection out of Explorer can lead with a non-image, and some shell
                 sources put a non-local url first. Falls back to the plain-text payload,
                 which is all certain Windows shell extensions and file managers provide.
                 """
+                out = []
                 try:
+                    if mime_data is None:
+                        return out
                     if mime_data.hasUrls():
                         for url in mime_data.urls():
                             if not url.isLocalFile():
                                 continue
                             path = url.toLocalFile()
-                            if path.lower().endswith(self.IMAGE_DROP_EXTENSIONS):
-                                return path
-                    if mime_data.hasText():
+                            if path.lower().endswith(self.IMAGE_DROP_EXTENSIONS) and path not in out:
+                                out.append(path)
+                    if not out and mime_data.hasText():
                         candidate = mime_data.text().strip().strip('"').strip()
                         if (candidate.lower().endswith(self.IMAGE_DROP_EXTENSIONS)
                                 and os.path.isfile(candidate)):
-                            return candidate
+                            out.append(candidate)
                 except Exception:
                     log_traceback()
-                return None
+                return out
+
+            def _first_droppable_image(self, mime_data):
+                """The first local image path in a drag payload, else None."""
+                ps = self._droppable_images(mime_data)
+                return ps[0] if ps else None
 
             def _claim_window_wide_file_drops(self):
                 """Stop child widgets swallowing dropped files.
@@ -44021,7 +50862,12 @@ if __name__ == "__main__":
                     event.ignore()
 
             def dropEvent(self, event):
-                """Handle dropping the file."""
+                """Handle dropping the file (two or more: _handle_dropped_images)."""
+                _all = [p for p in self._droppable_images(event.mimeData()) if os.path.isfile(p)]
+                if len(_all) >= 2:
+                    event.acceptProposedAction()
+                    QTimer.singleShot(0, lambda ps=_all: self._handle_dropped_images(ps, "dropped"))
+                    return
                 file_path = self._first_droppable_image(event.mimeData())
                 if not file_path:
                     event.ignore()
@@ -44035,43 +50881,232 @@ if __name__ == "__main__":
                 # (Finder / Explorer) waiting.
                 QTimer.singleShot(0, lambda fp=file_path: self._handle_dropped_image(fp))
 
+            # ---- two or more image files dropped / pasted on the main window (v9.9.7) ----
+            def _ask_multi_images(self, paths, what):
+                """Window for several dropped / pasted image files: their order (drag to
+                reorder, Sort by Name, Reverse) and what to do: open them in Multi-Image
+                Overlay, place them side by side (or one below the other) in that order as
+                one new image (by default each one kept a separate image); Remove leaves an
+                image out. Returns a dict or None (Cancel)."""
+                dlg = ManagedDialog(self._modal_dialog_parent())
+                dlg.setWindowTitle("Several Images")
+                lay = QVBoxLayout(dlg); lay.setSpacing(8); lay.setContentsMargins(16, 14, 16, 12)
+                lay.addWidget(QLabel(f"{len(paths)} images were {what}. Their order (drag to change it):"))
+                lst = QListWidget()
+                lst.setDragDropMode(QAbstractItemView.InternalMove)
+                for p in paths:
+                    it = QListWidgetItem(os.path.basename(p)); it.setData(Qt.UserRole, p); it.setToolTip(p)
+                    lst.addItem(it)
+                lst.setMinimumHeight(min(220, 26 * len(paths) + 10))
+                lay.addWidget(lst)
+                ob = _FlowLayout(None, 6, 4)
+                sort_b = QPushButton("Sort by Name"); rev_b = QPushButton("Reverse")
+                rem_b = QPushButton("Remove")
+                rem_b.setToolTip("Leave the selected image(s) out")
+                lst.setSelectionMode(QAbstractItemView.ExtendedSelection)
+                ob.addWidget(sort_b); ob.addWidget(rev_b); ob.addWidget(rem_b)
+                lay.addLayout(ob)
+
+                def _order():
+                    return [lst.item(i).data(Qt.UserRole) for i in range(lst.count())]
+
+                def _refill(ps):
+                    lst.clear()
+                    for p in ps:
+                        it = QListWidgetItem(os.path.basename(p)); it.setData(Qt.UserRole, p); it.setToolTip(p)
+                        lst.addItem(it)
+                sort_b.clicked.connect(lambda: _refill(sorted(_order(), key=lambda p: os.path.basename(p).lower())))
+                rev_b.clicked.connect(lambda: _refill(list(reversed(_order()))))
+
+                def _remove_sel():
+                    rows = sorted((lst.row(it) for it in lst.selectedItems()), reverse=True)
+                    if not rows and lst.currentRow() >= 0:
+                        rows = [lst.currentRow()]
+                    for r_ in rows:
+                        if lst.count() > 1:          # at least one image stays
+                            lst.takeItem(r_)
+                    rem_b.setEnabled(lst.count() > 1)
+                rem_b.clicked.connect(_remove_sel)
+                rb_mio = QRadioButton("Open them in Multi-Image Overlay (line up by MW marker, overlap, colors)")
+                rb_row = QRadioButton("Place them in this order as one new image:")
+                lay_combo = QComboBox()
+                lay_combo.addItem("Side by side (left to right)", "right")
+                lay_combo.addItem("One below the other (top to bottom)", "below")
+                lay_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+                grp = QButtonGroup(dlg)
+                for b in (rb_mio, rb_row):
+                    grp.addButton(b)
+                lay.addWidget(rb_mio)
+                r = QHBoxLayout(); r.setSpacing(8); r.addWidget(rb_row); r.addWidget(lay_combo, 1); lay.addLayout(r)
+                sep = QCheckBox("Keep each one a separate image (Image 1, Image 2, Image 3 ...)")
+                sep.setToolTip("Each image stays its own image on the Overlap Images tab, placed in this "
+                               "order: move, resize, crop or adjust any of them later.\nSave keeps every "
+                               "image (one file each, next to the project).")
+                _sr = QHBoxLayout(); _sr.setContentsMargins(24, 0, 0, 0); _sr.addWidget(sep); lay.addLayout(_sr)
+                sep.setChecked(True)
+                self._multi_images_separate_cb = sep          # tests
+                has_open = self.image_master is not None and not self.image_master.isNull()
+                inc = QCheckBox("Start with the image that is open now")
+                inc.setChecked(False); inc.setVisible(has_open)
+                inc.setToolTip("The open image comes first (Multi-Image Overlay: as the Reference).")
+                lay.addWidget(inc)
+                rb_mio.setChecked(True)
+                # v9.9.7: markers and labels saved with the files (GBA projects)
+                has_mk = any(self._file_has_saved_markers(p) for p in paths)
+                mk = QCheckBox("Bring the markers and labels saved with the images (as custom markers "
+                               "and shapes that follow each image)")
+                mk.setToolTip("MW labels, lane labels, custom markers and shapes saved with each image "
+                              "(its _config file) are added as editable custom markers and shapes, "
+                              "placed where they belong on that image. Separate images only "
+                              "(Multi-Image Overlay: Open in GBA ▸ Separate Images).")
+                mk.setChecked(False); mk.setVisible(has_mk)
+                lay.addWidget(mk)
+                self._multi_images_markers_cb = mk            # tests
+
+                def _sync(_x=None):
+                    lay_combo.setEnabled(rb_row.isChecked())
+                    sep.setEnabled(rb_row.isChecked())
+                    mk.setEnabled(rb_mio.isChecked() or sep.isChecked())
+                for b in (rb_mio, rb_row):
+                    b.toggled.connect(_sync)
+                sep.toggled.connect(_sync)
+                _sync()
+                bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+                bb.accepted.connect(dlg.accept); bb.rejected.connect(dlg.reject)
+                lay.addWidget(bb)
+                self._multi_images_dialog_widgets = (lst, rb_mio, rb_row, lay_combo, rem_b, inc, sort_b, rev_b)  # tests
+                if dlg.exec() != QDialog.Accepted:
+                    return None
+                return {'action': 'mio' if rb_mio.isChecked() else 'row',
+                        'paths': _order(), 'layout': lay_combo.currentData() or 'right',
+                        'with_open': bool(has_open and inc.isChecked()),
+                        'separate': bool(rb_row.isChecked() and sep.isChecked()),
+                        'markers': bool(has_mk and mk.isChecked() and mk.isEnabled())}
+
+            def _handle_dropped_images(self, paths, what="dropped"):
+                """Two or more image files dropped or pasted on the main window."""
+                ch = self._ask_multi_images(paths, what)
+                if ch is None:
+                    return
+                ps = ch['paths']
+                if ch['action'] == 'first':
+                    self._handle_dropped_image(ps[0])
+                    return
+                if ch['action'] == 'mio':
+                    old = getattr(self, '_multi_overlay_dlg', None)
+                    try:
+                        fresh = old is None or not old.isVisible()
+                    except RuntimeError:
+                        fresh = True
+                    dlg = self.open_multi_image_overlay(paths=[])
+                    if fresh and not ch['with_open']:
+                        while dlg.rows:
+                            dlg.select(0); dlg._remove_selected()
+                        dlg._undo.clear()
+                    dlg._add_paths(ps)
+                    dlg._bring_markers = bool(ch.get('markers'))
+                    dlg._update_buttons()
+                    return
+                if ch.get('separate'):
+                    layers = self._merge_images_in_row(ps, ch['layout'], ch['with_open'], separate=True)
+                    if not layers:
+                        QMessageBox.warning(self, "Several Images", "The images could not be read.")
+                        return
+                    marks = list(getattr(self, '_last_row_layer_maps', None) or []) if ch.get('markers') else None
+                    base = os.path.splitext(os.path.basename(ps[0]))[0]
+                    if self.open_layers_as_main(layers, base + "_images", markers=marks):
+                        self.show_mode_status(f"{len(layers)} images placed "
+                                              + ("side by side" if ch['layout'] == 'right' else "one below the other")
+                                              + f" as Image 1 to Image {len(layers)} (Overlap Images tab). "
+                                              "Save keeps every image.")
+                    return
+                q = self._merge_images_in_row(ps, ch['layout'], ch['with_open'])
+                if q is None:
+                    QMessageBox.warning(self, "Several Images", "The images could not be read.")
+                    return
+                base = os.path.splitext(os.path.basename(ps[0]))[0]
+                if self.open_picture_as_main(q, base + ("_side_by_side" if ch['layout'] == 'right' else "_stacked")):
+                    self.show_mode_status(f"{len(ps) + (1 if ch['with_open'] else 0)} images placed "
+                                          + ("side by side" if ch['layout'] == 'right' else "one below the other")
+                                          + ", in the chosen order. Save keeps the picture as a file.")
+
+            def _merge_images_in_row(self, paths, layout='right', with_open=False, separate=False):
+                """One picture of the images placed side by side ('right') or one below the
+                other ('below') in the given order -- the Multi-Image Overlay placement and
+                merge (same gap, bit depth kept), without showing that window."""
+                d = MultiImageOverlayDialog(self, self._modal_dialog_parent())
+                try:
+                    i = d.place_combo.findData(layout)
+                    d.place_combo.setCurrentIndex(max(0, i))
+                    if with_open:
+                        d._add_current()
+                    d._add_paths(paths)
+                    if separate:          # [(QImage, x, y, adjustments, name)], see _layers_for_main
+                        self._last_row_layer_maps = None
+                        if len(d.rows) < 2:
+                            return None
+                        out = d._layers_for_main()
+                        self._last_row_layer_maps = list(getattr(d, '_last_layer_maps', None) or [])
+                        return out
+                    return d.merged_qimage() if len(d.rows) >= 2 else None
+                except Exception:
+                    log_traceback()
+                    return None
+                finally:
+                    try:
+                        d.close(); d.deleteLater()
+                    except Exception:
+                        pass
+
             def _handle_dropped_image(self, file_path):
                 """A dropped image file: with an image open, ask Replace / Place as Overlay
                 (same window as Paste); otherwise open it."""
+                self._open_file_asking(file_path, "Drop Image")
+
+            def _open_file_asking(self, file_path, what="Load Image"):
+                """v9.9.7: open a file the user picked (Load Image, drop). With an image open:
+                Replace it, Place the new one as an overlay, or open both in Multi-Image
+                Overlay (one question; a project's own layers simply load with Replace)."""
                 if self.image_master is not None and not self.image_master.isNull():
-                    choice = self._ask_paste_placement()
+                    choice = self._ask_paste_placement(allow_multi=True)
                     if choice is None:
-                        return
+                        return False
                     if choice != 'replace':
                         img = self._read_image_file_qimage(file_path)
                         if img is None:
-                            QMessageBox.warning(self, "Drop Image", self._file_read_error_text(file_path))
-                            return
-                        self._paste_as_layer(img, choice,
-                                             self._overlay_annotations_from_file(file_path, img),
-                                             src_path=file_path)
-                        return
+                            QMessageBox.warning(self, what, self._file_read_error_text(file_path))
+                            return False
+                        if choice == 'multi':
+                            self._open_multi_with_new_image(img, file_path)
+                            return True
+                        # the question above already offered Multi-Image Overlay: with images
+                        # on the canvas the new one is the next image (Image 3 ...), no merge
+                        return bool(self._paste_as_layer(img, choice,
+                                                         self._overlay_annotations_from_file(file_path, img),
+                                                         src_path=file_path, allow_multi=False,
+                                                         quiet_merge=True))
                 # Check for unsaved changes before loading the new file
                 if not self.prompt_save_if_needed():
-                    return
-
+                    return False
                 self.open_image_from_path(file_path)
-                    
-            def load_image(self):
-                """Opens file dialog to select an image."""
-                # Check for unsaved changes
-                if not self.prompt_save_if_needed():
-                    return
+                return True
 
+            def load_image(self):
+                """Opens file dialog to select one image or several. One: with an image open,
+                asks whether the new one replaces it or comes as an overlay (or opens
+                Multi-Image Overlay). Several (v9.9.7): the same choice as dropping several
+                files (order, side by side / one below the other, separate images)."""
                 options = QFileDialog.Options()
-                file_path, _ = QFileDialog.getOpenFileName(
-                    self, "Open Image File", gba_last_dir(),
+                paths, _ = QFileDialog.getOpenFileNames(
+                    self, "Open Image File(s)", gba_last_dir(),
                     "Image Files (*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.PNG *.JPG *.JPEG *.BMP *.TIF *.TIFF)",
                     options=options
                 )
-                
-                if file_path:
-                    self.open_image_from_path(file_path)
+                paths = [p for p in (paths or []) if p]
+                if len(paths) >= 2:
+                    self._handle_dropped_images(paths, "selected")
+                elif paths:
+                    self._open_file_asking(paths[0])
 
             def _file_read_error_text(self, file_path):
                 """User-facing reason an image could not be opened. Probes the file directly
@@ -44173,10 +51208,8 @@ if __name__ == "__main__":
                 if loaded_image.isNull():
                     # Try loading with Pillow as fallback
                     try:
-                        pil_image = Image.open(self.image_path)
-                        # Use our numpy converter which correctly handles 16-bit arrays
-                        np_array = np.array(pil_image)
-                        loaded_image = self.numpy_to_qimage(np_array)
+                        # Pillow, with the colors in the right order (16-bit kept)
+                        loaded_image = self._pil_file_qimage(self.image_path)
                         if loaded_image.isNull():
                             raise ValueError("Pillow/NumPy could not convert to QImage.")
                     except Exception as e_pil:
@@ -44206,14 +51239,28 @@ if __name__ == "__main__":
                     _cfg = os.path.join(os.path.dirname(file_path),
                                         (_bn.replace("_original", "_config.txt") if _bn.endswith("_original")
                                          else _bn + "_config.txt"))
-                    if os.path.exists(_cfg):
+                    _keep = getattr(self, '_open_as_made', None)
+                    self._open_as_made = None
+                    if _keep and os.path.normcase(os.path.abspath(_keep)) == os.path.normcase(os.path.abspath(file_path)):
+                        # a picture just made by the program (Multi-Image Overlay): as made
+                        self._dens_polarity_user = None
+                        self.main_image_is_inverted = False
+                    elif _bn.endswith("_modified") and os.path.exists(os.path.join(
+                            os.path.dirname(file_path), _bn[:-len("_modified")] + "_config.txt")):
+                        # v9.9.7: a GBA _modified picture is the image as it was shown (its
+                        # settings are in its pixels): opened exactly like that, never inverted
+                        self._dens_polarity_user = None
+                        self.main_image_is_inverted = False
+                    elif os.path.exists(_cfg):
                         self._dens_polarity_user = None
                         self.main_image_is_inverted = self.image.format() == QImage.Format_Grayscale16
                     else:
                         self.main_image_is_inverted = self._auto_polarity_inverted(self.image)
+                        if self.main_image_is_inverted:
+                            self._queue_optimize_after_invert(0)
                     # -------------------------------------------
 
-                    self.original_image = self.image.copy() # Keep a pristine copy of the initially loaded image
+                    self.original_image = QImage(self.image) # Keep a pristine copy of the initially loaded image
                     self.image_master = self.image.copy()   # Master copy for resets
                     # A DIFFERENT picture is now the master, so any Image 1 still sitting in
                     # the buffer is no longer a duplicate of it and must not suppress it.
@@ -44223,8 +51270,8 @@ if __name__ == "__main__":
                     self._oligo_layout_memory = {}   # remembered callout labels belong to the old image
                     self._image_load_serial = getattr(self, '_image_load_serial', 0) + 1
                     self.image_before_padding = None        # Reset padding state
-                    self.image_contrasted = self.image.copy() # Backup for contrast
-                    self.image_before_contrast = self.image.copy()
+                    self.image_contrasted = QImage(self.image) # Backup for contrast
+                    self.image_before_contrast = QImage(self.image)
                     self.image_padded = False               # Reset flag
 
                     self.setWindowTitle(f"{self.window_title}::{self.image_path}")
@@ -44395,6 +51442,14 @@ if __name__ == "__main__":
                 # before this key existed has no "mwm_labels", so the full ladder falls back
                 # to the loaded L/R values and nothing is marked hidden — exactly the old
                 # behaviour.
+                try:
+                    _lp = config_data.get("layer_mw_presets")
+                    self._layer_mw_presets = ({(int(k) if str(k).isdigit() else str(k)): str(v)
+                                               for k, v in _lp.items()}
+                                              if isinstance(_lp, dict) else {})
+                except Exception:
+                    self._layer_mw_presets = {}
+                self._preset_image_ids = None
                 mwm_labels_data = config_data.get("mwm_labels")
                 if isinstance(mwm_labels_data, dict):
                     self.mwm_label_values = [str(v) for v in (mwm_labels_data.get("values") or [])]
@@ -44471,9 +51526,36 @@ if __name__ == "__main__":
                     
                     # Explicitly set the levels/gamma sliders from the loaded config
                     lg_settings = adj_settings.get('levels_gamma', {})
+                    # v9.9.7: files saved with an overlay as the Adjustment Target stored that
+                    # overlay's levels as the Main Image's (see get_current_config): the very
+                    # same non-neutral levels as one of its images. They were applied on top of
+                    # every image (black or washed-out picture): the Main Image gets its full
+                    # range back.
+                    try:
+                        _ls = [(L.get('adjustments') or {}).get('levels_gamma') or {}
+                               for L in ((config_data.get("overlay_layers") or {}).get("layers") or [])
+                               if isinstance(L, dict)]
+                        _key = lambda d: (int(d.get('black_point', -1)), int(d.get('white_point', -1)),
+                                          int(d.get('gamma', 100)))
+                        if lg_settings and any(_key(l) == _key(lg_settings) for l in _ls) \
+                                and (int(lg_settings.get('black_point', 0)) > 0
+                                     or int(lg_settings.get('gamma', 100)) != 100
+                                     or int(lg_settings.get('white_point', 0)) not in (255, 65535)):
+                            lg_settings = {'black_point': 0, 'white_point': int(self._level_max_for_image(self.image_master)),
+                                           'gamma': 100}
+                    except Exception:
+                        log_traceback()
+                    try:
+                        lg_settings = gba_fit_saved_levels(
+                            lg_settings, self._level_max_for_image(self.image_master))
+                    except Exception:
+                        log_traceback()
                     self.black_point_slider.setValue(lg_settings.get('black_point', 0))
                     self.white_point_slider.setValue(lg_settings.get('white_point', 65535))
                     self.gamma_slider.setValue(lg_settings.get('gamma', 100))
+                    self.main_levels_gamma = {'black_point': self.black_point_slider.value(),
+                                              'white_point': self.white_point_slider.value(),
+                                              'gamma': self.gamma_slider.value()}
                     
                     self.perspective_target_ratio = adj_settings.get("perspective_target_ratio", 0.0)
                     if hasattr(self, 'perspective_ratio_input'):
@@ -44707,7 +51789,23 @@ if __name__ == "__main__":
                     if isinstance(value, dict):
                         return {make_json_serializable(k): make_json_serializable(v) for k, v in value.items()}
                     return value
-                
+
+                # v9.9.7: the Levels sliders show the Adjustment Target's values. With an
+                # overlay as the target, store them in that overlay and save the MAIN image's
+                # own levels (main_levels_gamma) as the Main Image's -- saving the sliders wrote
+                # e.g. Image 1's 16-bit levels as the Main Image's, applied on top of every
+                # image on reopening (black / washed-out picture).
+                _main_lg = {'black_point': self.black_point_slider.value(),
+                            'white_point': self.white_point_slider.value(),
+                            'gamma': self.gamma_slider.value()}
+                if getattr(self, 'adjustment_context', "Main Image") != "Main Image":
+                    try:
+                        self._save_current_ui_adjustments()
+                    except Exception:
+                        log_traceback()
+                    _main_lg = dict(getattr(self, 'main_levels_gamma', None)
+                                    or self._get_default_adjustments()['levels_gamma'])
+
                 config = {
                     "adding_white_space": {
                         "left": self.left_padding_input.text(),
@@ -44759,9 +51857,9 @@ if __name__ == "__main__":
                     "image_adjustments": {
                         "is_inverted": self.main_image_is_inverted,
                         "levels_gamma": {
-                            "black_point": self.black_point_slider.value(),
-                            "white_point": self.white_point_slider.value(),
-                            "gamma": self.gamma_slider.value()
+                            "black_point": int(_main_lg.get('black_point', 0)),
+                            "white_point": int(_main_lg.get('white_point', 255)),
+                            "gamma": int(_main_lg.get('gamma', 100))
                         },
                         "channel_mixer": self.channel_mixer_data.copy(),
                         "unsharp_mask": self.unsharp_mask_data.copy(),
@@ -44887,6 +51985,11 @@ if __name__ == "__main__":
                 # round-trip via marker_positions; this block is what lets a hidden label be
                 # un-hidden after a reload. Files saved before this key existed simply have
                 # no "mwm_labels" entry and load with nothing hidden (see apply_config).
+                try:
+                    config["layer_mw_presets"] = {str(k): str(v) for k, v in
+                                                  (getattr(self, '_layer_mw_presets', {}) or {}).items()}
+                except Exception:
+                    pass
                 config["mwm_labels"] = {
                     "values": [str(v) for v in getattr(self, 'mwm_label_values', []) or []],
                     "hidden": [int(i) for i in getattr(self, 'mwm_hidden_label_indices', []) or []],
@@ -45234,8 +52337,8 @@ if __name__ == "__main__":
 
                     # 3. Update Master Image State
                     self.image_master = padded_image.copy()
-                    self.image_before_contrast = self.image_master.copy()
-                    self.image_contrasted = self.image_master.copy()
+                    self.image_before_contrast = QImage(self.image_master)
+                    self.image_contrasted = QImage(self.image_master)
                     self.image_before_padding = None
                     self.image_padded = bool(padding_left or padding_right or padding_top or padding_bottom)
                     self.is_modified = True
@@ -45597,24 +52700,13 @@ if __name__ == "__main__":
                 # must NOT overwrite the SAVED viewer size, or the UI "forgets" its remembered
                 # size on every launch. `_suppress_viewer_resize_sync` additionally covers the
                 # transient resizes right after a layout rebuild.
-                if not getattr(self, '_app_started', False):
-                    return
-                if getattr(self, '_suppress_viewer_resize_sync', False):
-                    try:
-                        t = getattr(self, '_resize_sync_settle_timer', None)
-                        if t is not None:
-                            t.start(350)
-                    except Exception:
-                        pass
-                    return
-                nw = int(new_size.width()); nh = int(new_size.height())
-                if nw <= 0 or nh <= 0:
-                    return
-                # Snapped / maximized: the viewer size is temporary, not a new preference.
-                _snapped = self._is_window_snapped() or getattr(self, '_snap_restoring', False)
-
                 # 1) Keep densitometry boxes glued to the image: snapshot their anchors under the
                 #    OLD size (boxes are still correct there), then arm a reprojection.
+                #    v9.9.7: done for EVERY resize, before the early returns below -- those only
+                #    concern saving the viewer size. A resize at start-up, or while the panels are
+                #    rebuilt (opening a project with several images builds the Image 2, Image 3
+                #    ... controls, which resizes the viewer), left the boxes at their old screen
+                #    place on a viewer of another size.
                 try:
                     ow, oh = int(old_size.width()), int(old_size.height())
                     if ow > 0 and oh > 0 and getattr(self, 'multi_lane_definitions', None):
@@ -45634,6 +52726,22 @@ if __name__ == "__main__":
                             self._reproject_multilane_if_pending()
                 except Exception:
                     pass
+                if not getattr(self, '_app_started', False):
+                    return
+                if getattr(self, '_suppress_viewer_resize_sync', False):
+                    try:
+                        t = getattr(self, '_resize_sync_settle_timer', None)
+                        if t is not None:
+                            t.start(350)
+                    except Exception:
+                        pass
+                    return
+                nw = int(new_size.width()); nh = int(new_size.height())
+                if nw <= 0 or nh <= 0:
+                    return
+                # Snapped / maximized: the viewer size is temporary, not a new preference.
+                _snapped = self._is_window_snapped() or getattr(self, '_snap_restoring', False)
+
 
                 # 2) Mirror the CURRENT viewer size (both dimensions) into the Settings tab
                 #    (logical px = actual / ui_scale) and remember it so it persists/restores.
@@ -45698,8 +52806,7 @@ if __name__ == "__main__":
                 # shown on its own while it is the target -- otherwise it could not be seen.
                 if not getattr(self, 'is_in_dedicated_edit_mode', False):
                     return False
-                idx = {"Overlay 1 (Base)": 1, "Overlay 2 (Overlay)": 2}.get(
-                    getattr(self, 'adjustment_context', "Main Image"), 0)
+                idx = self._context_layer_idx(getattr(self, 'adjustment_context', "Main Image"))
                 if not idx:
                     return False
                 try:
@@ -45756,6 +52863,10 @@ if __name__ == "__main__":
                 except Exception:
                     pass
                 try:
+                    self._refresh_preset_image_combo()
+                except Exception:
+                    log_traceback()
+                try:
                     self._sync_layer_links()       # items that follow a placed image
                 except Exception:
                     log_traceback()
@@ -45768,8 +52879,8 @@ if __name__ == "__main__":
                     # contexts never changes the zoom or the apparent size of a layer.
                     if self.adjustment_context == "Overlay 1 (Base)":
                         image_for_view = self._compose_overlay_edit_view(1)
-                    elif self.adjustment_context == "Overlay 2 (Overlay)":
-                        image_for_view = self._compose_overlay_edit_view(2)
+                    elif self._context_layer_idx(self.adjustment_context) >= 2:
+                        image_for_view = self._compose_overlay_edit_view(self._context_layer_idx(self.adjustment_context))
                     else: # Should not happen
                         image_for_view = self.image
 
@@ -46156,12 +53267,11 @@ if __name__ == "__main__":
                 y_range_max = native_height * 2
                 
                 
-                sliders_to_update = [
-                    (getattr(self, 'image1_left_slider', None), x_range_min, x_range_max, getattr(self, 'image1_position', (0,0))[0]),
-                    (getattr(self, 'image1_top_slider', None), y_range_min, y_range_max, getattr(self, 'image1_position', (0,0))[1]),
-                    (getattr(self, 'image2_left_slider', None), x_range_min, x_range_max, getattr(self, 'image2_position', (0,0))[0]),
-                    (getattr(self, 'image2_top_slider', None), y_range_min, y_range_max, getattr(self, 'image2_position', (0,0))[1]),
-                ]
+                sliders_to_update = []
+                for _i in self._layer_ids():
+                    _p = getattr(self, f'image{_i}_position', (0, 0))
+                    sliders_to_update.append((getattr(self, f'image{_i}_left_slider', None), x_range_min, x_range_max, _p[0]))
+                    sliders_to_update.append((getattr(self, f'image{_i}_top_slider', None), y_range_min, y_range_max, _p[1]))
         
                 for slider, min_val, max_val, current_pos_val in sliders_to_update:
                     if slider:
@@ -46315,6 +53425,7 @@ if __name__ == "__main__":
                                     if self._region_target_includes(1) else None)
 
                                 painter.save()
+                                painter.setCompositionMode(self._layer_composition_mode(1))
                                 if clip_path1 is not None:
                                     painter.setClipPath(clip_path1, Qt.IntersectClip)
                                 if abs(rotation1) > 0.01:
@@ -46325,12 +53436,15 @@ if __name__ == "__main__":
                                 painter.drawImage(rect_in_canvas_space, adjusted_img1)
                                 painter.restore()
 
-                    # --- Draw Image 2 (Overlay) ---
-                    if has_img2:
-                        adjusted_img2 = getattr(self, 'image2_adjusted_preview', None)
+                    # --- Draw Image 2 (Overlay), then Image 3, Image 4 ... (v9.9.7) ---
+                    for _li in self._overlay_layer_ids():
+                        if not (getattr(self, f'image{_li}_adjusted_preview', None)
+                                and hasattr(self, f'image{_li}_position')):
+                            continue
+                        adjusted_img2 = getattr(self, f'image{_li}_adjusted_preview', None)
                         if adjusted_img2:
-                            painter.setOpacity(op2_blend)
-                            rect_in_label_space = self._get_overlay_rect_in_label_space(2)
+                            painter.setOpacity(self._layer_opacity(_li))
+                            rect_in_label_space = self._get_overlay_rect_in_label_space(_li)
                             if rect_in_label_space:
                                 rect_in_canvas_space = QRectF(
                                     rect_in_label_space.left()   * render_scale,
@@ -46338,16 +53452,18 @@ if __name__ == "__main__":
                                     rect_in_label_space.width()  * render_scale,
                                     rect_in_label_space.height() * render_scale
                                 )
-                                rotation2 = self.image2_rotation_slider.value() / 10.0 if hasattr(self, 'image2_rotation_slider') else 0.0
+                                _rs = getattr(self, f'image{_li}_rotation_slider', None)
+                                rotation2 = _rs.value() / 10.0 if _rs is not None else 0.0
 
                                 # Union clip path — Image 2 is composited exactly once through the
                                 # combined mask, so overlapping regions don't multiply blend. Only
                                 # applied when Image 2 is a chosen region target.
                                 clip_path2 = (self._build_region_clip_path(
                                     scaled_image.width(), scaled_image.height(), x_offset, y_offset)
-                                    if self._region_target_includes(2) else None)
+                                    if self._region_target_includes(_li) else None)
 
                                 painter.save()
+                                painter.setCompositionMode(self._layer_composition_mode(_li))
                                 if clip_path2 is not None:
                                     painter.setClipPath(clip_path2, Qt.IntersectClip)
                                 if abs(rotation2) > 0.01:
@@ -46425,8 +53541,8 @@ if __name__ == "__main__":
 
                 self._clear_font_reference()   # content changed: fonts follow the new canvas
                 self.image_master = new_master_image.copy()
-                self.image_before_contrast = self.image_master.copy()
-                self.image_contrasted = self.image_master.copy()
+                self.image_before_contrast = QImage(self.image_master)
+                self.image_contrasted = QImage(self.image_master)
                 self.image_before_padding = None
                 self.image_padded = False
                 self.main_image_is_inverted = False
@@ -46456,7 +53572,14 @@ if __name__ == "__main__":
                             if np.asarray(arr).shape[2] == 4:
                                 al = np.asarray(arr)[..., 3]
                                 if np.any(al == 0) and np.any(al > 0):
-                                    a[al == 0] = np.median(a[al > 0], axis=0)
+                                    # v9.9.7: measured on the picture's own box -- a frame of
+                                    # transparent padding (filled flat) made the estimator see
+                                    # a level image; the angle does not change with the crop
+                                    ys, xs = np.nonzero(al > 0)
+                                    y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+                                    a = a[y0:y1, x0:x1]; al = al[y0:y1, x0:x1]
+                                    if np.any(al == 0):
+                                        a[al == 0] = np.median(a[al > 0], axis=0)
                         except Exception:
                             pass
                     est = _G.estimate_rotation(a.astype(np.float64))
@@ -46491,10 +53614,43 @@ if __name__ == "__main__":
                 if not self._require_image("Auto rotation"):
                     return
                 _lidx = self._transform_layer_idx()
-                arr = self.qimage_to_numpy(getattr(self, f'image{_lidx}_original') if _lidx
-                                           else self.image_master)
+                src = getattr(self, f'image{_lidx}_original') if _lidx else self.image_master
+                if not _lidx and self._composite_mode():
+                    # v9.9.7: Main Image is the composite of the placed images: measure the images
+                    # as they lie on the canvas (the master alone is only the canvas under them,
+                    # whose padding could make the gel look level)
+                    try:
+                        comp = self._render_layer_composite(raw=True)
+                        if comp is not None and not comp.isNull():
+                            src = comp
+                    except Exception:
+                        log_traceback()
+                arr = self.qimage_to_numpy(src)
                 if arr is None:
                     return
+                if not _lidx and self._composite_mode() and src is not self.image_master:
+                    try:      # only the images count, not the white canvas around them
+                        mk = QImage(src.width(), src.height(), QImage.Format_Grayscale8)
+                        mk.fill(0)
+                        mp = QPainter(mk)
+                        mp.setPen(Qt.NoPen); mp.setBrush(QColor(255, 255, 255))
+                        for k in self._layer_ids():
+                            if self._overlay_layer_placed(k):
+                                mp.drawPolygon(self._layer_polygon_image(k))
+                        mp.end()
+                        m = self.qimage_to_numpy(mk)
+                        if m is not None and m.shape[:2] == arr.shape[:2] and np.any(m == 0) and np.any(m > 0):
+                            a4 = arr if (arr.ndim == 3 and arr.shape[2] == 4) else None
+                            if a4 is None:
+                                g = arr if arr.ndim == 3 else arr[..., None].repeat(3, axis=2)
+                                mx = 65535 if arr.dtype == np.uint16 else 255
+                                a4 = np.dstack([g[..., :3], np.full(arr.shape[:2], mx, arr.dtype)])
+                            else:
+                                a4 = a4.copy()
+                            a4[..., 3][m == 0] = 0
+                            arr = a4
+                    except Exception:
+                        log_traceback()
                 # transparent corners (left by an earlier rotation) are ignored in
                 # _estimate_tilt_deg; color is kept so stained bands can be used (tilt_signal)
                 ang, conf = self._estimate_tilt_deg(arr)
@@ -46678,8 +53834,8 @@ if __name__ == "__main__":
                     self._clear_font_reference()   # content changed: fonts follow the new canvas
                     self.image_master = rotated_image_high_res.copy()
                     self._master_has_rotation_wedges = True   # transparent corners baked in (see _overlay_snapshot)
-                    self.image_before_contrast = self.image_master.copy()
-                    self.image_contrasted = self.image_master.copy()
+                    self.image_before_contrast = QImage(self.image_master)
+                    self.image_contrasted = QImage(self.image_master)
                     
                     # --- OVERLAYS ARE DELIBERATELY LEFT ALONE ---
                     # This used to rotate image1_original and image2_original in place too,
@@ -46699,7 +53855,7 @@ if __name__ == "__main__":
                         if self._composite_mode():
                             # v9.9.5: the main image is the composite -- turn every image
                             # with it, exactly as the pixels above were turned.
-                            self._composite_apply_matrix(rot_mat)
+                            self._composite_apply_matrix(rot_mat, old_size=(current_width, current_height))
                         else:
                             self._shift_overlay_positions((new_w - w) / 2.0, (new_h - h) / 2.0)
                     except Exception:
@@ -46994,7 +54150,7 @@ if __name__ == "__main__":
                     self._shift_overlay_positions(-crop_x_start, -crop_y_start)
                     if self._composite_mode():
                         # v9.9.5: the main image is the composite -- crop every image with it.
-                        for _i in (1, 2):
+                        for _i in self._layer_ids():
                             try:
                                 self._layer_crop_to_canvas(_i, crop_width, crop_height)
                             except Exception:
@@ -47216,8 +54372,8 @@ if __name__ == "__main__":
                     # --- BUG FIX: Replace call to _finalize_permanent_transformation ---
                     self.image_master = skewed_image.copy()
                     self._master_has_rotation_wedges = True   # transparent corners baked in (see _overlay_snapshot)
-                    self.image_before_contrast = self.image_master.copy()
-                    self.image_contrasted = self.image_master.copy()
+                    self.image_before_contrast = QImage(self.image_master)
+                    self.image_contrasted = QImage(self.image_master)
                     self.image_before_padding = None
                     self.image_padded = False
                     self.is_modified = True
@@ -47636,8 +54792,8 @@ if __name__ == "__main__":
                     self._clear_font_reference()   # content changed: fonts follow the new canvas
                     self.image_master = warped_image.copy()
                     self._master_has_rotation_wedges = True   # transparent corners baked in (see _overlay_snapshot)
-                    self.image_before_contrast = self.image_master.copy()
-                    self.image_contrasted = self.image_master.copy()
+                    self.image_before_contrast = QImage(self.image_master)
+                    self.image_contrasted = QImage(self.image_master)
                     self.image_before_padding = None
                     self.image_padded = False
                     self.is_modified = True
@@ -48289,7 +55445,24 @@ if __name__ == "__main__":
                     log_traceback()
 
                 # --- Save _original image ---
-                if self.image_master and not self.image_master.isNull():
+                # v9.9.7: a picture made of several images (Main = all of them) is saved as all
+                # of them, with their recorded pixel values (no Levels, colors or other display
+                # settings; the deepest bit depth): the same images, at the same places, as the
+                # _modified picture. The main image alone held only Image 1. Each image is still
+                # saved on its own as well (_layerN.tif), and reopening uses those.
+                _orig_img = self.image_master
+                try:
+                    if (_orig_img is not None and not _orig_img.isNull() and self._composite_mode()
+                            and self._overlay_layers_live()
+                            and sum(1 for _i in self._layer_ids() if self._overlay_layer_placed(_i)) >= 2):
+                        _comp = self._render_layer_composite(raw=True, keep_depth=True)
+                        if (_comp is not None and not _comp.isNull()
+                                and _comp.size() == _orig_img.size()):
+                            _orig_img = _comp
+                except Exception:
+                    log_traceback()
+                    _orig_img = self.image_master
+                if _orig_img and not _orig_img.isNull():
                     save_format = suffix.replace(".", "").upper()
                     if save_format == "TIF": save_format = "TIFF"
                     quality = 95 if save_format in ["JPG", "JPEG"] else -1
@@ -48298,23 +55471,23 @@ if __name__ == "__main__":
                     # Same fallback order as before, wrapped so a transient lock from a cloud
                     # sync client / antivirus scanner is retried instead of failing the save.
                     def _write_original_image():
-                        if save_format in ["JPG", "JPEG"] and self.image_master.hasAlphaChannel():
+                        if save_format in ["JPG", "JPEG"] and _orig_img.hasAlphaChannel():
                             # JPEG has no alpha channel — flatten transparent areas onto white
                             # (Qt would otherwise composite them to black).
-                            return self._flatten_qimage_on_white(self.image_master).save(
+                            return self._flatten_qimage_on_white(_orig_img).save(
                                 original_save_path, format=save_format, quality=quality)
                         # For a transparent TIFF, write it ourselves first (straight alpha);
                         # Qt's plugin produces premultiplied alpha that pastes opaque in Word.
-                        if save_format == "TIFF" and self.image_master.hasAlphaChannel():
-                            return (self._save_qimage_as_tiff(self.image_master, original_save_path)
-                                    or self.image_master.save(original_save_path, format="TIFF",
+                        if save_format == "TIFF" and _orig_img.hasAlphaChannel():
+                            return (self._save_qimage_as_tiff(_orig_img, original_save_path)
+                                    or _orig_img.save(original_save_path, format="TIFF",
                                                               quality=quality))
                         # TIFF plugin missing / can't write this depth: write it ourselves.
-                        return (self.image_master.save(
+                        return (_orig_img.save(
                                     original_save_path,
                                     format=save_format if save_format else None, quality=quality)
                                 or (save_format == "TIFF"
-                                    and self._save_qimage_as_tiff(self.image_master,
+                                    and self._save_qimage_as_tiff(_orig_img,
                                                                   original_save_path)))
 
                     if not _retry_file_op(_write_original_image, retries=3, delay_s=0.4):
@@ -48370,6 +55543,11 @@ if __name__ == "__main__":
                     if adjusted_img1.format() in [QImage.Format_Grayscale16, QImage.Format_RGBA64, QImage.Format_RGBX64]: is_high_depth = True
                 if has_img2 and adjusted_img2:
                     if adjusted_img2.format() in [QImage.Format_Grayscale16, QImage.Format_RGBA64, QImage.Format_RGBX64]: is_high_depth = True
+                for _li in self._layer_ids():          # Image 3, 4 ... (v9.9.7)
+                    if _li > 2 and self._overlay_layer_placed(_li):
+                        _pv = getattr(self, f'image{_li}_adjusted_preview', None)
+                        if _pv is not None and _pv.format() in [QImage.Format_Grayscale16, QImage.Format_RGBA64, QImage.Format_RGBX64]:
+                            is_high_depth = True
 
                 if is_high_depth:
                     # Use 64-bit RGBA for the canvas to preserve depth while allowing colored annotations
@@ -48381,7 +55559,7 @@ if __name__ == "__main__":
                 # White when Image 1 (Base) replaces the master — see finalize_combined_image:
                 # without something opaque below, partially-mixed layers would save out
                 # semi-transparent instead of blended over the viewer's white background.
-                modified_canvas.fill(Qt.transparent if not self._overlay_base_layer_active() else Qt.white)
+                modified_canvas.fill(Qt.transparent)       # (white under the content: _paint_export_layers)
 
                 painter = QPainter(modified_canvas)
                 painter.setRenderHint(QPainter.SmoothPixmapTransform, False)
@@ -48418,7 +55596,7 @@ if __name__ == "__main__":
                 painter.end()
 
                 # Embed DPI so annotation fonts open at their TRUE point size when this
-                # saved figure is inserted into Word/PowerPoint at native size. Same logic
+                # saved figure is inserted into Word and slide programs at native size. Same logic
                 # as copy_to_clipboard: DPI = 72 * font_scale_factor maps the rasterised
                 # (font_size * font_scale_factor) px text back to `font_size` points
                 # (apps convert px -> pt as px * 72 / DPI).
@@ -48433,7 +55611,7 @@ if __name__ == "__main__":
                 if save_format_mod == "TIFF":
                     # Write the TIFF ourselves first so the alpha channel is stored as
                     # straight (UNASSALPHA). Qt's plugin writes premultiplied/associated
-                    # alpha (or is missing), which Word/PowerPoint render incorrectly —
+                    # alpha (or is missing), which Word and slide programs render incorrectly —
                     # the transparency appears lost. Fall back to Qt only if that fails.
                     def _write_modified_image():
                         return (self._save_qimage_as_tiff(modified_canvas, modified_save_path,
@@ -48574,7 +55752,7 @@ if __name__ == "__main__":
                 Preserves bit depth AND transparency (alpha channel).
 
                 `dpi` (optional): embed this resolution so annotation fonts open at their
-                true point size when the figure is inserted into Word/PowerPoint."""
+                true point size when the figure is inserted into Word and slide programs."""
                 import numpy as np
                 _dpi = float(dpi) if (dpi and float(dpi) > 1.0) else None
                 w, h = qimg.width(), qimg.height()
@@ -49058,7 +56236,7 @@ if __name__ == "__main__":
                         elif stype == 'rectangle' and isinstance(shape_data.get('table'), dict):
                             # A table is drawn as exactly the rectangle, lines and custom
                             # markers it converts to (_table_expand), so converting it -- or
-                            # exporting it to PowerPoint -- cannot change how it looks.
+                            # exporting it to .pptx -- cannot change how it looks.
                             t_markers, t_shapes = self._table_expand(shape_data)
                             for sd in t_shapes:
                                 # each part with its own pen (an underline is thinner and
@@ -49101,7 +56279,26 @@ if __name__ == "__main__":
                     off_x = (label_w - img_w * scale) / 2.0; off_y = (label_h - img_h * scale) / 2.0
                     rs = float(self.EXPORT_RENDER_SCALE)
                     fsf = self._export_font_scale_factor(rs, img_w, img_h)
-                    for it in self._annotation_text_items(rs, fsf, kinds=(kind,)):
+                    # v9.9.7: only the item asked for is laid out (laying out every item for
+                    # each outline made a repaint with many selected markers take ~0.2 s)
+                    one = None
+                    try:
+                        if kind == 'marker':
+                            if 0 <= int(index) < len(self.custom_markers):
+                                one = self._annotation_text_item('marker', None, None, rs, fsf, index=int(index),
+                                                                 marker=self.custom_markers[int(index)])
+                        else:
+                            attr, anchor_attr = {'left_marker': ('left_markers', 'left_marker_shift_added'),
+                                                 'right_marker': ('right_markers', 'right_marker_shift_added'),
+                                                 'top_marker': ('top_markers', 'top_marker_shift_added')}[kind]
+                            lst = getattr(self, attr, [])
+                            if 0 <= int(index) < len(lst):
+                                coord, text = lst[int(index)]
+                                one = self._annotation_text_item(kind, coord, text, rs, fsf, index=int(index),
+                                                                 anchor=float(getattr(self, anchor_attr, 0)))
+                    except (KeyError, TypeError, ValueError):
+                        one = None
+                    for it in ([one] if one is not None else []):
                         if it['index'] != index:
                             continue
                         k = scale / rs
@@ -49115,6 +56312,158 @@ if __name__ == "__main__":
                 return None
 
             def _paint_export_layers(self, painter, canvas_width, canvas_height, render_scale):
+                """The image layers of an export canvas (_paint_export_layers_impl). v9.9.7:
+                when Image 1 (Base) replaces the master the layers are composed on a
+                TRANSPARENT canvas first and then given white only where they have pixels
+                (_white_under_content): transparent pixels stay transparent, and layers that
+                add light (fluorescence colors) are not lost on a white sheet."""
+                if not self._overlay_base_layer_active():
+                    return self._paint_export_layers_impl(painter, canvas_width, canvas_height, render_scale)
+                dev = painter.device()
+                fmt = dev.format() if isinstance(dev, QImage) else QImage.Format_ARGB32_Premultiplied
+                if fmt not in (QImage.Format_RGBA64, QImage.Format_RGBA64_Premultiplied):
+                    fmt = QImage.Format_ARGB32_Premultiplied
+                tmp = QImage(int(canvas_width), int(canvas_height), fmt)
+                tmp.fill(Qt.transparent)
+                tp = QPainter(tmp)
+                tp.setRenderHints(painter.renderHints())
+                try:
+                    self._paint_export_layers_impl(tp, canvas_width, canvas_height, render_scale)
+                finally:
+                    tp.end()
+                self._composite_white_fill(tmp, render_scale)
+                painter.save()
+                painter.setOpacity(1.0)
+                painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
+                painter.drawImage(0, 0, tmp)
+                painter.restore()
+
+            def _composite_keeps_transparency(self):
+                """v9.9.7: the composite of the placed images keeps transparent pixels only when
+                one of the images has some (a padded gel, a 32-bit picture with transparency);
+                opaque images keep a white background in the gaps between them, as before (and
+                as the Multi-Image Overlay merge of the same images)."""
+                cache = getattr(self, '_has_alpha_cache', None)
+                if cache is None:
+                    cache = self._has_alpha_cache = {}
+                for i in self._layer_ids():
+                    if not self._overlay_layer_placed(i):
+                        continue
+                    if self._layer_is_opaque_picture(i):
+                        continue
+                    # judged on the image as loaded, before its turn / skew / perspective: the
+                    # corners such a warp opens are not the picture's own transparency (an opaque
+                    # gel turned with Main keeps white gaps between the images)
+                    src = getattr(self, f'_layer{i}_source', None)
+                    if src is None or src.isNull():
+                        src = getattr(self, f'image{i}_original', None)
+                    if src is None or src.isNull() or not src.hasAlphaChannel():
+                        continue
+                    k = src.cacheKey()
+                    if k not in cache:
+                        try:
+                            a = self.qimage_to_numpy(src)
+                            mx = 65535 if a.dtype == np.uint16 else 255
+                            cache[k] = bool(a.ndim == 3 and a.shape[2] >= 4 and (a[..., 3] < mx).any())
+                        except Exception:
+                            cache[k] = True
+                        if len(cache) > 64:
+                            cache.pop(next(iter(cache)))
+                    if cache[k]:
+                        return True
+                return False
+
+            def _mark_layer_opaque(self, idx):
+                """Layer `idx` holds an opaque picture (from Multi-Image Overlay): its
+                transparent pixels (a turn's corners) are not the picture's own. Keyed by
+                the layer's source image, so another file put in the slot is not marked."""
+                src = getattr(self, f'_layer{idx}_source', None)
+                if src is None or src.isNull():
+                    src = getattr(self, f'image{idx}_original', None)
+                if src is None or src.isNull():
+                    return
+                keys = getattr(self, '_opaque_source_keys', None)
+                if keys is None:
+                    keys = self._opaque_source_keys = set()
+                keys.add(src.cacheKey())
+                if len(keys) > 256:
+                    keys.pop()
+
+            def _layer_is_opaque_picture(self, idx):
+                if idx == 1 and getattr(self, '_layer1_opaque_picture', False):
+                    return True
+                keys = getattr(self, '_opaque_source_keys', None)
+                if not keys:
+                    return False
+                for attr in (f'_layer{idx}_source', f'image{idx}_original'):
+                    q = getattr(self, attr, None)
+                    if q is not None and not q.isNull() and q.cacheKey() in keys:
+                        return True
+                return False
+
+            def _composite_white_fill(self, img, scale=1.0):
+                """White under the composite (in place). Images with real transparency keep
+                it: white only under their pixels. Opaque images: white over the whole canvas
+                (the gaps between them), or, after Main was turned / skewed, only inside the
+                canvas outline, so the corners the turn opened stay transparent."""
+                if img is None or img.isNull():
+                    return img
+                if self._composite_keeps_transparency():
+                    return self._white_under_content(img, fill_all=False)
+                poly = getattr(self, '_composite_canvas_poly', None)
+                if not poly:
+                    return self._white_under_content(img, fill_all=True)
+                try:
+                    p = QPainter(img)
+                    p.setRenderHint(QPainter.Antialiasing, False)
+                    p.setCompositionMode(QPainter.CompositionMode_DestinationOver)
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(QColor(255, 255, 255))
+                    sc = float(scale or 1.0)
+                    p.drawPolygon(QPolygonF([QPointF(x * sc, y * sc) for x, y in poly]))
+                    p.end()
+                except Exception:
+                    log_traceback()
+                return self._white_under_content(img, fill_all=False)
+
+            @staticmethod
+            def _white_under_content(img, fill_all=False):
+                """In place: every pixel that has content (alpha > 0) is laid on white and made
+                opaque, as the viewer shows it (a layer at a partial Mixing % is blended over
+                white, not saved see-through); fully transparent pixels stay transparent.
+                ARGB32_Premultiplied or RGBA64 (straight) images."""
+                if img is None or img.isNull():
+                    return img
+                w, h, bpl = img.width(), img.height(), img.bytesPerLine()
+                fmt = img.format()
+                if fmt == QImage.Format_ARGB32_Premultiplied:
+                    buf = np.frombuffer(img.bits(), np.uint8, count=bpl * h).reshape(h, bpl)[:, :w * 4].reshape(h, w, 4)
+                    a = buf[..., 3].astype(np.uint16)
+                    has = np.ones(a.shape, bool) if fill_all else a > 0
+                    if not np.any(has & (a < 255)):
+                        return img                       # nothing partly see-through
+                    add = (255 - a)[..., None]
+                    v = np.minimum(255, buf[..., :3].astype(np.uint16) + add).astype(np.uint8)
+                    buf[..., :3] = np.where(has[..., None], v, buf[..., :3])
+                    buf[..., 3] = np.where(has, 255, 0).astype(np.uint8)
+                    return img
+                if fmt in (QImage.Format_RGBA64, QImage.Format_RGBA64_Premultiplied):
+                    pre = fmt == QImage.Format_RGBA64_Premultiplied
+                    buf = np.frombuffer(img.bits(), np.uint16, count=bpl * h // 2).reshape(h, bpl // 2)[:, :w * 4].reshape(h, w, 4)
+                    a = buf[..., 3].astype(np.float32) / 65535.0
+                    has = np.ones(a.shape, bool) if fill_all else a > 0
+                    if not np.any(has & (a < 1.0)):
+                        return img
+                    c = buf[..., :3].astype(np.float32) / 65535.0
+                    if not pre:
+                        c = c * a[..., None]
+                    v = np.clip(c + (1.0 - a[..., None]), 0.0, 1.0) * 65535.0 + 0.5
+                    buf[..., :3] = np.where(has[..., None], v.astype(np.uint16), buf[..., :3])
+                    buf[..., 3] = np.where(has, 65535, 0).astype(np.uint16)
+                    return img
+                return img
+
+            def _paint_export_layers_impl(self, painter, canvas_width, canvas_height, render_scale):
                 """Draw the image layers of an export canvas exactly as the live view
                 composes them: the fully-adjusted master (with any PENDING Rotation /
                 Tapering Skew baked in and fitted like the preview does), then the placed
@@ -49126,8 +56475,6 @@ if __name__ == "__main__":
                 has_img2 = hasattr(self, 'image2_original') and self.image2_original and not self.image2_original.isNull() and hasattr(self, 'image2_position')
                 adjusted_img1 = getattr(self, 'image1_adjusted_preview', None) if has_img1 else None
                 adjusted_img2 = getattr(self, 'image2_adjusted_preview', None) if has_img2 else None
-                if self._overlay_base_layer_active():
-                    painter.fillRect(QRectF(0.0, 0.0, float(canvas_width), float(canvas_height)), Qt.white)
                 # 0. Draw Background (Master) — unless Image 1 (Base) replaces it.
                 # Image 1 is the bottom layer when placed; painting the master under it too
                 # double-composites the base and defeats region clipping on Image 1. Same
@@ -49198,6 +56545,7 @@ if __name__ == "__main__":
                     clip_path1 = (self._build_region_clip_path(canvas_width, canvas_height)
                                   if self._region_target_includes(1) else None)
                     painter.save()
+                    painter.setCompositionMode(self._layer_composition_mode(1))
                     if clip_path1 is not None:
                         painter.setClipPath(clip_path1)
                     if abs(rotation1) > 0.01:
@@ -49208,23 +56556,33 @@ if __name__ == "__main__":
                 # Note: removed the 'else draw Standard Master' block since we draw Master at step 0 now.
 
 
-                # 2. Overlay Layer (Image 2)
-                if has_img2 and adjusted_img2:
-                    painter.setOpacity(op2_blend)
+                # 2. Overlay Layers (Image 2, then Image 3, Image 4 ... -- v9.9.7)
+                for _li in self._overlay_layer_ids():
+                    if _li == 2:
+                        _ok = has_img2 and adjusted_img2
+                    else:
+                        _ok = self._overlay_layer_placed(_li)
+                        adjusted_img2 = getattr(self, f'image{_li}_adjusted_preview', None) if _ok else None
+                        _ok = bool(_ok and adjusted_img2)
+                    if not _ok:
+                        continue
+                    painter.setOpacity(self._layer_opacity(_li))
 
-                    w_scaled = adjusted_img2.width() * (self._overlay_scale_factor(2)) * render_scale
-                    h_scaled = adjusted_img2.height() * (self._overlay_scale_factor(2)) * render_scale
-                    x_scaled = self.image2_position[0] * render_scale
-                    y_scaled = self.image2_position[1] * render_scale
+                    w_scaled = adjusted_img2.width() * (self._overlay_scale_factor(_li)) * render_scale
+                    h_scaled = adjusted_img2.height() * (self._overlay_scale_factor(_li)) * render_scale
+                    _p = getattr(self, f'image{_li}_position')
+                    x_scaled = _p[0] * render_scale
+                    y_scaled = _p[1] * render_scale
 
                     rect2_draw = QRectF(x_scaled, y_scaled, w_scaled, h_scaled)
 
-                    rotation2 = self.image2_rotation_slider.value() / 10.0
+                    rotation2 = getattr(self, f'image{_li}_rotation_slider').value() / 10.0
                     # Union clip so Image 2 is composited exactly once through all regions
                     # (no double-blending where they overlap) — same as the live preview.
                     clip_path2 = (self._build_region_clip_path(canvas_width, canvas_height)
-                                  if self._region_target_includes(2) else None)
+                                  if self._region_target_includes(_li) else None)
                     painter.save()
+                    painter.setCompositionMode(self._layer_composition_mode(_li))
                     if clip_path2 is not None:
                         painter.setClipPath(clip_path2)
                     if abs(rotation2) > 0.01:
@@ -49320,7 +56678,7 @@ if __name__ == "__main__":
             # it is moved, resized, cropped, padded, rotated, saved, undone and copied by
             # the code that already does that for rectangles; the spec only adds what is
             # drawn inside. _table_expand turns it into plain custom markers + lines, which
-            # is what the renderer paints, what PowerPoint export writes and what "Convert
+            # is what the renderer paints, what slide (.pptx) export writes and what "Convert
             # to Markers and Shapes" leaves behind -- one layout, so they cannot disagree.
             _LADDER_LABEL_WORDS = ("mwm", "mw", "m", "marker", "markers", "ladder", "std", "standard", "l")
 
@@ -49657,7 +57015,7 @@ if __name__ == "__main__":
             def _table_expand(self, shape):
                 """(custom-marker records, shape dicts) that draw this table: one marker per
                 non-empty cell, the outer rectangle (if on) and one line per inner grid line
-                (if on). Used by the renderer, PowerPoint export and Convert."""
+                (if on). Used by the renderer, slide (.pptx) export and Convert."""
                 t = shape.get('table') or {}
                 x, y, w, h = [float(v) for v in shape['rect']]
                 cells = t.get('cells') or []
@@ -49733,7 +57091,7 @@ if __name__ == "__main__":
                         markers.append(rec)
                         if 'u' in fmt[r][c]:
                             # Underline = a real line under the text (custom markers have no
-                            # underline of their own), so it survives Convert and PowerPoint.
+                            # underline of their own), so it survives Convert and .pptx export.
                             try:
                                 if u_rs is None:
                                     u_rs = float(self.EXPORT_RENDER_SCALE)
@@ -50153,7 +57511,7 @@ if __name__ == "__main__":
                 
                 # --- Publish to clipboard ---
                 # On Windows, Qt's setData("PNG", ...) registers the format through
-                # Qt's own layer. PowerPoint happens to read that, but Microsoft Word
+                # Qt's own layer. Slide programs happen to read that, but Microsoft Word
                 # requires PNG bytes to be placed via the native Win32
                 # RegisterClipboardFormat(L"PNG") call. We therefore use ctypes on
                 # Windows to write directly to the Win32 clipboard (no extra package
@@ -50162,7 +57520,7 @@ if __name__ == "__main__":
                     out_img = render_canvas.convertToFormat(QImage.Format_ARGB32)
 
                     # Embed DPI metadata so annotation fonts paste at their TRUE point size
-                    # in Word/PowerPoint. The fonts were rasterised at
+                    # in Word and slide programs. The fonts were rasterised at
                     # (font_size * font_scale_factor) px. A receiving app converts pixels to
                     # points as px * 72 / DPI, so choosing DPI = 72 * font_scale_factor makes
                     # that pixel height resolve back to exactly `font_size` points when the
@@ -50192,7 +57550,7 @@ if __name__ == "__main__":
 
                     if sys.platform == "win32":
                         # ---- Windows: write directly via Win32 clipboard API ----
-                        # This ensures both Word and PowerPoint can read the image.
+                        # This ensures both Word and slide programs can read the image.
                         #
                         # Three things must be done carefully here, otherwise pasted
                         # markers/labels and transparent regions come out corrupted
@@ -50858,8 +58216,8 @@ if __name__ == "__main__":
                         self._master_has_rotation_wedges = False
                         self.image = self.image_master.copy() 
                         self.image_before_padding = None
-                        self.image_contrasted = self.image_master.copy()
-                        self.image_before_contrast = self.image_master.copy()
+                        self.image_contrasted = QImage(self.image_master)
+                        self.image_before_contrast = QImage(self.image_master)
                         self.image_padded = False
                         self.contrast_applied = False 
                     else:
@@ -51225,10 +58583,7 @@ if __name__ == "__main__":
             # --- restored: _update_channel_mixer ---
             def _update_channel_mixer(self):
                 if not self.image or self.image.isNull(): return
-                self.channel_mixer_data = {
-                    'r': self.cm_red_slider.value(), 'g': self.cm_green_slider.value(),
-                    'b': self.cm_blue_slider.value(), 'mono': self.cm_mono_checkbox.isChecked()
-                }
+                self.channel_mixer_data = self._channel_mixer_from_ui()
                 self.apply_all_adjustments()
 
 
@@ -51318,7 +58673,7 @@ if __name__ == "__main__":
             # --- restored: save_contrast_options ---
             def save_contrast_options(self):
                 if self.image:
-                    self.image_contrasted = self.image.copy()  # Save the current image as the contrasted image
+                    self.image_contrasted = QImage(self.image)  # Save the current image as the contrasted image
                     self.image_before_padding = self.image.copy()  # Ensure the pre-padding state is also updated
                 else:
                     QMessageBox.warning(self, "Error", "No image is loaded to save contrast options.")
@@ -51411,7 +58766,7 @@ if __name__ == "__main__":
 
                 base_canvas = QImage(cw, ch, QImage.Format_ARGB32_Premultiplied)
                 # See finalize_combined_image for why this is white when Image 1 is the base.
-                base_canvas.fill(Qt.transparent if not self._overlay_base_layer_active() else Qt.white)
+                base_canvas.fill(Qt.transparent)
                 bp = QPainter(base_canvas)
                 bp.setRenderHint(QPainter.SmoothPixmapTransform, False)
                 bp.setOpacity(1.0)
@@ -51431,20 +58786,31 @@ if __name__ == "__main__":
                     rot1 = self.image1_rotation_slider.value() / 10.0
                     clip1 = self._build_region_clip_path(cw, ch) if self._region_target_includes(1) else None
                     bp.save()
+                    bp.setCompositionMode(self._layer_composition_mode(1))
                     if clip1 is not None:
                         bp.setClipPath(clip1)
                     if abs(rot1) > 0.01:
                         c = rect1.center(); bp.translate(c); bp.rotate(rot1); bp.translate(-c)
                     bp.drawImage(rect1, adjusted_img1)
                     bp.restore()
-                if has_img2 and adjusted_img2:
-                    bp.setOpacity(op2_blend)
-                    w_s = adjusted_img2.width() * (self._overlay_scale_factor(2)) * render_scale
-                    h_s = adjusted_img2.height() * (self._overlay_scale_factor(2)) * render_scale
-                    rect2 = QRectF(self.image2_position[0] * render_scale, self.image2_position[1] * render_scale, w_s, h_s)
-                    rot2 = self.image2_rotation_slider.value() / 10.0
-                    clip2 = self._build_region_clip_path(cw, ch) if self._region_target_includes(2) else None
+                for _li in self._overlay_layer_ids():       # Image 2, 3, 4 ... (v9.9.7)
+                    if _li == 2:
+                        _ok = has_img2 and adjusted_img2
+                    else:
+                        _ok = self._overlay_layer_placed(_li)
+                        adjusted_img2 = getattr(self, f'image{_li}_adjusted_preview', None) if _ok else None
+                        _ok = bool(_ok and adjusted_img2)
+                    if not _ok:
+                        continue
+                    bp.setOpacity(self._layer_opacity(_li))
+                    w_s = adjusted_img2.width() * (self._overlay_scale_factor(_li)) * render_scale
+                    h_s = adjusted_img2.height() * (self._overlay_scale_factor(_li)) * render_scale
+                    _p = getattr(self, f'image{_li}_position')
+                    rect2 = QRectF(_p[0] * render_scale, _p[1] * render_scale, w_s, h_s)
+                    rot2 = getattr(self, f'image{_li}_rotation_slider').value() / 10.0
+                    clip2 = self._build_region_clip_path(cw, ch) if self._region_target_includes(_li) else None
                     bp.save()
+                    bp.setCompositionMode(self._layer_composition_mode(_li))
                     if clip2 is not None:
                         bp.setClipPath(clip2)
                     if abs(rot2) > 0.01:
@@ -51452,6 +58818,8 @@ if __name__ == "__main__":
                     bp.drawImage(rect2, adjusted_img2)
                     bp.restore()
                 bp.end()
+                if self._overlay_base_layer_active():
+                    self._composite_white_fill(base_canvas, render_scale)
                 return base_canvas
 
             def save_image_pptx(self):
@@ -51465,17 +58833,17 @@ if __name__ == "__main__":
                         self._end_layer_annotation_preview()
 
             def _save_image_pptx_impl(self):
-                """Export the figure as an editable PowerPoint (.pptx).
+                """Export the figure as an editable slide file (.pptx).
 
                 The gel/blot pixels go in as a single high-resolution background picture, and
                 every annotation (Left/Right/Top markers, custom markers, and custom
-                lines/rectangles) is added as a NATIVE PowerPoint text box / shape. Each label
+                lines/rectangles) is added as a NATIVE slide text box / shape. Each label
                 can therefore be clicked and its text, font, size and color edited directly in
-                PowerPoint (or copied from there into Word). Positions, fonts and sizes mirror
+                a slide program (or copied from there into Word). Positions, fonts and sizes mirror
                 the WYSIWYG PNG export (see save_image) so it opens looking like the raster
                 figure.
                 """
-                if not self._require_image("PowerPoint export"):
+                if not self._require_image(".pptx export"):
                     return
                 if not self.image_master or self.image_master.isNull():
                     QMessageBox.warning(self, "Warning", "No image loaded to export.")
@@ -51490,17 +58858,17 @@ if __name__ == "__main__":
                     from pptx.enum.shapes import MSO_SHAPE, MSO_CONNECTOR
                 except Exception:
                     QMessageBox.critical(
-                        self, "PowerPoint Export",
-                        "The 'python-pptx' package is required for PowerPoint export.\n\n"
+                        self, "Slide Export (.pptx)",
+                        "The 'python-pptx' package is required for .pptx export.\n\n"
                         "Install it with:\n    pip install python-pptx")
                     return
 
                 options = QFileDialog.Options()
                 file_path, _ = QFileDialog.getSaveFileName(
-                    self, "Save Editable PowerPoint (.pptx)",
+                    self, "Save Editable Slide File (.pptx)",
                     gba_dialog_path((os.path.splitext(os.path.basename(self.image_path))[0] + ".pptx")
                                     if getattr(self, 'image_path', None) else ""),
-                    "PowerPoint Files (*.pptx)", options=options
+                    "Slide Files (*.pptx)", options=options
                 )
                 if not file_path:
                     return
@@ -51528,7 +58896,7 @@ if __name__ == "__main__":
                     png_bytes = bytes(buffer.data())
                     buffer.close()
                 except Exception as e:
-                    QMessageBox.critical(self, "PowerPoint Export", f"Failed to build base image: {e}")
+                    QMessageBox.critical(self, "Slide Export (.pptx)", f"Failed to build base image: {e}")
                     return
 
                 import io
@@ -51543,7 +58911,7 @@ if __name__ == "__main__":
                     return Emu(int(round(px * S)))
 
                 # WYSIWYG on-image font pixel size = point_size / scale_native_to_view, the same
-                # convention save_image uses; converted to real points for PowerPoint.
+                # convention save_image uses; converted to real points for the slide file.
                 label_width = 550.0; label_height = 350.0
                 scale_native_to_view = (min(label_width / img_w, label_height / img_h)
                                         if img_w > 0 and img_h > 0 else 1.0)
@@ -51568,7 +58936,7 @@ if __name__ == "__main__":
 
                     add_connector()/add_shape() attach a <p:style> containing
                     <a:effectRef idx="1">, which pulls the Office theme's outer shadow — so
-                    every molecular-weight tick and custom line came out of PowerPoint with a
+                    every molecular-weight tick and custom line came out of the slide program with a
                     soft grey copy of itself offset down-right, while the app draws a clean
                     line. Writing an empty <a:effectLst/> into spPr overrides the reference,
                     and pointing effectRef at idx 0 means there is nothing left to inherit
@@ -51590,7 +58958,7 @@ if __name__ == "__main__":
 
                 def _rot(dx, dy, deg):
                     """Rotate offset (dx,dy) by deg clockwise in screen (y-down) space —
-                    matches Qt painter.rotate and PowerPoint's positive rotation."""
+                    matches Qt painter.rotate and the slide program's positive rotation."""
                     r = math.radians(deg)
                     ca, sa = math.cos(r), math.sin(r)
                     return (dx * ca - dy * sa, dx * sa + dy * ca)
@@ -51607,12 +58975,12 @@ if __name__ == "__main__":
                     # --- Placement model -------------------------------------------- #
                     # Qt draws text from its BASELINE and centres Left/Right markers on the
                     # band using INK metrics (marker_baseline_offset -> tightBoundingRect).
-                    # PowerPoint instead centres the LINE BOX (ascent+descent) inside the
+                    # the slide program instead centres the LINE BOX (ascent+descent) inside the
                     # shape when the anchor is MIDDLE. Positioning a box centre at the band Y
                     # therefore lands the glyphs high by (ascent-descent)/2 — the systematic
                     # "markers shifted a bit" seen when comparing the .pptx with the PNG.
                     # Everything below is placed by converting the exact Qt BASELINE the
-                    # raster renderer uses into the equivalent PowerPoint box centre.
+                    # raster renderer uses into the equivalent slide box centre.
                     def _box_cy(fm, baseline_y):
                         """Box centre Y that puts the text's baseline at baseline_y."""
                         return baseline_y + (fm.descent() - fm.ascent()) / 2.0
@@ -51628,14 +58996,14 @@ if __name__ == "__main__":
 
                         The box is SNUG: Qt's advance width x line height plus a hair of
                         padding, i.e. the same outline the analyzer's Move/Resize selection
-                        shows, so it is easy to click, move and edit in PowerPoint. (It used to
+                        shows, so it is easy to click, move and edit in a slide program. (It used to
                         be padded by a full text width each side and 3x the line height, which
                         made the boxes overlap and grab each other's clicks.) Snug is safe
-                        because wrapping is OFF and autofit is NONE: if PowerPoint's own metrics
+                        because wrapping is OFF and autofit is NONE: if the slide program's own metrics
                         run a little wider, the text just extends past the box from the
                         alignment edge instead of wrapping or shrinking, so the pinned edge and
                         the MIDDLE-anchored baseline stay exact. Rotated labels keep the box
-                        centred on pin_x, because PowerPoint rotates about the box centre.
+                        centred on pin_x, because slide programs rotate about the box centre.
                         """
                         adv = max(1.0, float(adv))
                         box_h = max(1.0, float(fm.height()))
@@ -51687,7 +59055,7 @@ if __name__ == "__main__":
 
                     # --- Native arrow export (PPTX only) -----------------------------
                     # A custom marker whose text is a STANDALONE arrow glyph (placed via
-                    # the arrow buttons/shortcuts) is exported as a real PowerPoint block
+                    # the arrow buttons/shortcuts) is exported as a real slide block
                     # arrow instead of a text box, so it renders identically on every
                     # machine rather than depending on a platform-specific arrow font.
                     # This mapping is intentionally local to the PPTX exporter — the arrow
@@ -51739,7 +59107,7 @@ if __name__ == "__main__":
                         return segs
 
                     def _add_arrow(direction, cx, cy, box_w, box_h, color):
-                        """Native PowerPoint block arrow centred on (cx, cy) (image px),
+                        """Native slide block arrow centred on (cx, cy) (image px),
                         filling the glyph's box so it lands where the character would."""
                         w = max(1.0, float(box_w)); h = max(1.0, float(box_h))
                         shp = slide.shapes.add_shape(
@@ -51755,12 +59123,12 @@ if __name__ == "__main__":
 
                     # --- Native line symbol (PPTX only) ------------------------------
                     # The default Left/Right marker symbol is "⎯" (U+23AF HORIZONTAL LINE
-                    # EXTENSION). Arial — and most fonts PowerPoint falls back to — has no
-                    # glyph for it, so Qt and PowerPoint substitute DIFFERENT fonts with
+                    # EXTENSION). Arial — and most fonts slide programs fall back to — has no
+                    # glyph for it, so Qt and slide programs substitute DIFFERENT fonts with
                     # DIFFERENT advance widths. The tick then rendered at the wrong width (or
                     # as a missing-glyph box) and, because it shares the label's text box, it
                     # dragged the molecular-weight NUMBER out of position too. Exporting the
-                    # symbol as a real PowerPoint line removes the font dependency entirely.
+                    # symbol as a real slide line removes the font dependency entirely.
                     _LINE_SYMBOLS = {"⎯", "-", "–", "—", "_", "‒", "―"}
 
                     _ink_cache = {}
@@ -51772,7 +59140,7 @@ if __name__ == "__main__":
                         symbols: for "⎯" (U+23AF) at 48 px it reports a height of 16 px when
                         the bar actually drawn is 3 px, and "-" reports 15 px for a 5 px bar.
                         Using that as the line weight produced the thick black slabs seen in
-                        PowerPoint instead of the app's hairlines, and put the bar's centre
+                        the slide program instead of the app's hairlines, and put the bar's centre
                         several pixels low. So the glyph is rasterised once and measured —
                         exactly the pixels Qt paints, whatever font it substitutes. Cached per
                         (font, size, style, glyph), so a ladder of markers measures once.
@@ -51861,7 +59229,7 @@ if __name__ == "__main__":
                                 # Drop the separator space from the run and step the start
                                 # index past it, so the box is pinned to the first VISIBLE
                                 # character. Leaving a leading space in made the run's
-                                # position depend on whether PowerPoint renders that space —
+                                # position depend on whether the slide program renders that space —
                                 # the number then sat one space-width off.
                                 lead = len(seg_text) - len(seg_text.lstrip())
                                 start_i += lead
@@ -51939,7 +59307,7 @@ if __name__ == "__main__":
                         # that puts its baseline on the anchor.
                         c0x = x_img + x_off + adv / 2.0
                         c0y = _box_cy(fm_std, anchor_y)
-                        # PowerPoint rotates about the shape centre; place that centre so the
+                        # Slide programs rotate about the shape centre; place that centre so the
                         # result matches Qt rotating the text about the anchor A=(x_img, anchor_y).
                         rdx, rdy = _rot(c0x - x_img, c0y - anchor_y, theta)
                         cbx, cby = x_img + rdx, anchor_y + rdy
@@ -51989,7 +59357,7 @@ if __name__ == "__main__":
                                 _add_text(str(mtext), adv_cx, base_y, adv, fm_c, fsize,
                                           fam, color, pin='center', bold=is_bold, italic=is_italic)
                             elif len(segments) == 1:
-                                # Standalone arrow glyph → native PowerPoint block arrow.
+                                # Standalone arrow glyph → native slide block arrow.
                                 # A block arrow is a SHAPE, not text, so it is placed by its ink
                                 # box — measured from the rendered glyph, because Qt's tight
                                 # metrics are unreliable for these characters.
@@ -52095,15 +59463,15 @@ if __name__ == "__main__":
 
                     prs.save(file_path)
                 except Exception as e:
-                    QMessageBox.critical(self, "PowerPoint Export", f"Failed to save PPTX file:\n{e}")
+                    QMessageBox.critical(self, "Slide Export (.pptx)", f"Failed to save PPTX file:\n{e}")
                     return
 
                 self.is_modified = False
                 QMessageBox.information(
                     self, "Success",
-                    f"Editable PowerPoint saved at\n{file_path}\n\n"
-                    "Open it in PowerPoint — every label is a real text box you can click and "
-                    "edit (text, font, size, color). Copy from PowerPoint into Word if needed.")
+                    f"Editable slide file saved at\n{file_path}\n\n"
+                    "Open it in a presentation program — every label is a real text box you can click and "
+                    "edit (text, font, size, color). Copy from there into a document if needed.")
 
 
             # --- restored: get_image_format ---

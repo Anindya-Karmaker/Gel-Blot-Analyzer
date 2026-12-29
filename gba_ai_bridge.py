@@ -385,7 +385,7 @@ _IMAGE_EXT_FILTERS = {
     ".png": "PNG Files (*.png)", ".tif": "TIFF Files (*.tif *.tiff)",
     ".tiff": "TIFF Files (*.tif *.tiff)", ".jpg": "JPEG Files (*.jpg *.jpeg)",
     ".jpeg": "JPEG Files (*.jpg *.jpeg)", ".bmp": "BMP Files (*.bmp)",
-    ".pptx": "PowerPoint Files (*.pptx)",
+    ".pptx": "Slide Files (*.pptx)",
 }
 
 _REGION_ANSWERS = [(r"hidden|visible", ["Show Markers", "Show", "Yes"])]
@@ -1516,7 +1516,20 @@ class AIBridge(QObject):
                 if c is None:
                     return None, None
                 typ, co, r2, lo, hi, mn, mx = c
-                v = 10 ** float(ev(typ, co, (y - lo) / (hi - lo)))
+                t = (y - lo) / (hi - lo)
+                if 0.0 <= t <= 1.0:
+                    lv = float(ev(typ, co, t))
+                else:
+                    # beyond the ladder: continue the curve as a straight line with the slope
+                    # at its edge (a 4-PL cannot be evaluated there), as the app places sizes
+                    # outside the ladder; flagged outside_ladder
+                    te, h_ = (0.0, 0.02) if t < 0 else (1.0, -0.02)
+                    ge, gi = float(ev(typ, co, te)), float(ev(typ, co, te + h_))
+                    lv = ge + (gi - ge) / h_ * (t - te)
+                import math as _m
+                if not _m.isfinite(lv):
+                    return None, None
+                v = 10 ** lv
                 return v, {"r2": round(float(r2), 5), "outside_ladder": bool(y < lo or y > hi)}
 
             out = []
@@ -3102,12 +3115,30 @@ class AIBridge(QObject):
         return res
 
     # ...................................................................... polarity
+    def _region_polarity(self, gray, max_val):
+        """band_polarity of the analysis region; a stained color gel cropped to its lanes
+        (mostly bands) is read from its color, as when the image is opened."""
+        pol = GEL.band_polarity(gray, max_val)
+        if pol.get("polarity") == "light_bands":
+            try:
+                win = self.win
+                if win._overlay_layers_live():
+                    return pol          # several images: as before (no composite built here)
+                q = win._get_fully_adjusted_image_for_analysis()
+                arr = win.qimage_to_numpy(q) if q is not None and not q.isNull() else None
+                if arr is not None and arr.ndim == 3 and arr.shape[2] >= 3 and win._color_says_dark_bands(arr):
+                    pol = dict(pol, polarity="dark_bands",
+                               reason="stained color gel: the colored bands are darker than the pale background")
+            except Exception:
+                pass
+        return pol
+
     def _ensure_dark_bands(self, mode="auto"):
         """Make the analysis image show DARK bands on a LIGHT background (white lanes,
         black bands). GUI thread. Returns a report dict."""
         win = self.win
         gray, max_val, origin, cb, size = self._analysis_region(None)
-        before = GEL.band_polarity(gray, max_val)
+        before = self._region_polarity(gray, max_val)
         rep = {"before": before["polarity"], "background_level": before["background_level"],
                "inverted": False}
         do = (mode == "invert") or (mode == "auto" and before["polarity"] == "light_bands")
@@ -3118,7 +3149,7 @@ class AIBridge(QObject):
             win.invert_image()
             gray, max_val, *_ = self._analysis_region(None)
             rep["inverted"] = True
-            rep["after"] = GEL.band_polarity(gray, max_val)["polarity"]
+            rep["after"] = self._region_polarity(gray, max_val)["polarity"]
         else:
             rep["after"] = before["polarity"]
         # The densitometry engine must then read the image as-is (dark band = signal).
@@ -3141,7 +3172,7 @@ class AIBridge(QObject):
         def run():
             if mode == "check":
                 gray, mv, *_ = self._analysis_region(None)
-                return {"polarity": GEL.band_polarity(gray, mv)}
+                return {"polarity": self._region_polarity(gray, mv)}
             return self._ensure_dark_bands(mode)
         res = self._with_status(self.action(run, "fix_band_polarity", timeout=90))
         res["rule"] = ("Analysis needs white lanes with black bands. DNA/RNA (EtBr/SYBR), stain-free, "
@@ -3313,6 +3344,7 @@ class AIBridge(QObject):
                 pass
         floor = rel * gel_max if len(dlg.lanes_data) > 1 else 0.0
         _ambiguous_ladders, _ladder_refs, _short_ladders = [], [], []
+        _complete_ladders = []
         # 1) Use the dialog's IMPORTANT SETTINGS (Min Prominence) to fit the bands; only what
         #    the slider cannot fix is corrected peak-by-peak below.
         if opts.get("tune_settings", True):
@@ -3379,10 +3411,34 @@ class AIBridge(QObject):
                 if is_ladder and labels and info.get("ladder_bands_found") == len(labels) \
                         and len(new) == len(labels):
                     _ladder_refs.append(list(new))
+                    _complete_ladders.append((list(new), info, bool(prom_changed)))
                 dlg._save_current_lane_state()
                 report.append(info)
             except Exception as e:  # noqa: BLE001
                 report.append({"lane": lid, "error": "%s: %s" % (type(e).__name__, e)})
+        # Two ladders that reached their label count only at a lowered threshold must still
+        # line up band for band; if they do not, faint noise was probably taken for bands.
+        try:
+            if len(_complete_ladders) == 2 and any(c_[2] for c_ in _complete_ladders):
+                (pa, ia, _), (pb, ib, _) = _complete_ladders
+                ya, yb = np.array(sorted(pa), float), np.array(sorted(pb), float)
+                if len(ya) == len(yb) >= 4:
+                    co = np.polyfit(ya, yb, 2 if len(ya) >= 6 else 1)
+                    rms = float(np.sqrt(np.mean((np.polyval(co, ya) - yb) ** 2)))
+                    span = float(max(np.ptp(ya), np.ptp(yb), 1.0))
+                    if rms > 0.03 * span:
+                        for info_ in (ia, ib):
+                            info_["needs_user_check"] = True
+                            info_["ladders_disagree_rms_px"] = round(rms, 1)
+                            info_["warning"] = (
+                                "Faint ladder bands were added to reach the %d preset values, but "
+                                "the two ladders do not line up (rms %.0f px): some of these bands "
+                                "are probably noise or the top of the ladder is not on the image. "
+                                "ASK THE USER to check the ladder labels on the screenshot, or give "
+                                "ladder_values for only the bands that are visible."
+                                % (len(ya), rms))
+        except Exception:
+            pass
         # A ladder with FEWER bands than labels (faint bands missed): choose which labels the
         # found bands carry (missing ones left blank) instead of sliding them top->bottom.
         _joint = {}
@@ -3437,6 +3493,24 @@ class AIBridge(QObject):
                 chosen, rms = GEL.choose_ladder_bands_by_reference(found, refs[0])
                 if not chosen:
                     continue
+                # a band that breaks the pattern of the others (a speck taken for a missed
+                # faint band): put it right, or leave that label off
+                try:
+                    _checked, _chg = GEL.check_ladder_against_reference(chosen, refs[0], found)
+                except Exception:
+                    _checked, _chg = chosen, []
+                if _chg:
+                    _labs = list(dlg.lane_mw_labels.get(lid) or [])
+                    if len(_labs) == len(_checked):
+                        keep_l = [str(l_) for l_, v_ in zip(_labs, _checked) if v_ is not None]
+                        miss_l = [str(l_) for l_, v_ in zip(_labs, _checked) if v_ is None]
+                        if miss_l:
+                            dlg.lane_mw_labels[lid] = keep_l
+                            info["labels_missing"] = miss_l
+                        info["labels_corrected"] = [
+                            {"label": str(_labs[i_]), "from_px": int(o_), "to_px": (None if n_ is None else int(n_))}
+                            for i_, o_, n_ in _chg]
+                        chosen = [v_ for v_ in _checked if v_ is not None]
                 dlg._load_lane_state(lid)
                 current = sorted(int(p) for p in dlg.peaks)
                 info["ladder_band_choice"] = ("bands matching the other ladder on this gel "
@@ -3444,7 +3518,10 @@ class AIBridge(QObject):
                 info["warning"] = (
                     "The ladder lane shows %d bands but the preset has %d values. Labels were put "
                     "on the %d bands that line up with the other ladder of this gel (rms %.1f px). "
-                    "Check the labels on the screenshot." % (len(found), n_lab, n_lab, rms))
+                    "Check the labels on the screenshot." % (len(found), n_lab, len(chosen), rms))
+                if info.get("labels_missing"):
+                    info["warning"] += (" Label(s) %s left off: no band at the place the other "
+                                        "bands predict." % ", ".join(info["labels_missing"]))
                 if sorted(chosen) != current:
                     dlg._carry_regions = dlg._snapshot_regions_by_peak()
                     dlg.peaks = np.array(sorted(chosen), dtype=int)
@@ -3881,6 +3958,38 @@ class AIBridge(QObject):
                 r = self.t_open_image({"path": a["path"]})
                 if isinstance(r, dict) and r.get("status") == "dialog_open":
                     return r
+        multi_note = None
+        if not a.get("region") and not a.get("lanes"):
+            # v9.9.7: several separate images on the canvas (Image 1, Image 2, Image 3 ...): one
+            # gel is analyzed at a time -- the one asked for (image=N), else the Adjustment
+            # Target, else Image 1 -- in its own area, the images staying separate layers
+            def pick():
+                w = self.win
+                placed = [i for i in w._layer_ids() if w._overlay_layer_placed(i)]
+                if len(placed) < 2 or not w._overlay_layers_live():
+                    return None
+                want = a.get("image")
+                idx = int(want) if want is not None else (w._transform_layer_idx() or placed[0])
+                if idx not in placed:
+                    raise ToolError("image must be one of %s (the images on the canvas)." % placed)
+                b = w._layer_visible_box(idx)
+                W_, H_ = w.image.width(), w.image.height()
+                x0, y0 = max(0, int(b[0])), max(0, int(b[1]))
+                x1, y1 = min(W_, int(round(b[2]))), min(H_, int(round(b[3])))
+                area = max(1.0, (b[2] - b[0]) * (b[3] - b[1]))
+                if x1 - x0 < 8 or y1 - y0 < 8 or (x1 - x0) * (y1 - y0) < 0.5 * area:
+                    raise ToolError("Image %d is (mostly) outside the canvas now: the last analysis cut the "
+                                    "canvas to the gel it analyzed. history(action='undo') brings the whole "
+                                    "picture back; then auto_analyze_gel(image=%d)." % (idx, idx))
+                return idx, placed, {"x": x0, "y": y0, "width": x1 - x0, "height": y1 - y0}
+            got = self.gui(pick)
+            if got:
+                idx, placed, reg = got
+                a = dict(a); a["region"] = reg; a.setdefault("fix_polarity", False)
+                others = [i for i in placed if i != idx]
+                multi_note = ("The canvas holds %d separate images; Image %d was analyzed (its own area, the images "
+                              "stay separate). For the others call auto_analyze_gel(image=%s)."
+                              % (len(placed), idx, " / ".join(str(i) for i in others)))
         vals = self._parse_ladder_values(a.get("ladder_values"))
         if vals:
             self.action(lambda: self._apply_ladder_values(vals), "set_marker_preset")
@@ -4217,7 +4326,11 @@ class AIBridge(QObject):
                 bits.append("ASK THE USER: " + out["question_for_user"])
             if self._preset_warning:
                 bits.append("NOTE: " + self._preset_warning)
+            if multi_note:
+                bits.insert(0, multi_note)
             out = dict([("summary", " ".join(bits))] + list(out.items()))
+        if multi_note and isinstance(out, dict):
+            out["multi_image"] = multi_note
         return self._with_status(out)
 
     def _results_summary(self):
@@ -4422,9 +4535,8 @@ class AIBridge(QObject):
             if pol_mode != "as_is":
                 arr = win.qimage_to_numpy(win.image2_original)
                 if arr is not None:
-                    g = arr[..., :3].mean(axis=2) if arr.ndim == 3 else arr
-                    mv = 65535.0 if arr.dtype == np.uint16 else 255.0
-                    pol = GEL.band_polarity(np.asarray(g, dtype=float), mv)["polarity"]
+                    # the app's own reading (transparent padding ignored, stained color gels)
+                    pol = win._image_band_polarity(win.image2_original).get("polarity")
                     want_inv = (pol == "light_bands") if pol_mode == "auto" else (pol_mode == "invert")
                     win.image2_adjustments["is_inverted"] = bool(want_inv)
                     try:
@@ -4930,6 +5042,21 @@ class AIBridge(QObject):
         win = self.win
         out = {"image_1": self._layer_info(1), "image_2": self._layer_info(2),
                "canvas": [win.image.width(), win.image.height()] if win._has_image() else None}
+        try:
+            for _i in win._layer_ids():
+                if _i > 2:
+                    out["image_%d" % _i] = self._layer_info(_i)
+            out["slots"] = list(win._layer_ids())
+            for _i in win._layer_ids():
+                key = "image_%d" % _i
+                if isinstance(out.get(key), dict):
+                    out[key]["display_color"] = win._layer_display_color(_i)
+                    lg = (getattr(win, "image%d_adjustments" % _i, None) or {}).get("levels_gamma")
+                    if isinstance(lg, dict):
+                        out[key]["levels"] = dict(lg)
+            out["adjustment_target"] = win.adjustment_context
+        except Exception:
+            pass
         bs = getattr(win, "blend_slider", None)
         if bs is not None:
             out["global_mixing_percent"] = bs.value()
@@ -4956,8 +5083,13 @@ class AIBridge(QObject):
     def t_overlay_image(self, a):
         act = str(a.get("action") or "status").lower()
         idx = int(a.get("slot") or (2 if act == "load_file" else 1))
-        if idx not in (1, 2):
-            raise ToolError("slot must be 1 (Image 1, base) or 2 (Image 2, overlay).")
+        if act == "add_file":
+            return self._overlay_add_file(a)
+        if act == "line_up":
+            return self._overlay_line_up(a)
+        _ids = tuple(self.gui(lambda: tuple(self.win._layer_ids())))
+        if idx not in _ids and not (idx in (1, 2)):
+            raise ToolError("slot must be one of %s (Image 1 = base, Image 2, Image 3 ...)." % (list(_ids),))
         path = None
         if act == "load_file":
             path = os.path.abspath(os.path.expanduser(str(a.get("path") or "")))
@@ -4996,6 +5128,23 @@ class AIBridge(QObject):
                 if cbx is not None:
                     cbx.setCurrentText("Main Image")
                 win.is_in_dedicated_edit_mode = False
+            elif act == "target":
+                # the Image and Contrast / Transform tools act on this image (Adjustment Target)
+                need_loaded()
+                cbx = win.adjustment_context_combo
+                if idx >= cbx.count() or not cbx.model().item(idx).isEnabled():
+                    raise ToolError("Image %d cannot be the Adjustment Target now (not on the canvas)." % idx)
+                cbx.setCurrentIndex(idx)
+                msg = "Adjustment Target: %s. adjust_levels and image_operation now act on it." % cbx.currentText()
+            elif act == "place" and idx > 2:
+                need_loaded()
+                x = a.get("x"); y = a.get("y")
+                lx = getattr(win, "image%d_left_slider" % idx).value() if x is None else x
+                ly = getattr(win, "image%d_top_slider" % idx).value() if y is None else y
+                win.save_state()
+                win._set_layer_position(idx, (float(lx), float(ly)))
+                win._ensure_layer_preview(idx)
+                win._update_overlay_size_labels()
             elif act == "place":
                 need_loaded()
                 ann = getattr(win, "image%d_annotations" % idx, None)
@@ -5060,6 +5209,39 @@ class AIBridge(QObject):
                         win._update_overlay_preview(idx)
                     except Exception:
                         pass
+                if a.get("color") is not None or any(a.get(k) is not None for k in
+                                                     ("black_point", "white_point", "gamma")):
+                    adj = getattr(win, "image%d_adjustments" % idx)
+                    if a.get("color") is not None:
+                        col = str(a["color"]).lower()
+                        import gba_overlay as _GO
+                        if col not in ("original", "none") and col not in _GO.CHANNEL_RGB:
+                            raise ToolError("color must be original or one of: %s." % ", ".join(_GO.CHANNEL_RGB))
+                        cm = dict(adj.get("channel_mixer") or {})
+                        cm["color"] = "original" if col == "none" else col
+                        for k_ in ("bands", "color_gain"):
+                            cm.pop(k_, None)
+                        adj["channel_mixer"] = cm
+                    if any(a.get(k) is not None for k in ("black_point", "white_point", "gamma")):
+                        mx = int(win._level_max_for_image(getattr(win, "image%d_original" % idx)))
+                        lg = dict(adj.get("levels_gamma") or {"black_point": 0, "white_point": mx, "gamma": 100})
+                        if a.get("black_point") is not None:
+                            lg["black_point"] = int(a["black_point"])
+                        if a.get("white_point") is not None:
+                            lg["white_point"] = int(a["white_point"])
+                        if a.get("gamma") is not None:
+                            lg["gamma"] = int(round(float(a["gamma"]) * 100))
+                        lg["black_point"] = max(0, min(mx - 1, int(lg.get("black_point", 0))))
+                        lg["white_point"] = max(lg["black_point"] + 1, min(mx, int(lg.get("white_point", mx))))
+                        adj["levels_gamma"] = lg
+                    win._update_overlay_preview(idx)
+                    win._overlay_content_cache = {}
+                    try:
+                        cbx = win.adjustment_context_combo
+                        if win._context_layer_idx(cbx.currentText()) == idx:
+                            win._load_adjustments_to_ui(cbx.currentText())
+                    except Exception:
+                        pass
                 if a.get("x") is not None or a.get("y") is not None:
                     need_placed()
                     cur = getattr(win, "image%d_position" % idx)
@@ -5085,17 +5267,18 @@ class AIBridge(QObject):
                 need_loaded()
                 win.flip_layer(idx, act == "flip_horizontal")
             elif act == "remove":
-                getattr(win, "remove_image%d" % idx)()
+                win._remove_layer(idx)
                 msg = "Taken off the canvas but kept in the slot: action='place' puts it back."
             elif act == "reset":
-                getattr(win, "clear_image%d" % idx)()
+                win._clear_layer(idx)
             elif act == "rasterize":
                 win.finalize_combined_image()
                 msg = ("Placed images are now merged into one image (one Undo reverts it). Not needed "
                        "for saving, exporting or analysis.")
             else:
-                raise ToolError("action must be status, copy_current, load_file, place, set, crop, "
-                                "uncrop, flip_horizontal, flip_vertical, remove, reset or rasterize.")
+                raise ToolError("action must be status, copy_current, load_file, add_file, place, target, "
+                                "set, auto_overlap, line_up, crop, uncrop, flip_horizontal, flip_vertical, "
+                                "remove, reset or rasterize.")
             win.update_live_view()
             out = self._overlay_status()
             out["action"] = act
@@ -5106,6 +5289,273 @@ class AIBridge(QObject):
             return self.gui(run)
         res = self.action(run, "overlay_image", timeout=120, auto_ok_info=True)
         self.file_answers = []
+        return self._with_status(res)
+
+    def _overlay_add_file(self, a):
+        """overlay_image(action='add_file'): one more image on the canvas as its own layer
+        (Image 2, then Image 3, 4 ...), beside the others or on top."""
+        path = os.path.abspath(os.path.expanduser(str(a.get("path") or "")))
+        if not os.path.isfile(path):
+            raise ToolError("File not found: %s" % path)
+        side = str(a.get("placement") or "right").lower()
+        side = {"below": "bottom", "above": "top"}.get(side, side)
+        if side not in ("right", "left", "top", "bottom", "overlap"):
+            raise ToolError("placement must be right, left, below, above or overlap.")
+
+        def run():
+            win = self.win
+            if not win._has_image():
+                raise ToolError("Open an image first (open_image), then add the others.")
+            q = win._load_tiff_preserve_depth(path) if path.lower().endswith((".tif", ".tiff")) else QImage(path)
+            if q is None or q.isNull():
+                raise ToolError("Could not read %s." % path)
+            old = getattr(win, "_ask_third_image", None)
+            win._ask_third_image = lambda *x, **k: "layer"
+            try:
+                ok = win._paste_as_layer(q, side, src_path=path)
+            finally:
+                if old is None:
+                    try:
+                        del win._ask_third_image
+                    except AttributeError:
+                        pass
+                else:
+                    win._ask_third_image = old
+            if not ok:
+                raise ToolError("The image could not be added.")
+            win.update_live_view()
+            out = self._overlay_status()
+            out["action"] = "add_file"
+            out["note"] = "Added as Image %d (its own layer)." % max(win._layer_ids())
+            return out
+        res = self.action(run, "overlay_image", timeout=120, auto_ok_info=True)
+        return self._with_status(res)
+
+    def _overlay_line_up(self, a):
+        """overlay_image(action='line_up'): Line Up by MW Marker on the canvas images (the main
+        window's button): straighten, crop to the gels, match ladder sizes, line up; the result
+        comes back to the canvas as separate images (open_in_gba) unless keep_window=true."""
+        opts = self._mio_line_up_opts(a)
+
+        def run():
+            win = self.win
+            if not win._has_image():
+                raise ToolError("Open an image first.")
+            dlg = win.open_multi_image_overlay()
+            if sum(1 for r in dlg.rows if r["show"]) < 2:
+                raise ToolError("Line Up needs two or more images on the canvas (overlay_image "
+                                "action='add_file').")
+            self._mio_apply_line_up_opts(dlg, opts)
+            dlg._line_up(wait=True)
+            out = {"action": "line_up", "images": self._mio_rows(dlg)}
+            if not a.get("keep_window"):
+                win.is_modified = False if self.autonomous() else win.is_modified
+                dlg._open_as_layers()
+                dlg.close()
+                out.update(self._overlay_status())
+                out["note"] = "Lined up and back on the canvas as separate images."
+            else:
+                out["note"] = "Lined up in Multi-Image Overlay (multi_image_overlay to continue)."
+            return out
+        res = self.action(run, "overlay_image", timeout=600, auto_ok_info=True)
+        return self._with_status(res)
+
+    # ...................................................................... multi-image overlay
+    def _mio(self, must=True):
+        d = getattr(self.win, "_multi_overlay_dlg", None)
+        try:
+            if d is not None and d.isVisible():
+                return d
+        except RuntimeError:
+            pass
+        if must:
+            raise ToolError("Multi-Image Overlay is not open: multi_image_overlay(action='open').")
+        return None
+
+    @staticmethod
+    def _mio_line_up_opts(a):
+        return {k: (None if a.get(k) is None else bool(a.get(k))) for k in ("straighten", "crop", "match_sizes")}
+
+    @staticmethod
+    def _mio_apply_line_up_opts(dlg, opts):
+        for k, cb in (("straighten", dlg.arr_level), ("crop", dlg.arr_crop), ("match_sizes", dlg.arr_size)):
+            if opts.get(k) is not None:
+                cb.setChecked(bool(opts[k]))
+
+    def _mio_rows(self, dlg):
+        out = []
+        for i, r in enumerate(dlg.rows):
+            fp = dlg._footprint(r)
+            out.append({"index": i + 1, "name": r.get("name"), "shown": bool(r.get("show")),
+                        "reference": i == 0, "status": dlg._status_text(r) if hasattr(dlg, "_status_text") else r.get("status"),
+                        "color": r.get("color"), "opacity_percent": r.get("opacity"),
+                        "brightness_percent": r.get("gain"), "inverted": bool(r.get("inverted")),
+                        "levels": None if not r.get("lv") else [round(float(v), 4) for v in r["lv"]],
+                        "x": round(float(r["cx"]), 1), "y": round(float(r["cy"]), 1),
+                        "scale_percent": round(100.0 * float(r["s"]), 2),
+                        "rotation_deg": round(float(r["th"]) + 90.0 * int(r.get("q", 0)), 2),
+                        "cropped": r.get("crop") is not None,
+                        "box_on_picture": [round(float(v), 1) for v in fp]})
+        return out
+
+    def t_multi_image_overlay(self, a):
+        act = str(a.get("action") or "status").lower()
+        paths = [os.path.abspath(os.path.expanduser(str(p))) for p in (a.get("paths") or [])]
+        for p in paths:
+            if not os.path.isfile(p):
+                raise ToolError("File not found: %s" % p)
+        idx = a.get("index")
+        opts = self._mio_line_up_opts(a)
+
+        def row_of(dlg):
+            if idx is None:
+                raise ToolError("index (1 = the Reference, 2, 3 ...) is needed for '%s'." % act)
+            i = int(idx) - 1
+            if not 0 <= i < len(dlg.rows):
+                raise ToolError("index must be 1 to %d." % len(dlg.rows))
+            return i
+
+        def run():
+            win = self.win
+            msg = None
+            if act == "open":
+                dlg = win.open_multi_image_overlay()
+                if a.get("from_canvas") is False:
+                    while dlg.rows:
+                        dlg.select(0); dlg._remove_selected()
+                if paths:
+                    dlg._add_paths(paths)
+                dlg._undo.clear()
+            else:
+                dlg = self._mio(must=(act != "status"))
+                if dlg is None:
+                    return {"open": False}
+            # the assistant decides when the main window shows the picture (open_in_gba); the
+            # window's own question about the main window is never shown to it
+            dlg._ai_driven = True
+            if act in ("status", "open"):
+                pass
+            elif act == "add":
+                if not paths:
+                    raise ToolError("paths are needed.")
+                dlg._add_paths(paths)
+            elif act == "line_up":
+                self._mio_apply_line_up_opts(dlg, opts)
+                dlg._line_up(wait=True)
+            elif act == "auto_overlap":
+                dlg._auto_align(wait=True)
+            elif act == "crop_to_gels":
+                n = dlg._crop_to_gels()
+                msg = "%d image(s) cropped to their gels." % n
+            elif act in ("straighten", "remove", "make_reference", "set", "reset_levels", "optimize_levels",
+                         "rotate_left", "rotate_right", "flip_horizontal", "flip_vertical", "uncrop", "crop"):
+                i = row_of(dlg)
+                dlg.select(i)
+                if act == "straighten":
+                    dlg._auto_straighten()
+                elif act == "remove":
+                    dlg._remove_selected()
+                elif act == "make_reference":
+                    dlg._make_reference()
+                elif act == "reset_levels":
+                    dlg._reset_levels()
+                elif act == "optimize_levels":
+                    dlg._optimize_levels()
+                elif act in ("rotate_left", "rotate_right"):
+                    dlg._rotate90(-1 if act == "rotate_left" else 1)
+                elif act in ("flip_horizontal", "flip_vertical"):
+                    dlg._flip(act == "flip_horizontal")
+                elif act == "uncrop":
+                    dlg._uncrop()
+                elif act == "crop":
+                    try:
+                        r = QRectF(float(a["x"]), float(a["y"]), float(a["width"]), float(a["height"]))
+                    except (KeyError, TypeError, ValueError):
+                        raise ToolError("crop needs x, y, width, height on the picture (see box_on_picture).")
+                    dlg._crop_selected((r.left(), r.top(), r.right(), r.bottom()))
+                else:     # set
+                    row = dlg.rows[i]
+                    if a.get("color") is not None:
+                        import gba_overlay as _GO
+                        col = str(a["color"]).lower()
+                        if col != "original" and col not in _GO.CHANNEL_RGB:
+                            raise ToolError("color must be original or one of: %s." % ", ".join(_GO.CHANNEL_RGB))
+                        dlg._set(i, "color", col)
+                    for k_, key in (("opacity_percent", "opacity"), ("brightness_percent", "gain")):
+                        if a.get(k_) is not None:
+                            dlg._set(i, key, int(max(0, min(400, float(a[k_])))))
+                    if a.get("invert") is not None:
+                        dlg._set(i, "inverted", bool(a["invert"]))
+                    if a.get("shown") is not None:
+                        dlg._set(i, "show", bool(a["shown"]))
+                    if any(a.get(k) is not None for k in ("black_point", "white_point", "gamma")):
+                        lo, hi, gm = row.get("lv") or (0.0, 1.0, 1.0)
+                        lo = lo if a.get("black_point") is None else float(a["black_point"])
+                        hi = hi if a.get("white_point") is None else float(a["white_point"])
+                        gm = gm if a.get("gamma") is None else float(a["gamma"])
+                        if not (0.0 <= lo < hi <= 1.0):
+                            raise ToolError("black_point and white_point are fractions 0..1 of the image's "
+                                            "range, black_point < white_point.")
+                        dlg._set(i, "lv", (lo, hi, max(0.1, min(5.0, gm))))
+                    geo = {k: a.get(k) for k in ("x", "y", "scale_percent", "rotation_deg")}
+                    if any(v is not None for v in geo.values()):
+                        dlg._push_undo()
+                        if geo["x"] is not None:
+                            row["cx"] = float(geo["x"])
+                        if geo["y"] is not None:
+                            row["cy"] = float(geo["y"])
+                        if geo["scale_percent"] is not None:
+                            row["s"] = max(0.01, float(geo["scale_percent"]) / 100.0)
+                        if geo["rotation_deg"] is not None:
+                            row["th"] = float(geo["rotation_deg"]); row["q"] = 0
+                        dlg._update_matrix(row)
+                    dlg._after_change()
+                    dlg._refresh_all(select=i)
+            elif act == "fit_all":
+                dlg._master_uncrop()
+            elif act == "undo":
+                dlg._do_undo()
+            elif act == "redo":
+                dlg._do_redo()
+            elif act == "save":
+                raise ToolError("The Multi-Image Overlay window has no Save: call "
+                                "multi_image_overlay(action='open_in_gba'), then save_image(path).")
+            elif act == "open_in_gba":
+                mode = str(a.get("mode") or "separate").lower()
+                if self.autonomous():
+                    win.is_modified = False
+                if mode == "separate":
+                    ok = dlg._open_as_layers()
+                elif mode == "merged":
+                    ok = dlg._open_in_app(ask=False)
+                else:
+                    raise ToolError("mode must be separate (each image its own layer) or merged.")
+                if not ok:
+                    raise ToolError("Not opened (cancelled or nothing shown).")
+                dlg.close()
+                out = self._overlay_status()
+                out["action"] = act
+                out["note"] = ("Opened in the main window as Image 1, Image 2 ... (overlay_image to "
+                               "edit each)." if mode == "separate" else "Opened as one picture.")
+                return out
+            elif act == "close":
+                dlg.close()
+                return {"open": False, "action": "close"}
+            else:
+                raise ToolError("action must be open, status, add, set, straighten, crop, uncrop, crop_to_gels, "
+                                "line_up, auto_overlap, make_reference, remove, reset_levels, optimize_levels, "
+                                "rotate_left, rotate_right, flip_horizontal, flip_vertical, fit_all, undo, redo, "
+                                "save, open_in_gba or close.")
+            F = dlg._frame()
+            out = {"open": True, "action": act, "images": self._mio_rows(dlg),
+                   "picture_size": None if F is None else [int(round(F[2] - F[0])), int(round(F[3] - F[1]))],
+                   "fit_all": dlg.master.get("crop") is None}
+            if msg:
+                out["note"] = msg
+            return out
+        if act == "status":
+            return self.gui(run)
+        res = self.action(run, "multi_image_overlay", timeout=600, auto_ok_info=True)
         return self._with_status(res)
 
     # ...................................................................... tables
@@ -5423,7 +5873,7 @@ for _tag, _names in {
               "set_padding", "history"),
     "Annotate": ("set_marker_preset", "place_markers", "add_text", "add_shape", "add_table", "edit_table",
                  "add_results_table", "remove_custom_items"),
-    "Overlap": ("combine_images", "overlay_image"),
+    "Overlap": ("combine_images", "overlay_image", "multi_image_overlay"),
     "Look": ("get_status", "get_annotations", "screenshot", "list_windows"),
     "Controls": ("list_controls", "set_control", "click_control", "select_tab", "list_menu_actions",
                  "trigger_menu_action", "press_keys"),

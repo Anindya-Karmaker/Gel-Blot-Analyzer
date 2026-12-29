@@ -49,7 +49,7 @@ From precise labeling and molecular weight prediction to powerful densitometric 
 | **Glycan/Oligomer Analysis**| Visualize and predict different protein bands based on glycosylation sites and dimer, trimer, tetramer or other oligomer configuration.         |
 | **Presets & Workflow**   | Save your favorite molecular weight marker layouts as presets. Undo/Redo support for a non-destructive workflow.                          |
 | **Professional Output**  | Export your final annotated image with a transparent background, perfect for posters and publications.                                    |
-| **Overlap Images** *(Updated in v9.9.6)* | Paste or drop a second gel or blot onto an open image to build a two-image figure. Adjust, rotate, crop or flip each image alone, or both together as one picture. Auto Overlap aligns the two images from their ladders in one click. |
+| **Overlap Images** *(Updated in v9.9.7)* | Paste or drop more gels or blots onto an open image to build a multi-image figure; each image stays an editable layer (Image 1, Image 2, Image 3 …). Auto Overlap aligns any two images in one click, and the Multi-Image Overlay window lines up three or more gels by their MW markers or merges them as stain or fluorescence colors. |
 | **Robust & Stable**      | Includes a built-in exception logger to help diagnose any issues and ensure a stable user experience.                                       |
 
 ---

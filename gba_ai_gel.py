@@ -836,6 +836,260 @@ def find_ladders(img, max_ladders=2, size=1200):
     return out
 
 
+# ---------------------------------------------------------------- ladders WITH their sizes
+# Mean migration of the Precision Plus protein ladder (250 ... 10 kDa) on 163 saved gels, as
+# 0 (top band) .. 1 (bottom band) along the ladder (band-to-band spread about 0.03; the same
+# mean from 132 gels when 16 test gels are left out). Other ladders are placed on this curve
+# by their sizes (migration follows the size whatever the brand); ladders outside its size
+# range use the same shape over their own range.
+_LADDER_REF_MW = np.array([250, 150, 100, 75, 50, 37, 25, 20, 15, 10], dtype=float)
+_LADDER_REF_U = np.array([0.0, 0.093, 0.199, 0.294, 0.429, 0.542, 0.715, 0.786, 0.912, 1.0])
+
+
+def ladder_template(sizes):
+    """Expected position (0 = top band .. 1 = bottom band) of each ladder size."""
+    lm = np.log10(np.asarray(sizes, dtype=float))
+    pp = np.log10(_LADDER_REF_MW)
+    if lm.max() <= pp.max() + 0.05 and lm.min() >= pp.min() - 0.05:
+        u = np.interp(-lm, -pp, _LADDER_REF_U)
+    else:
+        x = (lm[0] - lm) / max(1e-9, lm[0] - lm[-1])
+        u = np.interp(x, (pp[0] - pp) / (pp[0] - pp[-1]), _LADDER_REF_U)
+    span = max(1e-9, float(u.max() - u.min()))
+    return (u - u.min()) / span
+
+
+def ladder_candidates(img, size=1200):
+    """Every column of stacked bands (at least 4) of a LEVEL picture at several band
+    thresholds, in picture px: [{"x", "bands"}] (the band pieces of find_ladders)."""
+    sig = np.asarray(_tilt_band_signal(np.asarray(img, dtype=np.float32)), dtype=np.float32)
+    H0, W0 = sig.shape
+    X0 = Y0 = 0
+    try:
+        k0 = min(1.0, 1000.0 / max(H0, W0))
+        _R0, C0 = _band_components(sig, k0, 0.5)
+        if len(C0) >= 3:
+            xa = np.percentile(C0[:, 0] - C0[:, 2] / 2, 2) / k0
+            xb = np.percentile(C0[:, 0] + C0[:, 2] / 2, 98) / k0
+            ya, yb = np.percentile(C0[:, 1], 2) / k0, np.percentile(C0[:, 1], 98) / k0
+            mx, my = 0.5 * (xb - xa) + 10, 1.0 * (yb - ya) + 10
+            x0, x1 = int(max(0, xa - mx)), int(min(W0, xb + mx))
+            y0, y1 = int(max(0, ya - my)), int(min(H0, yb + my))
+            if (x1 - x0) * (y1 - y0) < 0.25 * W0 * H0 and x1 - x0 > 50 and y1 - y0 > 50:
+                X0, Y0 = x0, y0
+                sig = sig[y0:y1, x0:x1]
+    except Exception:
+        pass
+    k = min(1.0, float(size) / max(sig.shape))
+    out = []
+    for peak in (0.08, 0.15, 0.3, 0.45):
+        R, C = _band_components(sig, k, 0.08, peak)
+        for c in _ladder_columns(C, R.shape[0]):
+            out.append({"x": c["x"] / k + X0, "bands": sorted(float(y) / k + Y0 for y in c["bands"])})
+    return out, W0, H0
+
+
+def label_ladder(ys, sizes, tol_frac=0.05):
+    """Which ladder size each band of one lane is: y = y0 + S * u(size) (u: ladder_template).
+    Every (band, size) pair with every other one proposes S, y0; a size counts when it lands
+    within 5 % of the ladder length of a band (one band each, in order). Refined by least
+    squares. Returns (score, {size index: y}, rms as a fraction of the ladder) or None;
+    score = sizes matched - 0.5 x bands left over - rms / tol (a sample lane full of bands or
+    a ladder read a band off scores low)."""
+    ys = np.asarray(sorted(ys), dtype=float)
+    u = ladder_template(sizes)
+    L, n = len(u), len(ys)
+    if n < 3 or L < 3:
+        return None
+    I, J = np.triu_indices(n, 1)
+    P, Q = np.triu_indices(L, 1)
+    du = u[Q] - u[P]
+    keep = du > 0.15
+    P, Q, du = P[keep], Q[keep], du[keep]
+    if not len(P):
+        return None
+    S = (ys[J][:, None] - ys[I][:, None]) / du[None, :]
+    Y0 = ys[I][:, None] - S * u[P][None, :]
+    S = S.ravel(); Y0 = Y0.ravel()
+    span = ys[-1] - ys[0]
+    ok = (S > 0.5 * span) & (S < 3.0 * span)
+    S, Y0 = S[ok], Y0[ok]
+    if not len(S):
+        return None
+    pred = Y0[:, None] + S[:, None] * u[None, :]
+    d = np.abs(pred[:, :, None] - ys[None, None, :])
+    j = d.argmin(axis=2); dm = d.min(axis=2)
+    tol = tol_frac * S[:, None]
+    hit = dm <= tol
+    jj = np.where(hit, j, -1 - np.arange(L)[None, :])
+    srt = np.sort(jj, axis=1)
+    nm = 1 + np.sum(srt[:, 1:] != srt[:, :-1], axis=1) - np.sum(~hit, axis=1)
+    dev = np.sum(np.where(hit, dm / tol, 0), axis=1) / np.maximum(1, nm)
+    scs = nm - 0.5 * (n - nm) - dev
+    b = int(np.argmax(scs))
+    s_, y0 = float(S[b]), float(Y0[b])
+
+    def assign(s_, y0):
+        pr = y0 + s_ * u
+        dd = np.abs(pr[:, None] - ys[None, :]); t = tol_frac * s_
+        cand = sorted((dd[i, k], i, k) for i in range(L) for k in range(n) if dd[i, k] <= t)
+        ui, uk, m = set(), set(), {}
+        for _d, i, k in cand:
+            if i in ui or k in uk:
+                continue
+            ui.add(i); uk.add(k); m[i] = k
+        out, last = {}, -1
+        for i in sorted(m):
+            if m[i] > last:
+                out[i] = m[i]; last = m[i]
+        return out
+    m = assign(s_, y0)
+    for _ in range(3):
+        if len(m) < 3:
+            return None
+        li = np.array(sorted(m)); yy = ys[[m[i] for i in li]]
+        A = np.vstack([u[li], np.ones(len(li))]).T
+        (s2, y02), *_ = np.linalg.lstsq(A, yy, rcond=None)
+        if s2 <= 0:
+            break
+        m2 = assign(float(s2), float(y02))
+        if len(m2) < len(m):
+            break
+        m, s_, y0 = m2, float(s2), float(y02)
+    if len(m) < 3:
+        return None
+    li = np.array(sorted(m)); yy = ys[[m[i] for i in li]]
+    rmsf = float(np.sqrt(np.mean(((y0 + s_ * u[li] - yy) / s_) ** 2)))
+    label_ladder.last_fit = (float(y0), float(s_), u)
+    return (len(m) - 0.5 * (n - len(m)) - rmsf / tol_frac,
+            {int(i): float(ys[k]) for i, k in m.items()}, rmsf)
+
+
+def find_mw_ladders(img, sizes, max_ladders=2):
+    """find_mw_ladders_in on the whole picture and on its gel (the area with the bands, a
+    margin around it); the reading with the better ladder score is kept. Benchmarked on 16
+    saved gels x 4 'raw' pictures each (turned, resized, on their surroundings; 64 pictures,
+    Precision Plus), band sizes right / wrong: whole 961 / 89, gel 1066 / 48, the better of
+    the two 1113 / 48."""
+    a = np.asarray(img)
+    best = find_mw_ladders_in(a, sizes, max_ladders)
+    try:
+        bx = _reg_band_box(a, pad=0.15)
+    except Exception:
+        bx = None
+    if bx is not None and (bx[2] - bx[0]) * (bx[3] - bx[1]) < 0.85 * a.shape[0] * a.shape[1]:
+        sub = find_mw_ladders_in(np.ascontiguousarray(a[bx[1]:bx[3], bx[0]:bx[2]]), sizes, max_ladders)
+        for l in sub:
+            l["x"] += bx[0]
+            l["bands"] = [y + bx[1] for y in l["bands"]]
+            l["mw"] = {k: y + bx[1] for k, y in l["mw"].items()}
+            l["expected"] = {k: y + bx[1] for k, y in l["expected"].items()}
+        def total(ls):
+            return sum(l["score"] for l in ls) + (2.0 if len(ls) == 2 else 0.0)
+        if total(sub) > total(best):
+            best = sub
+    return best
+
+
+def find_mw_ladders_in(img, sizes, max_ladders=2):
+    """The MW ladder lanes of a LEVEL picture with the size of each of their bands:
+    [{"x", "bands", "mw": {size: y}, "score", "side"}] left to right (picture px). Every column
+    of stacked bands is read as the ladder `sizes` (label_ladder); the best one is taken, and a
+    second one far from it whose sizes lie at the same heights. Benchmarked on 16 saved gels
+    (32 ladder lanes, Precision Plus): 267 of 280 band sizes right."""
+    sizes = [float(v) for v in sizes]
+    if len(sizes) < 3 or any(v <= 0 for v in sizes):
+        return []
+    cands, W, _H = ladder_candidates(img)
+    scored = []
+    for c in cands:
+        r = label_ladder(c["bands"], sizes)
+        if r is None:
+            continue
+        sc, m, rmsf = r
+        y0, S, u = label_ladder.last_fit
+        scored.append(dict(c, score=float(sc), idx=m, rms=rmsf, pred=[float(y0 + S * v) for v in u]))
+    scored.sort(key=lambda c: -c["score"])
+    chosen = []
+    for c in scored:
+        if c["score"] < 3:
+            break
+        if any(abs(c["x"] - o["x"]) < 0.25 * W for o in chosen):
+            continue
+        if chosen:
+            o = chosen[0]
+            com = [i for i in c["idx"] if i in o["idx"]]
+            if len(com) < 3:
+                continue
+            d = np.array([c["idx"][i] - o["idx"][i] for i in com])
+            if np.ptp(d) > 0.06 * (max(o["idx"].values()) - min(o["idx"].values())) + 6:
+                continue
+            if c["score"] < 0.5 * o["score"]:
+                break
+        chosen.append(c)
+        if len(chosen) >= max_ladders:
+            break
+    chosen.sort(key=lambda c: c["x"])
+    out = []
+    for c in chosen:
+        side = ("left" if c is chosen[0] else "right") if len(chosen) == 2 else ("left" if c["x"] < W / 2.0 else "right")
+        out.append({"x": float(c["x"]), "bands": [float(y) for y in c["bands"]], "side": side,
+                    "mw": {sizes[i]: float(y) for i, y in c["idx"].items()}, "score": c["score"],
+                    # where every size should be (also the ones not found: a faint top band)
+                    "expected": {sizes[i]: y for i, y in enumerate(c["pred"])}})
+    return out
+
+
+def register_mw_ladders(lad_a, lad_b, match_size=True, min_sizes=4):
+    """Scale + shift putting the ladder sizes of A on B's (both level, find_mw_ladders):
+    y_b = s * y_a + ty (the same kDa at the same height), x_b = s * x_a + tx (a left ladder on a
+    left ladder). Least squares on the sizes both show, dropping sizes that do not fit (gels
+    run differently). match_size=False: s = 1. Returns {"s", "tx", "ty", "matched", "pairs",
+    "sizes", "rms"} or None."""
+    def per_size(lads):
+        d = {}
+        for l in lads or []:
+            for k, y in (l.get("mw") or {}).items():
+                d.setdefault(float(k), []).append(float(y))
+        return {k: float(np.mean(v)) for k, v in d.items()}
+    A, B = per_size(lad_a), per_size(lad_b)
+    com = sorted(set(A) & set(B), reverse=True)
+    if len(com) < min_sizes:
+        return None
+    ya = np.array([A[k] for k in com]); yb = np.array([B[k] for k in com])
+    keep = np.ones(len(com), bool)
+    span = max(1e-9, float(np.ptp(yb)))
+    for _ in range(len(com)):
+        if match_size:
+            Am = np.vstack([ya[keep], np.ones(keep.sum())]).T
+            (s_, t_), *_ = np.linalg.lstsq(Am, yb[keep], rcond=None)
+        else:
+            s_, t_ = 1.0, float(np.median(yb[keep] - ya[keep]))
+        r = np.abs(s_ * ya + t_ - yb)
+        lim = max(0.02 * span, 3.0 * float(np.median(r[keep])) + 1e-9)
+        worst = int(np.argmax(np.where(keep, r, -1)))
+        if r[worst] <= lim or keep.sum() <= max(3, min_sizes - 1):
+            break
+        keep[worst] = False
+    if not (0.2 <= s_ <= 5.0):
+        return None
+    # across: a left ladder on the left ladder (gels with different lane counts have their
+    # ladders at different distances: one pair is put exactly on each other, not both halfway)
+    tx = []
+    for side in ("left", "right"):
+        la = [l for l in lad_a or [] if l.get("side") == side]
+        lb = [l for l in lad_b or [] if l.get("side") == side]
+        if la and lb:
+            tx.append(lb[0]["x"] - s_ * la[0]["x"])
+            break
+    if not tx and lad_a and lad_b:
+        tx.append(lad_b[0]["x"] - s_ * lad_a[0]["x"])
+    rr = (s_ * ya + t_ - yb)[keep]
+    return {"s": float(s_), "tx": float(np.mean(tx)) if tx else 0.0, "ty": float(t_), "matched": int(keep.sum()),
+            "pairs": [(float(a), float(b)) for a, b, k in zip(ya, yb, keep) if k],
+            "sizes": [k for k, kk in zip(com, keep) if kk], "rms": float(np.sqrt(np.mean(rr ** 2)))}
+
+
 def _match_ladder(ya, yb, tol, s_lo, s_hi, s_prior=None, good=0.8):
     """Scale + offset putting ladder bands `ya` onto `yb` (y_b = s*y_a + t): every pair of A
     bands against every pair of B bands proposes (s, t); scored by how many bands land on a
@@ -997,8 +1251,447 @@ def _refine_turn(la, lb, S, P, max_deg=3.0, step=0.25):
     return 0.0, round(float(cs[i] - c0), 3)
 
 
+# ============================================================================ Auto Overlap
+# v9.9.7: Auto Overlap registers the IMAGES, not only their ladders. Each picture is turned
+# into a polarity-free structure image (gradient magnitude of the normalised, smoothed
+# picture), sizes and turns are searched by template matching at low resolution, and the best
+# candidates (plus the ladder match of v9.9.6) are refined by maximising the normalised
+# correlation of the structure images. Candidates are ranked by how unlikely their match is by
+# chance (Fisher z of the correlation x sqrt(effective pixel count)), so a small piece matching
+# texture never beats the whole gel. Benchmark (14 real gels x 7 known shifts / turns / sizes /
+# contrasts / inversions / crops / noise): 98 of 98 within 4 px (v9.9.6: 26 of 98).
+
+def _reg_gray(img):
+    """Grey picture 0..1 for registration: the stain chroma for a colour photo / scan of a
+    stained gel (judged on a smoothed copy, so pixel noise is not taken for colour), else the
+    mean of the channels; stretched between the 0.5 / 99.5 percentiles."""
+    import cv2
+    a = np.asarray(img, dtype=np.float32)
+    if a.ndim == 3:
+        a = a[..., :3]
+        k = min(1.0, 500.0 / max(a.shape[:2]))
+        sm = cv2.resize(a, None, fx=k, fy=k, interpolation=cv2.INTER_AREA) if k < 1 else a
+        sm = cv2.GaussianBlur(np.ascontiguousarray(sm), (0, 0), 1.0)
+        g = (a.max(axis=2) - a.min(axis=2)) if _stained_color(sm) else a.mean(axis=2)
+    else:
+        g = a
+    lo, hi = np.percentile(g, [0.5, 99.5])
+    return np.clip((g - lo) / (hi - lo + 1e-9), 0, 1).astype(np.float32)
+
+
+class _RegImage:
+    """A picture and its structure images at the scales asked for (cached)."""
+
+    def __init__(self, img):
+        self.shape = np.asarray(img).shape[:2]
+        self.g = _reg_gray(img)
+        self._f = {}
+
+    def feature(self, k):
+        """Structure image at scale k: gradient magnitude of the smoothed picture, less the
+        noise floor of the flat background; polarity and contrast free. 0..1."""
+        import cv2
+        k = float(min(1.0, k))
+        key = round(k, 4)
+        if key not in self._f:
+            g = self.g
+            if k < 1:
+                g = cv2.resize(g, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+            g = cv2.GaussianBlur(g, (0, 0), 1.2)
+            gx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3)
+            gy = cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)
+            m = np.sqrt(gx * gx + gy * gy)
+            m = np.clip(m - 2.0 * float(np.median(m)), 0, None)
+            p = float(np.percentile(m, 99.5)) or 1.0
+            self._f[key] = np.clip(m / p, 0, 1).astype(np.float32)
+        return self._f[key]
+
+
+def _reg_sim(s, deg, tx, ty):
+    c, sn = s * np.cos(np.radians(deg)), s * np.sin(np.radians(deg))
+    return np.array([[c, -sn, tx], [sn, c, ty], [0, 0, 1.0]])
+
+
+def _reg_signif(ncc, area, corr=9.0):
+    """Fisher z of a correlation times sqrt(effective number of independent pixels)."""
+    n = max(4.0, float(area) / corr)
+    return float(np.arctanh(np.clip(ncc, -0.999, 0.999)) * np.sqrt(n - 3.0))
+
+
+def _reg_ncc(FA, FB, M):
+    """Correlation of structure image FA (mapped by M into FB's pixels) with FB over A's
+    footprint; the part of A that falls outside B's frame counts against B = 0.
+    Returns (ncc, pixels of the footprint inside B)."""
+    import cv2
+    H, W = FB.shape
+    M2 = M[:2].astype(np.float32)
+    wa = cv2.warpAffine(FA, M2, (W, H), flags=cv2.INTER_LINEAR, borderValue=0)
+    m = cv2.warpAffine(np.ones_like(FA), M2, (W, H), flags=cv2.INTER_NEAREST, borderValue=0) > 0
+    det = abs(float(np.linalg.det(M[:2, :2])))
+    areaA = det * FA.shape[0] * FA.shape[1]
+    n_in = int(m.sum())
+    if n_in < 0.05 * areaA or n_in < 50:
+        return -1.0, n_in
+    a = wa[m]; b = FB[m]
+    sa_out = max(0.0, float(FA.sum()) * det - float(a.sum()))
+    ea_out = max(0.0, float((FA * FA).sum()) * det - float((a * a).sum()))
+    N = n_in + max(0.0, areaA - n_in)
+    Sa = float(a.sum()) + sa_out; Sb = float(b.sum())
+    Saa = float((a * a).sum()) + ea_out; Sbb = float((b * b).sum()); Sab = float((a * b).sum())
+    cov = Sab - Sa * Sb / N; va = Saa - Sa * Sa / N; vb = Sbb - Sb * Sb / N
+    return float(cov / np.sqrt(max(va, 1e-12) * max(vb, 1e-12))), n_in
+
+
+def _reg_scales(RA, RB, M, work):
+    hB, wB = RB.shape; hA, wA = RA.shape
+    kB = min(1.0, work / max(hB, wB))
+    kA = min(1.0, work / max(hA, wA) * max(0.3, float(np.hypot(M[0, 0], M[1, 0]))))
+    return kA, kB
+
+
+def _reg_score(RA, RB, M, work=300):
+    """(ncc, significance) of the full-pixel transform M (A px -> B px)."""
+    kA, kB = _reg_scales(RA, RB, M, work)
+    Mf = np.diag([kB, kB, 1.0]) @ M @ np.diag([1 / kA, 1 / kA, 1.0])
+    ncc, n_in = _reg_ncc(RA.feature(kA), RB.feature(kB), Mf)
+    return ncc, _reg_signif(ncc, n_in)
+
+
+def _reg_refine(RA, RB, M, work):
+    """Local search (Powell, bounded) of scale, turn and shift maximising the correlation.
+    Returns (M, ncc); M is kept when the search does not improve it."""
+    from scipy.optimize import minimize
+    kA, kB = _reg_scales(RA, RB, M, work)
+    FA, FB = RA.feature(kA), RB.feature(kB)
+    hA, wA = RA.shape
+    Sa_i = np.diag([1 / kA, 1 / kA, 1.0]); Sb = np.diag([kB, kB, 1.0])
+    cA = np.array([[1, 0, wA / 2.0], [0, 1, hA / 2.0], [0, 0, 1.0]]); cAi = np.linalg.inv(cA)
+    M0 = M @ cA
+    p0 = np.array([np.log(np.hypot(M0[0, 0], M0[1, 0])), np.degrees(np.arctan2(M0[1, 0], M0[0, 0])),
+                   M0[0, 2], M0[1, 2]])
+    step = np.array([0.02, 0.5, 2.0 / kB, 2.0 / kB])
+    build = lambda p: _reg_sim(np.exp(p[0]), p[1], p[2], p[3]) @ cAi
+    f = lambda q: -_reg_ncc(FA, FB, Sb @ build(p0 + q * step) @ Sa_i)[0]
+    f0 = f(np.zeros(4))
+    try:
+        r = minimize(f, np.zeros(4), method="Powell", bounds=[(-6, 6)] * 4,
+                     options={"xtol": 0.05, "ftol": 1e-4, "maxfev": 300})
+    except Exception:
+        return M, -f0
+    if not np.isfinite(r.fun) or r.fun > f0:
+        return M, -f0
+    return build(p0 + r.x * step), -float(r.fun)
+
+
+def _reg_candidates(RA, RB, turns=(0.0,), work=180, n_keep=6):
+    """Coarse search: every size (5 % steps, the placed picture between 12 % and 3x the
+    reference) and the given turns, each placed by template matching of the structure
+    images. Returns up to n_keep distinct (significance, 3x3 A px -> B px)."""
+    import cv2
+    hA, wA = RA.shape; hB, wB = RB.shape
+    kB = min(1.0, work / max(hB, wB)); FB = RB.feature(kB)
+    kA0 = min(1.0, 2.0 * work / max(hA, wA)); FA0 = RA.feature(kA0)
+    hb, wb = FB.shape
+    lo = max(0.05, 0.12 * max(hB, wB) / max(hA, wA)); hi = min(20.0, 3.0 * max(hB, wB) / max(hA, wA))
+    ss = np.exp(np.arange(np.log(lo), np.log(hi) + 1e-9, np.log(1.05)))
+    cands = []
+    for th in sorted(set(round(float(t), 2) for t in turns)):
+        for s in ss:
+            k = s * kB / kA0                                  # FA0 px -> FB px
+            if wA * kA0 * k < 8 or hA * kA0 * k < 8:
+                continue
+            R = _reg_sim(k, th, 0, 0)
+            cs = R[:2, :2] @ np.array([[0, wA * kA0, wA * kA0, 0], [0, 0, hA * kA0, hA * kA0]])
+            R[:2, 2] = -cs.min(axis=1)
+            bw = int(np.ceil(np.ptp(cs[0]))) + 1; bh = int(np.ceil(np.ptp(cs[1]))) + 1
+            if bw > 3 * wb + 10 or bh > 3 * hb + 10:
+                continue
+            T = cv2.warpAffine(FA0, R[:2].astype(np.float32), (bw, bh),
+                               flags=cv2.INTER_AREA if k < 1 else cv2.INTER_LINEAR, borderValue=0)
+            if float(T.std()) < 1e-6:
+                continue
+            P = cv2.copyMakeBorder(FB, bh, bh, bw, bw, cv2.BORDER_CONSTANT, value=0)
+            res = cv2.matchTemplate(P, T, cv2.TM_CCOEFF_NORMED)
+            _mn, mx, _l, loc = cv2.minMaxLoc(res)
+            x0, y0 = loc[0] - bw, loc[1] - bh                  # template corner in FB px
+            ox = max(0, min(wb, x0 + bw) - max(0, x0)); oy = max(0, min(hb, y0 + bh) - max(0, y0))
+            z = _reg_signif(mx, float(ox * oy) * float((T > 0).mean()))
+            M = R.copy(); M[0, 2] += x0; M[1, 2] += y0
+            cands.append((z, s, th, M))
+    cands.sort(key=lambda c: -c[0])
+    top = []
+    for c in cands:
+        if all(abs(np.log(c[1] / t[1])) > 0.04 or abs(c[2] - t[2]) > 1
+               or np.hypot(*(c[3][:2, 2] - t[3][:2, 2])) > 4 for t in top):
+            top.append(c)
+        if len(top) >= n_keep:
+            break
+    Sa = np.diag([kA0, kA0, 1.0]); Sbi = np.diag([1 / kB, 1 / kB, 1.0])
+    return [(c[0], Sbi @ c[3] @ Sa) for c in top]
+
+
+def _orient(a, k, flip):
+    """Picture `a` turned k quarter turns clockwise, mirrored left-right first when flip;
+    returns (array, 3x3 matrix a px -> oriented px)."""
+    h, w = np.asarray(a).shape[:2]
+    O = np.eye(3)
+    out = np.asarray(a)
+    if flip:
+        out = out[:, ::-1]
+        O = np.array([[-1, 0, w], [0, 1, 0], [0, 0, 1.0]]) @ O
+    for _ in range(k):
+        hh, ww = out.shape[:2]
+        out = np.rot90(out, -1)                       # clockwise
+        O = np.array([[0, -1, hh], [1, 0, 0], [0, 0, 1.0]]) @ O
+    return np.ascontiguousarray(out), O
+
+
+def _reg_band_box(img, pad=0.3):
+    """(x0, y0, x1, y1): the area of the picture that holds its bands, with a margin (30 % of
+    the band area each side), or None. Used to match two pictures on their gels when the
+    rest of the pictures (a scanner bed, a bench, a light box) differs."""
+    try:
+        sig = _tilt_band_signal(img)
+        H0, W0 = sig.shape
+        k0 = min(1.0, 1000.0 / max(H0, W0))
+        _R, C = _band_components(sig, k0, 0.5)
+        if len(C) < 3:
+            return None
+        xa = np.percentile(C[:, 0] - C[:, 2] / 2, 2) / k0
+        xb = np.percentile(C[:, 0] + C[:, 2] / 2, 98) / k0
+        ya, yb = np.percentile(C[:, 1], 2) / k0, np.percentile(C[:, 1], 98) / k0
+        mx = pad * (xb - xa) + 10
+        my = pad * (yb - ya) + 0.1 * (xb - xa) + 10
+        b = (int(max(0, xa - mx)), int(max(0, ya - my)), int(min(W0, xb + mx)), int(min(H0, yb + my)))
+        if b[2] - b[0] < 40 or b[3] - b[1] < 40:
+            return None
+        return b
+    except Exception:
+        return None
+
+
+def register_images(img_a, img_b, extra=(), turns=None, orientations=True, weak=0.5, crop_below=0.6):
+    """_register_oriented on the whole pictures; when that match is not clear (correlation <
+    `crop_below`) both pictures are also matched on their band areas only (_reg_band_box), in
+    every orientation, and the two answers are compared on the band areas: the one that
+    matches the gels better is kept (its correlation is the band-area one)."""
+    r = _register_oriented(img_a, img_b, extra=extra, turns=turns, orientations=orientations, weak=weak)
+    if r is not None and r["ncc"] >= crop_below:
+        return r
+    a = np.asarray(img_a); b = np.asarray(img_b)
+    ba, bb = _reg_band_box(a), _reg_band_box(b)
+    if ba is None or bb is None:
+        return r
+    areaA = (ba[2] - ba[0]) * (ba[3] - ba[1]) / float(a.shape[0] * a.shape[1])
+    areaB = (bb[2] - bb[0]) * (bb[3] - bb[1]) / float(b.shape[0] * b.shape[1])
+    if areaA > 0.8 and areaB > 0.8:
+        return r                                   # the bands fill both pictures already
+    Ac = np.ascontiguousarray(a[ba[1]:ba[3], ba[0]:ba[2]])
+    Bc = np.ascontiguousarray(b[bb[1]:bb[3], bb[0]:bb[2]])
+    Ta = np.array([[1, 0, -ba[0]], [0, 1, -ba[1]], [0, 0, 1.0]])
+    Tb = np.array([[1, 0, -bb[0]], [0, 1, -bb[1]], [0, 0, 1.0]])
+    try:
+        rc = _register_oriented(Ac, Bc, turns=turns, orientations=orientations, weak=1.01)
+    except Exception:
+        rc = None
+    if rc is None:
+        return r
+    RAc, RBc = _RegImage(Ac), _RegImage(Bc)
+    z_c = _reg_score(RAc, RBc, rc["matrix"], 300)[1]
+    if r is not None:
+        n_w, z_w = _reg_score(RAc, RBc, Tb @ r["matrix"] @ np.linalg.inv(Ta), 300)
+        if z_w >= z_c:
+            return r
+    out = dict(rc)
+    out["matrix"] = np.linalg.inv(Tb) @ rc["matrix"] @ Ta
+    out["region"] = "bands"
+    return out
+
+
+def _register_oriented(img_a, img_b, extra=(), turns=None, orientations=True, weak=0.5):
+    """register_images_upright; when that match is not strong (correlation < `weak`) the
+    placed picture is also screened turned by quarter turns and mirrored (a scanner or camera
+    picture taken sideways or from the back). An orientation is taken only when it is clearly
+    better, both in the quick search (>= 15 %) and after refining (>= 20 %)."""
+    r = register_images_upright(img_a, img_b, extra=extra, turns=turns)
+    if not orientations or (r is not None and r["ncc"] >= weak):
+        return r
+    RB = _RegImage(img_b)
+    def coarse(a):
+        c = _reg_candidates(_RegImage(a), RB, (0.0,), n_keep=1)
+        return c[0][0] if c else -1e9
+    z0 = coarse(img_a)
+    best = None
+    for flip in (False, True):
+        for k in range(4):
+            if not flip and k == 0:
+                continue
+            A2, O = _orient(img_a, k, flip)
+            z = coarse(A2)
+            if best is None or z > best[0]:
+                best = (z, k, flip, A2, O)
+    if best is None or best[0] < 1.15 * max(z0, 1e-6):
+        return r
+    z, k, flip, A2, O = best
+    r2 = register_images_upright(A2, img_b, turns=turns)
+    if r2 is None or (r is not None and r2["significance"] < 1.2 * r["significance"]):
+        return r
+    r2["matrix"] = r2["matrix"] @ O
+    r2["orientation"] = {"quarter_turns": int(k), "mirrored": bool(flip)}
+    return r2
+
+
+def register_images_upright(img_a, img_b, extra=(), turns=None):
+    """Similarity (3x3, A px -> B px) that lays picture A on picture B, from the pictures
+    themselves (any polarity, contrast, colour, size, turn up to ~6 degrees, A may be a part
+    of B or B a part of A). `extra`: further candidate matrices (e.g. from the ladders).
+    Returns {"matrix", "ncc", "significance", "candidate"} ('search' or the index in extra)."""
+    RA, RB = _RegImage(img_a), _RegImage(img_b)
+    if turns is None:
+        turns = (0.0, -2.5, 2.5)
+    cands = [(z, M, "search") for z, M in _reg_candidates(RA, RB, turns)]
+    for i, M in enumerate(extra or ()):
+        if M is not None:
+            cands.append((0.0, np.asarray(M, dtype=np.float64), i))
+    if not cands:
+        return None
+    ref1 = []
+    for _z, M, tag in cands:
+        M1, _n = _reg_refine(RA, RB, M, 300)
+        ref1.append((_reg_score(RA, RB, M1, 300)[1], M1, tag))
+    ref1.sort(key=lambda t: -t[0])
+    out = []
+    for _z, M1, tag in ref1[:2]:
+        M2, _n = _reg_refine(RA, RB, M1, 700)
+        n2, z2 = _reg_score(RA, RB, M2, 300)
+        out.append((z2, M2, n2, tag))
+    out.sort(key=lambda t: -t[0])
+    z, M, n, tag = out[0]
+    return {"matrix": M, "ncc": float(n), "significance": float(z), "candidate": tag}
+
+
 def overlap_transform(img_a, img_b):
-    """Auto Overlap: the similarity transform that lays image A (a placed gel/blot/photo) on
+    """Auto Overlap: the similarity transform that lays image A (a placed gel / blot / photo)
+    on image B (the image underneath).
+      1. both are levelled with estimate_rotation; the difference of the two tilts is one of
+         the turns tried;
+      2. the v9.9.6 ladder match (_overlap_by_ladders) gives one more candidate;
+      3. register_images searches sizes and turns, refines every candidate on the pictures
+         themselves and keeps the best.
+    Returns {"matrix" (3x3 A px -> B px), "scale", "rotation_deg" (+ = clockwise),
+    "tilt_a", "tilt_b", "method", "ncc", "confidence" ('high'/'medium'/'low'),
+    "match" (the ladder match, or None), "ladders_a", "ladders_b"} or {"error": ...}."""
+    # everything is measured on copies of at most 1600 px (the search itself works at
+    # <= 700 px), so a 600 dpi scan is as quick as a screen-sized image; the matrix is
+    # scaled back to the full pictures at the end. Ladder positions are in the small copies.
+    import cv2
+    def _small(img):
+        a = np.asarray(img)
+        k = min(1.0, 1600.0 / max(a.shape[:2]))
+        if k >= 1.0:
+            return a, 1.0
+        a32 = a.astype(np.float32) if a.dtype != np.float32 else a
+        return cv2.resize(a32, None, fx=k, fy=k, interpolation=cv2.INTER_AREA), k
+    sa, ka = _small(img_a)
+    sb, kb = _small(img_b)
+    Ka = np.diag([ka, ka, 1.0]); Kb = np.diag([kb, kb, 1.0])
+    try:
+        ta = float(estimate_rotation(sa)["angle_deg"])
+        tb = float(estimate_rotation(sb)["angle_deg"])
+    except Exception:
+        ta = tb = 0.0
+    lad = None
+    try:
+        lad = _overlap_by_ladders(sa, sb, ta, tb)
+    except Exception:
+        lad = None
+    extra = [np.asarray(lad["matrix"], dtype=np.float64)] if lad and "matrix" in lad else []
+    turns = (0.0, -2.5, 2.5, tb - ta) if abs(tb - ta) < 8 else (0.0, -2.5, 2.5)
+    r = register_images(sa, sb, extra=extra, turns=turns)
+    if r is None:
+        return {"error": "the images could not be matched", "tilt_a": ta, "tilt_b": tb}
+    Mt = np.linalg.inv(Kb) @ r["matrix"] @ Ka
+    n = r["ncc"]
+    conf = "high" if n >= 0.5 else ("medium" if n >= 0.25 else "low")
+    if r.get("orientation"):
+        # turned by quarter turns / mirrored: the layer controls cannot show a mirror, so
+        # report it; the matrix keeps the whole mapping
+        conf = conf if conf != "high" else "medium"
+    return {"matrix": Mt, "scale": float(np.sqrt(abs(np.linalg.det(Mt[:2, :2])))),
+            "rotation_deg": float(np.degrees(np.arctan2(Mt[1, 0], Mt[0, 0]))),
+            "orientation": r.get("orientation"),
+            "tilt_a": ta, "tilt_b": tb, "ncc": n, "confidence": conf,
+            "method": "ladders" if r["candidate"] == 0 else "images",
+            "match": (lad or {}).get("match"),
+            # the MW-ladder answer on its own (different gels share only their ladders)
+            "ladder_matrix": (np.linalg.inv(Kb) @ np.asarray(lad["matrix"], dtype=np.float64) @ Ka)
+            if lad and "matrix" in lad else None,
+            "ladders_a": (lad or {}).get("ladders_a") or [], "ladders_b": (lad or {}).get("ladders_b") or []}
+
+
+def overlap_ladder_first(img_a, img_b, min_bands=5, sizes=None):
+    """Multi-Image Overlay's Auto Overlap: the MW markers first. The ladders of both pictures
+    are matched (_overlap_by_ladders); with at least `min_bands` matched bands that answer is
+    used -- refined on the pictures when they are the same gel or blot (correlation >= 0.5
+    after refining), as it is for different gels, which share only their ladders. Without
+    such a ladder match the whole-picture search of overlap_transform is run.
+    Returns overlap_transform's dict, plus "bands" (matched ladder bands) and "method"
+    'ladders' / 'ladders+pictures' / 'images'."""
+    import cv2
+    def _small(img):
+        a = np.asarray(img)
+        k = min(1.0, 1600.0 / max(a.shape[:2]))
+        if k >= 1.0:
+            return a, 1.0
+        a32 = a.astype(np.float32) if a.dtype != np.float32 else a
+        return cv2.resize(a32, None, fx=k, fy=k, interpolation=cv2.INTER_AREA), k
+    sa, ka = _small(img_a)
+    sb, kb = _small(img_b)
+    Ka = np.diag([ka, ka, 1.0]); Kb = np.diag([kb, kb, 1.0])
+    try:
+        ta = float(estimate_rotation(sa)["angle_deg"])
+        tb = float(estimate_rotation(sb)["angle_deg"])
+    except Exception:
+        ta = tb = 0.0
+    try:
+        lad = _overlap_by_ladders(sa, sb, ta, tb, sizes=sizes)
+    except Exception:
+        lad = None
+    reg = (lad or {}).get("match") or {}
+    nb = int(reg.get("matched", 0) or 0)
+    if lad and "matrix" in lad and nb >= min_bands:
+        RA, RB = _RegImage(sa), _RegImage(sb)
+        M0 = np.asarray(lad["matrix"], dtype=np.float64)
+        try:
+            M1, _n = _reg_refine(RA, RB, M0, 300)
+            M2, _n = _reg_refine(RA, RB, M1, 700)
+            n2 = float(_reg_score(RA, RB, M2, 300)[0])
+        except Exception:
+            M2, n2 = M0, 0.0
+        if n2 >= 0.5:
+            Ms, method = M2, "ladders+pictures"
+        else:
+            Ms, method = M0, "ladders"
+            try:
+                n2 = float(_reg_score(RA, RB, M0, 300)[0])
+            except Exception:
+                pass
+        Mt = np.linalg.inv(Kb) @ Ms @ Ka
+        return {"matrix": Mt, "scale": float(np.sqrt(abs(np.linalg.det(Mt[:2, :2])))),
+                "rotation_deg": float(np.degrees(np.arctan2(Mt[1, 0], Mt[0, 0]))),
+                "orientation": None, "tilt_a": ta, "tilt_b": tb, "ncc": n2,
+                "confidence": "high" if nb >= 6 else "medium", "method": method, "bands": nb,
+                "match": reg, "ladder_matrix": np.linalg.inv(Kb) @ M0 @ Ka}
+    r = overlap_transform(img_a, img_b)
+    if isinstance(r, dict):
+        r["bands"] = nb
+        if r.get("method") != "ladders":
+            r["method"] = "images"
+    return r
+
+
+def _overlap_by_ladders(img_a, img_b, ta=None, tb=None, sizes=None):
+    """Ladder candidate of Auto Overlap (v9.9.6 method): the similarity transform that lays image A (a placed gel/blot/photo) on
     image B (the image underneath) so their ladders coincide.
       1. both images are levelled with estimate_rotation (the band-based tilt);
       2. the ladders of each are found (find_ladders) and A's ladder is matched to B's in
@@ -1006,12 +1699,27 @@ def overlap_transform(img_a, img_b):
       3. the result is composed back: A px -> B px = rot_b^-1 . (scale, shift) . rot_a.
     Returns {"matrix" (3x3 A px -> B px), "scale", "rotation_deg" (+ = clockwise, the
     Rotation slider's convention), "tilt_a", "tilt_b", "match": register_ladders(...)} or None."""
-    ta = float(estimate_rotation(img_a)["angle_deg"])
-    tb = float(estimate_rotation(img_b)["angle_deg"])
+    if ta is None:
+        ta = float(estimate_rotation(img_a)["angle_deg"])
+    if tb is None:
+        tb = float(estimate_rotation(img_b)["angle_deg"])
     la_img, Ma = _rotate_keep(img_a, ta)
     lb_img, Mb = _rotate_keep(img_b, tb)
-    lad_a, lad_b = find_ladders(la_img), find_ladders(lb_img)
-    reg = register_ladders(lad_a, lad_b, size_b=lb_img.shape[0])
+    reg = None
+    if sizes:
+        # the ladder sizes first: the same kDa on the same kDa (works for different gels)
+        try:
+            ma, mb = find_mw_ladders(la_img, sizes), find_mw_ladders(lb_img, sizes)
+            reg = register_mw_ladders(ma, mb)
+            if reg is not None:
+                lad_a, lad_b = ma, mb
+                reg["ladders_used"] = [[i, i] for i in range(min(len(ma), len(mb)))]
+                reg["by_size"] = True
+        except Exception:
+            reg = None
+    if reg is None:
+        lad_a, lad_b = find_ladders(la_img), find_ladders(lb_img)
+        reg = register_ladders(lad_a, lad_b, size_b=lb_img.shape[0])
     if reg is None:
         return {"error": "ladders not matched", "tilt_a": ta, "tilt_b": tb,
                 "ladders_a": len(lad_a), "ladders_b": len(lad_b)}
@@ -1386,6 +2094,9 @@ def fit_target_lanes(sig, n, snap=0.3, stiffness=1.0, gap_profile=None):
        FAINT or EMPTY lanes g is flat, the quadratic term wins and the border stays at its
        equal-distance position -- which is the best estimate there is for such lanes.
 
+    3. BAND-CUT CHECK. A border left inside a lane (g >= 0.8) moves to a column at least
+       0.2 emptier within half a pitch.
+
     `gap_profile` lets a caller that re-fits often (the wizard's Target Lanes box) pass a
     cached _gap_profile(sig). Returns {"bounds": [[x0, x1], ...], "pitch": p, "left": L,
     "snapped": [bool, ...]} (snapped[k]: border k moved off its equal-distance position)."""
@@ -1432,6 +2143,21 @@ def fit_target_lanes(sig, n, snap=0.3, stiffness=1.0, gap_profile=None):
         j = int(np.argmin(g[lo:hi + 1] + stiffness * ((xx - xk) / p) ** 2))
         borders.append(int(xx[j]))
         snapped.append(abs(xx[j] - xk) > 0.04 * p)
+    # 3. A border that still runs through a lane (g >= 0.8: the comb drifted more than the
+    #    snap window, e.g. lanes of uneven width) moves to a clearly emptier column (g at
+    #    least 0.2 lower) within half a pitch, keeping half a pitch from its neighbours.
+    for k in range(1, n):
+        x = borders[k]
+        if g[x] < 0.8:
+            continue
+        lo = int(max(borders[k - 1] + 0.5 * p, x - 0.5 * p))
+        hi = int(min(borders[k + 1] - 0.5 * p, x + 0.5 * p))
+        if hi <= lo:
+            continue
+        xx = np.arange(lo, hi + 1)
+        j = int(np.argmin(g[lo:hi + 1] + 0.5 * stiffness * ((xx - x) / p) ** 2))
+        if g[xx[j]] <= g[x] - 0.2:
+            borders[k] = int(xx[j]); snapped[k] = True
     borders[0] = max(0, borders[0]); borders[-1] = min(W - 1, borders[-1])
     for k in range(1, n + 1):                       # keep them strictly increasing
         if borders[k] <= borders[k - 1]:
@@ -1819,6 +2545,86 @@ def choose_ladder_bands_by_reference(positions, reference, max_combos=250_000):
     return [int(ys[i]) for i in best], best_r
 
 
+def check_ladder_against_reference(chosen, reference, found=None, min_px=10.0):
+    """After the bands of a ladder were matched to the other ladder of the gel (one band per
+    label, in order): a band that does not follow the others -- more than max(min_px, 4x the
+    typical residual) from a smooth fit (quadratic with >= 6 bands, else linear) of the other
+    bands against the reference -- is replaced by an unused found band at the predicted place
+    if there is one, else left without a label. Returns (positions with None for a label left
+    off, [(index, old, new or None), ...])."""
+    ys = [float(v) for v in chosen]
+    ref = np.asarray(sorted(float(r) for r in reference), dtype=float)
+    n = len(ys)
+    if n != len(ref) or n < 5:
+        return list(chosen), []
+    deg = 2 if n >= 6 else 1
+    out = list(ys); changes = []
+    for _round in range(2):
+        idx = [i for i in range(n) if out[i] is not None]
+        if len(idx) < 5:
+            break
+        res = []
+        span = float(max(out[j] for j in idx) - min(out[j] for j in idx))
+        for i in idx[1:-1]:          # end bands are extrapolated: not judged
+            others = [j for j in idx if j != i]
+            co = np.polyfit(ref[others], [out[j] for j in others], deg)
+            res.append((abs(out[i] - float(np.polyval(co, ref[i]))), i, float(np.polyval(co, ref[i]))))
+        if not res:
+            break
+        typ = float(np.median([r for r, _i, _p in res]))
+        worst = max(res)
+        lim = max(min_px, 4.0 * typ, 0.03 * span)
+        if worst[0] <= lim:
+            break
+        _r, i, pred = worst
+        used = {round(v) for v in out if v is not None}
+        alt = None
+        for f in (found or []):
+            f = float(f)
+            if round(f) in used:
+                continue
+            if abs(f - pred) <= lim and (alt is None or abs(f - pred) < abs(alt - pred)):
+                alt = f
+        lo = max([out[j] for j in range(i) if out[j] is not None] or [-1e9])
+        hi = min([out[j] for j in range(i + 1, n) if out[j] is not None] or [1e9])
+        if alt is not None and not (lo < alt < hi):
+            alt = None
+        changes.append((i, out[i], alt))
+        out[i] = alt
+    return [None if v is None else (int(round(v)) if isinstance(chosen[0], (int, np.integer)) else v)
+            for v in out], changes
+
+
+def _labels_by_shape(positions, labels, need_all=True):
+    """label_ladder for the Auto Gel choosers: {found position: label} when the ladder's shape
+    names every found band (need_all) -- else None (the caller's own method then decides)."""
+    try:
+        mw = [_mw_number(v) for v in labels]
+        if len(labels) < 3 or any(m is None or m <= 0 for m in mw):
+            return None
+        if any(b >= a for a, b in zip(mw, mw[1:])):
+            return None
+        # the shape is known for protein ladders (kDa); other ladders (DNA in bp) keep the
+        # caller's own method
+        if max(mw) > 1.12 * max(_LADDER_REF_MW) or min(mw) < 0.89 * min(_LADDER_REF_MW):
+            return None
+        pos = sorted(float(p) for p in positions)
+        r = label_ladder(pos, mw)
+        if r is None:
+            return None
+        _sc, m, rmsf = r
+        if rmsf > 0.035:
+            return None                    # the bands do not fit the ladder's shape
+        got = {pos_: None for pos_ in pos}
+        for i, y in m.items():
+            got[y] = labels[i]
+        if need_all and any(v is None for v in got.values()):
+            return None
+        return got
+    except Exception:
+        return None
+
+
 def choose_ladder_labels(positions, labels, reference=None, max_combos=250_000):
     """Fewer ladder bands found than the preset has labels (faint bands missed): decide WHICH
     labels the found bands carry, instead of assigning them top->bottom (which slides every
@@ -1831,6 +2637,11 @@ def choose_ladder_labels(positions, labels, reference=None, max_combos=250_000):
     mw = [_mw_number(v) for v in labels]
     if n < 3 or n >= len(labels) or any(m is None or m <= 0 for m in mw):
         return None, None
+    if not reference:
+        # the ladder's shape first (benchmarked: a missing top band no longer slides the labels)
+        got = _labels_by_shape(pos, labels)
+        if got:
+            return [got[p_] for p_ in pos], "labels fitting the ladder's shape"
     try:
         from math import comb
         if comb(len(labels), n) > max_combos:
@@ -1881,6 +2692,19 @@ def choose_two_ladder_labels(pos_a, pos_b, labels, max_combos=250_000):
     mw = [_mw_number(v) for v in labels]
     if min(len(A_), len(B_)) < 3 or any(m is None or m <= 0 for m in mw):
         return None, None, None
+    # the ladder's shape first, kept when the two ladders agree
+    ga, gb = _labels_by_shape(A_, labels), _labels_by_shape(B_, labels)
+    if ga and gb:
+        ma = {l: p for p, l in ga.items()}; mb = {l: p for p, l in gb.items()}
+        common = [l for l in labels if l in ma and l in mb]
+        if len(common) >= 3:
+            xa = np.array([ma[l] for l in common]); xb = np.array([mb[l] for l in common])
+            M = np.vstack([xa, np.ones(len(xa))]).T
+            coef, *_ = np.linalg.lstsq(M, xb, rcond=None)
+            span = max(1e-9, max(A_[-1] - A_[0], B_[-1] - B_[0]))
+            cons = float(np.sqrt(np.mean((M @ coef - xb) ** 2))) / span
+            if coef[0] > 0 and cons <= 0.03:
+                return [ga[p] for p in A_], [gb[p] for p in B_], cons
     lm_all = np.log10(np.array(mw, dtype=float))
 
     def cands(ys):
@@ -1937,6 +2761,10 @@ def choose_ladder_bands(positions, heights, labels, max_combos=250_000):
     n_lab = len(labels)
     if len(pos) <= n_lab:
         return pos, "all"
+    # the ladder's shape first: the bands where the sizes fall (all of them found)
+    got = _labels_by_shape(pos, labels, need_all=False)
+    if got and sum(1 for v in got.values() if v is not None) == n_lab:
+        return sorted(int(round(p_)) for p_, v in got.items() if v is not None), "bands fitting the ladder's shape"
     mw = [_mw_number(v) for v in labels]
     h = np.array([float(heights.get(p, 0.0)) for p in pos])
 

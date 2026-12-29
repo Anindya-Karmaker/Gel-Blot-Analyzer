@@ -98,6 +98,7 @@ hiddenimports = [
     'gba_mcp_server',
     'gba_mcp_schema',
     'gba_ai_gel',
+    'gba_overlay',
 
     # Matplotlib backend for Qt
     'matplotlib.backends.backend_qtagg',
@@ -227,8 +228,8 @@ app = BUNDLE(
     info_plist={
         'NSHighResolutionCapable': 'True',                     # Enables support for Retina displays.
         'LSMinimumSystemVersion': '10.15',                     # Sets minimum supported OS to macOS Catalina.
-        'CFBundleShortVersionString': '9.9.6',                   # Must track APP_VERSION in the script.
-        'CFBundleVersion': '9.9.6',                              # Build number.
+        'CFBundleShortVersionString': '9.9.7',                   # Must track APP_VERSION in the script.
+        'CFBundleVersion': '9.9.7',                              # Build number.
         'NSHumanReadableCopyright': 'Copyright © 2025 Anindya Karmaker. All rights reserved.',
     }
 )
