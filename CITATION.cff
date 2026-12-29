@@ -21,16 +21,16 @@ authors:
   - given-names: Karen
     family-names: McDonald
     orcid: "https://orcid.org/0000-0002-5145-9968"
-version: "9.9.6"
-date-released: "2026-12-21"
+version: "9.9.7"
+date-released: "2026-12-29"
 doi: "10.5281/zenodo.21963676"
 identifiers:
   - type: doi
     value: "10.5281/zenodo.21963676"
     description: "Concept DOI: all versions (resolves to the latest release)"
   - type: doi
-    value: "10.5281/zenodo.25511925"
-    description: "Version DOI: Gel-Blot-Analyzer (GBA) v9.9.6"
+    value: "10.5281/zenodo.25769641"
+    description: "Version DOI: Gel-Blot-Analyzer (GBA) v9.9.7"
 repository-code: "https://github.com/Anindya-Karmaker/Gel-Blot-Analyzer"
 url: "https://github.com/Anindya-Karmaker/Gel-Blot-Analyzer"
 license: MIT
