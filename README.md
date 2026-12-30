@@ -6,6 +6,8 @@ From precise labeling and molecular weight prediction to powerful densitometric 
 
 > 🤖 **New in v9.8.0 — AI Agent Control:** Starting from version 9.8.0, the full application can be automatically controlled by AI agents such as **Claude Code**, **Cursor**, **Ollama**, and others. Just describe what you want in plain language (e.g., *"crop the gel, label the lanes, add Precision Plus markers on both sides, and point an arrow at the band in lane 3"*) and the agent will operate Gel Blot Analyzer for you. Tested with Claude Opus, DeepSeek v4.1 Flash, llama3.2. Frontier models perform significantly better. Local models need very specific prompt to be more accurate and to prevent hallucination.
 
+> 🐧 **New in v9.9.7 — Linux and Debian release:** Gel Blot Analyzer now runs on Linux. A Debian package (`.deb`) installs it on Debian, Ubuntu, Linux Mint and other Debian-based systems, and a portable `.tar.gz` runs on other Linux distributions. See [Installation and Usage](#installation-and-usage).
+
 > **Specific Prompt Example:** There are X number of lanes; rotate, crop and then use auto-gel-analysis with a target lane of X and use "Ladder Name e.g Precision Plus All Blue" on lanes 1 and 10 and label it MWM,a,b,c,d,e,f,g,h,MWM. Do densitometry analysis with a minimum prominence of >=0.01 but test to eliminate noise but carefully match the ladder bands. Give me the PDF report after analysis.
 
 <!-- Badges -->
@@ -20,7 +22,7 @@ From precise labeling and molecular weight prediction to powerful densitometric 
 
 </div>
 
-**DOWNLOAD LATEST UNSIGNED PACKAGE** 
+**DOWNLOAD LATEST UNSIGNED PACKAGE** (macOS, Windows and Linux / Debian)
 
 [<img src="https://img.shields.io/badge/⬇%20Download%20Latest%20Release-2ea44f?style=for-the-badge&logo=github&logoColor=white" alt="Download Latest Release">](https://github.com/Anindya-Karmaker/Gel-Blot-Analyzer/releases/latest)
 
@@ -39,6 +41,7 @@ From precise labeling and molecular weight prediction to powerful densitometric 
 | Feature                  | Description                                                                                                                               |
 | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | **AI Agent Control** *(New in v9.8.0)* | The full application can be automatically controlled by AI agents such as Claude Code, Cursor, Ollama, and others. Open images, adjust contrast, crop, place markers, annotate, run densitometry, and export results through natural-language instructions. (NEW RELEASE COMING SOON!) |
+| **Cross-Platform** *(Linux added in v9.9.7)* | Runs on macOS, Windows and Linux; a Debian package (`.deb`) is provided for Debian, Ubuntu and other Debian-based systems. |
 | **Broad Format Support** | Works with most common image formats (TIFF, PNG, BMP, JPG) from any imaging device.                                                       |
 | **Image Transformation** | Integrated toolkit for cropping, rotation, alignment, and perspective (skew) correction.                                                  |
 | **Advanced Adjustments** | Fine-tune image levels (black/white points) and gamma to visualize faint bands without altering raw data for analysis.                      |
@@ -129,7 +132,8 @@ The easiest way to get started is to download the latest pre-built application f
 2.  Download the appropriate file:
     *   **For macOS:** Download the `.dmg` file or the `.app.zip` file.
     *   **For Windows:** Download the `.zip` file for the application.
-3.  Unzip the file and run the application. No installation is needed.
+    *   **For Linux (Debian, Ubuntu and other Debian-based systems):** Download the `.deb` package and install it with `sudo apt install ./Gel.Blot.Analyzer_v<version>_arm64.deb`. For other Linux distributions, download the `.tar.gz` file.
+3.  Unzip the file and run the application. No installation is needed (on Linux, the `.deb` installs the app into the applications menu and adds the `gel-blot-analyzer` command).
 
 > **Note for macOS:** Since the application is not signed, it may not run directly. Copy the `.app` file to the Applications Folder, open Terminal, and run:
 > ```bash
@@ -139,6 +143,8 @@ The easiest way to get started is to download the latest pre-built application f
 
 > **Note for Windows:** Despite being signed, Windows may show a warning since it is not from a widely-known publisher. Click **More Info** → **Run Anyway**.
 > 📹 See the [Run on Windows 11 video](https://youtu.be/ooaNn7ndObU) for a step-by-step walkthrough.
+
+> **Note for Linux:** A Debian build is available and runs on Linux (tested on Debian 13 with the XFCE desktop). The `.deb` installs the libraries and fonts the app needs. With the `.tar.gz`, unpack it and run `app/Gel Blot Analyzer`, or run `./install.sh` to add a menu entry for your user. The release package is built for 64-bit ARM (`arm64`/`aarch64`); on a 64-bit Intel/AMD PC, build the package yourself with `./linux_build.sh` (see below).
 
 ### Option 2: Run from Source (For Developers)
 
@@ -222,6 +228,11 @@ If you wish to compile the application yourself, you will need `pyinstaller`.
     *   **On Windows:**
         ```bash
         pyinstaller build_windows.spec
+        ```
+
+    *   **On Linux (Debian / Ubuntu):** one script installs the build tools and the tested library versions, builds the app and packages it as a `.deb` and a `.tar.gz`:
+        ```bash
+        ./linux_build.sh
         ```
 
 4.  The final, self-contained application will be located in the `dist` folder.
