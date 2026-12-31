@@ -86,7 +86,7 @@ else:
 
 # Application metadata used by the splash screen.
 APP_NAME = "Gel Blot Analyzer"
-APP_VERSION = "9.9.7"
+APP_VERSION = "9.9.7.1"
 APP_DEVELOPER = "Anindya Karmaker"
 
 APP_GLOBAL_WINDOW_HEIGHT = 1000
@@ -24725,7 +24725,13 @@ if __name__ == "__main__":
                 if colored:
                     # a display color: the same band signal as here (gba_overlay.signal), with
                     # the band polarity and the brightness of this window
-                    adj['bands'] = 'dark' if self._row_dark_bands(row) else 'light'
+                    # v9.9.7.1: an explicit Bands choice goes as it is; Auto goes as the
+                    # bands of the picture shown now ('auto_bands'), so the main window keeps
+                    # Bands: Auto and a later Invert there turns the colors negative as here
+                    if row.get("bands") in ('dark', 'light'):
+                        adj['bands'] = row["bands"]
+                    else:
+                        adj['auto_bands'] = 'dark' if self._row_dark_bands(row) else 'light'
                     adj['color_gain'] = max(0.05, row["gain"] / 100.0)
                 return q, x0, y0, adj
 
@@ -36617,6 +36623,21 @@ if __name__ == "__main__":
                     p.drawImage(QRectF(0.0, 0.0, float(W), float(H)), base)
 
                 op = {_i: self._layer_opacity(_i) for _i in self._layer_ids()}
+                # v9.9.7.1: for analysis, overlapping images are combined so that the bands of
+                # EVERY image stay visible (an image on top used to hide the ladder of the one
+                # below it from Auto Gel / Auto Lane): dark bands keep the darker of the two
+                # pixels, light bands the lighter. Each pixel is still a value one of the
+                # images recorded, so raw measurement stays intact; where images do not
+                # overlap nothing changes.
+                _an_mode = None
+                if for_analysis and layers:
+                    try:
+                        _an_mode = (QPainter.CompositionMode_Lighten
+                                    if self._composite_shown_polarity() == 'light_bands'
+                                    else QPainter.CompositionMode_Darken)
+                    except Exception:
+                        log_traceback()
+                        _an_mode = None
                 for i in self._layer_ids():
                     img = layers.get(i)
                     if img is None:
@@ -36643,6 +36664,8 @@ if __name__ == "__main__":
                     p.setOpacity(lop)
                     if not raw and not for_analysis:     # display blending only, never for measurement
                         p.setCompositionMode(self._layer_composition_mode(i))
+                    elif _an_mode is not None:
+                        p.setCompositionMode(_an_mode)
                     p.setRenderHint(QPainter.SmoothPixmapTransform, smooth)
                     if clip is not None:
                         p.setClipPath(clip)
@@ -37292,6 +37315,12 @@ if __name__ == "__main__":
                     cm = adj.get('channel_mixer') or {}
                     if cm.get('bands') in ('light', 'dark'):
                         row["bands"] = cm['bands']
+                    elif cm.get('color') and cm.get('auto_bands') in ('light', 'dark'):
+                        # v9.9.7.1: Bands Auto in the main window = the bands as the picture
+                        # looked when its color was chosen; Auto here goes by the load-time
+                        # inversion (inv0), set so both give the same colors
+                        dark = cm['auto_bands'] == 'dark'
+                        row["inv0"] = bool(row.get("light0")) if dark else (not bool(row.get("light0")))
                     if cm.get('color_gain') is not None:
                         row["gain"] = int(round(100.0 * float(cm['color_gain'])))
                     row["opacity"] = int(max(0, min(100, mixing)))
@@ -41217,8 +41246,28 @@ if __name__ == "__main__":
                 self.cm_color_combo.activated.connect(
                     lambda _i: (_GO.channel_kind(self.cm_color_combo.currentData()) == "fluor"
                                 and self.statusBar().showMessage(_GO.FLUOR_NOTE, 9000)))
+                # v9.9.7.1: which pixels are the bands when a color is shown (as in Multi-Image
+                # Overlay): Auto follows the image's own polarity and its Invert
+                self.cm_bands_combo = QComboBox()
+                for _k, _lab in (("auto", "Bands: Auto"), ("dark", "Dark bands"), ("light", "Light bands")):
+                    self.cm_bands_combo.addItem(_lab, _k)
+                self.cm_bands_combo.setToolTip(
+                    "With a color: which pixels are the bands in the image as shown (after Invert).\n"
+                    "Auto: from the image itself and its Invert setting (recommended).\n"
+                    "Dark bands: dark bands on a light background (stained gels, blots, inverted images).\n"
+                    "Light bands: light bands on a dark background (fluorescence, raw imager data).\n"
+                    "Choose Dark or Light when Auto colors the background instead of the bands.")
+                self.cm_bands_combo.setEnabled(False)
+                self.cm_bands_combo.currentIndexChanged.connect(lambda _i: self._commit_adjustments())
+                self.cm_color_combo.currentIndexChanged.connect(
+                    lambda _i: self.cm_bands_combo.setEnabled(
+                        (self.cm_color_combo.currentData() or 'original') != 'original'))
+                _color_row = QHBoxLayout()
+                _color_row.setContentsMargins(0, 0, 0, 0)
+                _color_row.addWidget(self.cm_color_combo, 3)
+                _color_row.addWidget(self.cm_bands_combo, 2)
                 cm_layout.addWidget(QLabel("Color:"), 4, 0)
-                cm_layout.addWidget(self.cm_color_combo, 4, 1, 1, 2)
+                cm_layout.addLayout(_color_row, 4, 1, 1, 2)
                 right_column_layout.addWidget(cm_group)
 
                 # Unsharp Mask
@@ -41430,17 +41479,43 @@ if __name__ == "__main__":
                 key = cc.currentData() if cc is not None else None
                 if key and key != 'original':
                     d['color'] = key
-                    # v9.9.7: the band polarity and brightness an image brought from
-                    # Multi-Image Overlay stay with it while its color is kept
+                    # v9.9.7: the brightness an image brought from Multi-Image Overlay stays
+                    # with it while its color is kept
                     try:
                         old = self._target_channel_mixer_settings()
                     except Exception:
                         old = {}
-                    if old.get('color') == key:
-                        for k_ in ('bands', 'color_gain'):
-                            if old.get(k_) is not None:
-                                d[k_] = old[k_]
+                    if old.get('color') == key and old.get('color_gain') is not None:
+                        d['color_gain'] = old['color_gain']
+                    # v9.9.7.1: the Bands choice. Auto: the bands as the image looks when its
+                    # color is chosen are remembered ('auto_bands'), so a later Invert shows
+                    # (the colored picture turns negative, as in Multi-Image Overlay) instead
+                    # of being undone by deciding the bands again
+                    bc = getattr(self, 'cm_bands_combo', None)
+                    bands = bc.currentData() if bc is not None else None
+                    if bands in ('dark', 'light'):
+                        d['bands'] = bands
+                    else:
+                        ab = old.get('auto_bands') if old.get('color') else None
+                        if ab not in ('dark', 'light'):
+                            try:
+                                src, inv = self._target_source_and_inversion()
+                                ab = self._display_color_bands(src, inv, {})
+                            except Exception:
+                                log_traceback()
+                                ab = None
+                        if ab in ('dark', 'light'):
+                            d['auto_bands'] = ab
                 return d
+
+            def _target_source_and_inversion(self):
+                """(picture, is_inverted) of the current Adjustment Target."""
+                ctx = getattr(self, 'adjustment_context', "Main Image")
+                if ctx == "Main Image":
+                    return getattr(self, 'image_master', None), bool(getattr(self, 'main_image_is_inverted', False))
+                i = self._context_layer_idx(ctx)
+                adj = getattr(self, f'image{i}_adjustments', None) or {}
+                return getattr(self, f'image{i}_original', None), bool(adj.get('is_inverted', False))
 
             def _target_channel_mixer_settings(self):
                 """The stored Channel Mixer settings of the current Adjustment Target."""
@@ -41527,6 +41602,12 @@ if __name__ == "__main__":
                     _cc.blockSignals(True)
                     _cc.setCurrentIndex(max(0, _cc.findData(cm_settings.get('color') or 'original')))
                     _cc.blockSignals(False)
+                _bc = getattr(self, 'cm_bands_combo', None)
+                if _bc is not None:
+                    _bc.blockSignals(True)
+                    _bc.setCurrentIndex(max(0, _bc.findData(cm_settings.get('bands') or 'auto')))
+                    _bc.setEnabled((cm_settings.get('color') or 'original') != 'original')
+                    _bc.blockSignals(False)
 
                 # Update Unsharp Mask
                 usm_settings = settings.get('unsharp_mask', self._get_default_adjustments()['unsharp_mask'])
@@ -41703,7 +41784,23 @@ if __name__ == "__main__":
                     key = self._layer_display_color(overlay_index)
                     if self._composite_mode() and self._main_display_color() != 'original':
                         key = self._main_display_color()     # Main Image = both images
-                    adjusted_image = plain if key == 'original' else self._pseudo_color_qimage(plain, key)
+                    if key == 'original':
+                        adjusted_image = plain
+                    else:
+                        # v9.9.7.1: the image's Bands choice (Auto: its own polarity and
+                        # Invert) and brightness, as for the main image; they used to be
+                        # left out here, so a placed image's colors were re-guessed from the
+                        # adjusted picture and Dark / Light bands from Multi-Image Overlay
+                        # were lost
+                        _main_col = self._composite_mode() and self._main_display_color() != 'original'
+                        _cm = ((getattr(self, 'channel_mixer_data', None) if _main_col else
+                                adjustments.get('channel_mixer')) or {})
+                        _inv = bool(adjustments.get('is_inverted', False))
+                        if _main_col and ms is not None and ms.get('is_inverted'):
+                            _inv = not _inv
+                        adjusted_image = self._pseudo_color_qimage(
+                            plain, key, bands=self._display_color_bands(source_image, _inv, _cm),
+                            gain=float(_cm.get('color_gain', 1.0) or 1.0))
                     setattr(self, f'image{overlay_index}_adjusted_preview', adjusted_image)
                     setattr(self, f'image{overlay_index}_adjusted_plain', plain)
                 else:
@@ -41822,8 +41919,30 @@ if __name__ == "__main__":
                 key = cm.get('color') or 'original'
                 if key == 'original' or out is None or out.isNull():
                     return out
-                return self._pseudo_color_qimage(out, key, bands=cm.get('bands'),
+                bands = self._display_color_bands(
+                    source_image, bool((settings_dict or {}).get('is_inverted', False)), cm)
+                return self._pseudo_color_qimage(out, key, bands=bands,
                                                  gain=float(cm.get('color_gain', 1.0) or 1.0))
+
+            def _display_color_bands(self, source_image, is_inverted, cm):
+                """'dark' / 'light' / None: the bands of a colored image as shown -- its Bands
+                choice (Channel Mixer, v9.9.7.1), or Auto: the picture's own polarity, then its
+                Invert. The shown picture is not re-guessed (after Levels / Optimize Levels its
+                statistics can point the wrong way, and Invert must keep its meaning). None
+                when the picture's polarity is undecided (then decided from the picture)."""
+                b = (cm or {}).get('bands')
+                if b in ('dark', 'light'):
+                    return b
+                b = (cm or {}).get('auto_bands')
+                if b in ('dark', 'light'):
+                    return b
+                try:
+                    pol = self._cached_band_polarity(source_image)
+                    if pol in ('dark_bands', 'light_bands'):
+                        return 'light' if ((pol == 'light_bands') != bool(is_inverted)) else 'dark'
+                except Exception:
+                    log_traceback()
+                return None
 
             def _pseudo_color_qimage(self, qimg, key, bands=None, gain=1.0):
                 """qimg shown in display color `key` (gba_overlay.pseudo_color_array, the rule
@@ -49298,6 +49417,92 @@ if __name__ == "__main__":
                     log_traceback()
                 return res
 
+            def _cached_band_polarity(self, qimg):
+                """_image_band_polarity(qimg)['polarity'] remembered per picture (cacheKey), as
+                the composite and the display colors ask for it on every repaint."""
+                if qimg is None or qimg.isNull():
+                    return None
+                cache = getattr(self, '_band_polarity_cache', None)
+                if cache is None:
+                    cache = self._band_polarity_cache = {}
+                key = (qimg.cacheKey(), qimg.width(), qimg.height())
+                if key not in cache:
+                    if len(cache) > 32:
+                        cache.clear()
+                    try:
+                        cache[key] = self._image_band_polarity(qimg).get('polarity')
+                    except Exception:
+                        log_traceback()
+                        cache[key] = None
+                return cache[key]
+
+            @staticmethod
+            def _is_colored_light_picture(arr):
+                """True for a COLORED picture on a light background (a stained gel, a
+                colorimetric blot: Coomassie, DAB, BCIP/NBT ...). Its bands are dark whatever
+                the grey statistics say. Grey pictures (any tint below the color threshold)
+                and fluorescence colors on black are not."""
+                a = np.asarray(arr)
+                if a.ndim != 3 or a.shape[2] < 3:
+                    return False
+                mxv = 65535.0 if a.dtype == np.uint16 else 255.0
+                rgb = a[..., :3].astype(np.float64) / mxv
+                if a.shape[2] == 4:
+                    keep = a[..., 3] > (a[..., 3].max() * 0.5)
+                    if keep.any() and not keep.all():
+                        rgb = rgb[keep]
+                rgb = rgb.reshape(-1, 3)
+                if rgb.shape[0] > 400000:
+                    rgb = rgb[::int(np.ceil(rgb.shape[0] / 400000.0))]
+                # absolute chroma (max - min channel): unlike saturation it does not blow up
+                # on noise in dark pixels; the colored bands of a stain on a near-white
+                # background are a small part of the picture: at least 6 % of it colored
+                chroma = rgb.max(axis=1) - rgb.min(axis=1)
+                v = rgb.mean(axis=1)
+                return bool(chroma.size and float(np.mean(chroma >= 0.08)) >= 0.06
+                            and float(np.median(v)) >= 0.5)
+
+            def _layer_shown_polarity(self, i):
+                """'dark_bands' / 'light_bands' / None: the bands of placed image i as the
+                composite paints them (its own polarity, then its Invert; for the base picture,
+                the main image's Invert)."""
+                if i == 0:
+                    src = getattr(self, 'image_master', None)
+                    inv = bool(getattr(self, 'main_image_is_inverted', False))
+                else:
+                    src = getattr(self, f'image{i}_original', None)
+                    adj = getattr(self, f'image{i}_adjustments', None) or {}
+                    inv = bool(adj.get('is_inverted', False)) != bool(
+                        self._composite_mode() and self.main_image_is_inverted)
+                pol = self._cached_band_polarity(src)
+                if pol not in ('dark_bands', 'light_bands'):
+                    return None
+                return pol if not inv else ('light_bands' if pol == 'dark_bands' else 'dark_bands')
+
+            def _composite_shown_polarity(self):
+                """Band polarity of the canvas while placed images are live, from each image's
+                own polarity and Invert (weighted by its size), not from the composite's grey
+                statistics: an inverted raw picture is measured without its Levels, so its
+                background can be mid-grey and the composite as a whole then reads 'light'
+                although every image shows dark bands. None when undecided."""
+                votes = {'dark_bands': 0.0, 'light_bands': 0.0}
+                total = 0.0
+                ids = [i for i in self._layer_ids() if self._overlay_layer_placed(i)]
+                parts = ids if self._overlay_base_layer_active() else [0] + ids
+                for i in parts:
+                    src = getattr(self, 'image_master', None) if i == 0 else getattr(self, f'image{i}_original', None)
+                    if src is None or src.isNull():
+                        continue
+                    area = float(src.width()) * float(src.height())
+                    total += area
+                    pol = self._layer_shown_polarity(i)
+                    if pol in votes:
+                        votes[pol] += area
+                if total <= 0:
+                    return None
+                best = max(votes, key=votes.get)
+                return best if votes[best] >= 0.6 * total else None
+
             @staticmethod
             def _color_says_dark_bands(arr):
                 """True when a color picture looks like a stained gel: its most saturated
@@ -49407,6 +49612,16 @@ if __name__ == "__main__":
                                 m_inv = bool((getattr(self, 'image1_adjustments', None) or {}).get('is_inverted', False))
                             if m is not None and not m.isNull():
                                 mp = self._image_band_polarity(m).get('polarity')
+                                # v9.9.7.1: a colored picture on a light background (stained
+                                # gel, colorimetric blot) has dark bands; only such pictures
+                                # are exempt from the light-band rule, so an image added to one
+                                # is inverted like any other light-band image
+                                if mp == 'light_bands':
+                                    try:
+                                        if self._is_colored_light_picture(self.qimage_to_numpy(m)):
+                                            mp = 'dark_bands'
+                                    except Exception:
+                                        log_traceback()
                                 if mp in ('dark_bands', 'light_bands'):
                                     shown_dark = (mp == 'dark_bands') != m_inv
                                     target = 'dark_bands' if shown_dark else 'light_bands'
@@ -49447,6 +49662,17 @@ if __name__ == "__main__":
                 user = getattr(self, '_dens_polarity_user', None)
                 if user is not None:
                     return bool(user)
+                try:
+                    # v9.9.7.1: several images on the canvas: from each image's own polarity
+                    # and Invert (the composite's grey statistics mislead, see
+                    # _composite_shown_polarity)
+                    if self._overlay_layers_live():
+                        pol = self._composite_shown_polarity()
+                        if pol in ('dark_bands', 'light_bands'):
+                            self._last_dens_polarity = {'polarity': pol, 'reason': 'images on the canvas'}
+                            return pol == 'light_bands'
+                except Exception:
+                    log_traceback()
                 try:
                     res = self._image_band_polarity(self._get_fully_adjusted_image_for_analysis())
                     self._last_dens_polarity = res
@@ -49813,7 +50039,7 @@ if __name__ == "__main__":
                         if _k in ('is_inverted', 'levels_gamma'):
                             continue
                         if _k == 'channel_mixer' and isinstance(_v, dict):
-                            cm0 = dict(_v); cm0.pop('color', None); cm0.pop('bands', None); cm0.pop('color_gain', None)
+                            cm0 = dict(_v); cm0.pop('color', None); cm0.pop('bands', None); cm0.pop('color_gain', None); cm0.pop('auto_bands', None)
                             d['channel_mixer'] = dict(d.get('channel_mixer') or {}, **cm0)
                             continue
                         d[_k] = _copy.deepcopy(_v)
@@ -49823,6 +50049,8 @@ if __name__ == "__main__":
                     cm['color'] = col
                     if adj.get('bands') in ('light', 'dark'):
                         cm['bands'] = adj['bands']
+                    elif adj.get('auto_bands') in ('light', 'dark'):
+                        cm['auto_bands'] = adj['auto_bands']
                     if adj.get('color_gain') is not None and abs(float(adj['color_gain']) - 1.0) > 1e-6:
                         cm['color_gain'] = float(adj['color_gain'])
                     d['channel_mixer'] = cm
@@ -56408,26 +56636,49 @@ if __name__ == "__main__":
                 canvas outline, so the corners the turn opened stay transparent."""
                 if img is None or img.isNull():
                     return img
+                # v9.9.7.1: images all in fluorescence colors sit on black (as in
+                # Multi-Image Overlay), so the gaps between them are black, not white
+                g = 0.0 if self._composite_gaps_black() else 1.0
                 if self._composite_keeps_transparency():
-                    return self._white_under_content(img, fill_all=False)
+                    return self._white_under_content(img, fill_all=False, ground=g)
                 poly = getattr(self, '_composite_canvas_poly', None)
                 if not poly:
-                    return self._white_under_content(img, fill_all=True)
+                    return self._white_under_content(img, fill_all=True, ground=g)
                 try:
                     p = QPainter(img)
                     p.setRenderHint(QPainter.Antialiasing, False)
                     p.setCompositionMode(QPainter.CompositionMode_DestinationOver)
                     p.setPen(Qt.NoPen)
-                    p.setBrush(QColor(255, 255, 255))
+                    p.setBrush(QColor(255, 255, 255) if g > 0.5 else QColor(0, 0, 0))
                     sc = float(scale or 1.0)
                     p.drawPolygon(QPolygonF([QPointF(x * sc, y * sc) for x, y in poly]))
                     p.end()
                 except Exception:
                     log_traceback()
-                return self._white_under_content(img, fill_all=False)
+                return self._white_under_content(img, fill_all=False, ground=g)
+
+            def _composite_gaps_black(self):
+                """True when every image of the canvas is shown in a fluorescence color (light
+                on black): the canvas between and under the images is then black."""
+                try:
+                    import gba_overlay as _GO
+                    if self._composite_mode() and _GO.channel_kind(self._main_display_color()) == 'fluor':
+                        return True
+                    ids = [i for i in self._layer_ids() if self._overlay_layer_placed(i)]
+                    if not ids:
+                        return False
+                    parts = ids if self._overlay_base_layer_active() else [0] + ids
+                    for i in parts:
+                        col = self._main_display_color() if i == 0 else self._layer_display_color(i)
+                        if _GO.channel_kind(col) != 'fluor':
+                            return False
+                    return True
+                except Exception:
+                    log_traceback()
+                    return False
 
             @staticmethod
-            def _white_under_content(img, fill_all=False):
+            def _white_under_content(img, fill_all=False, ground=1.0):
                 """In place: every pixel that has content (alpha > 0) is laid on white and made
                 opaque, as the viewer shows it (a layer at a partial Mixing % is blended over
                 white, not saved see-through); fully transparent pixels stay transparent.
@@ -56442,7 +56693,7 @@ if __name__ == "__main__":
                     has = np.ones(a.shape, bool) if fill_all else a > 0
                     if not np.any(has & (a < 255)):
                         return img                       # nothing partly see-through
-                    add = (255 - a)[..., None]
+                    add = ((255 - a) * (1 if ground > 0.5 else 0))[..., None]
                     v = np.minimum(255, buf[..., :3].astype(np.uint16) + add).astype(np.uint8)
                     buf[..., :3] = np.where(has[..., None], v, buf[..., :3])
                     buf[..., 3] = np.where(has, 255, 0).astype(np.uint8)
@@ -56457,7 +56708,7 @@ if __name__ == "__main__":
                     c = buf[..., :3].astype(np.float32) / 65535.0
                     if not pre:
                         c = c * a[..., None]
-                    v = np.clip(c + (1.0 - a[..., None]), 0.0, 1.0) * 65535.0 + 0.5
+                    v = np.clip(c + float(ground) * (1.0 - a[..., None]), 0.0, 1.0) * 65535.0 + 0.5
                     buf[..., :3] = np.where(has[..., None], v.astype(np.uint16), buf[..., :3])
                     buf[..., 3] = np.where(has, 65535, 0).astype(np.uint16)
                     return img

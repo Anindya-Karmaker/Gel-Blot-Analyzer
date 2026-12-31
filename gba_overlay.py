@@ -234,7 +234,15 @@ def bands_are_light(gray01, alpha=None):
     range -- then the background (median) level and which tail stands out decide."""
     g = np.asarray(gray01, dtype=np.float32)
     if alpha is not None:
-        v = g[alpha > 0.5]
+        a = np.asarray(alpha) > 0.5
+        v = g[a]
+        # v9.9.7.1: keep the picture 2-D when its visible part is (nearly) a full rectangle, so
+        # the polarity rule can see a bright membrane on a dark surround (as on open)
+        ys, xs = np.nonzero(a) if v.size else (np.array([]), np.array([]))
+        if ys.size and a.ndim == 2:
+            y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+            if ys.size >= 0.97 * (y1 - y0) * (x1 - x0) and (y1 - y0) >= 20 and (x1 - x0) >= 20:
+                v = g[y0:y1, x0:x1]
         g = v if v.size else g.ravel()
     try:
         from gba_ai_gel import band_polarity
@@ -258,8 +266,18 @@ def flatten_background(s, frac=0.06):
     sm = cv2.resize(s, None, fx=k, fy=k, interpolation=cv2.INTER_AREA) if k < 1 else s
     r = max(3, int(round(frac * max(sm.shape))))
     ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
-    bg = cv2.morphologyEx(sm, cv2.MORPH_OPEN, ker, borderType=cv2.BORDER_REPLICATE)
-    bg = cv2.GaussianBlur(bg, (0, 0), r / 2.0)
+    op = cv2.morphologyEx(sm, cv2.MORPH_OPEN, ker, borderType=cv2.BORDER_REPLICATE)
+    bg = cv2.GaussianBlur(op, (0, 0), r / 2.0)
+    # v9.9.7.1: beside a large sharp step (a bright membrane on a black tray) smoothing
+    # pulls the background far below the opening, which left a glowing rim around it.
+    # Only there (the gap is a large part of the picture's range) the background is
+    # raised to the opening; elsewhere the smooth background is used as before
+    lo_, hi_ = np.percentile(sm[::4, ::4], [0.5, 99.5])
+    rng = float(hi_ - lo_)
+    if rng > 1e-9:
+        w_ = np.clip(((op - bg) / rng - 0.02) / 0.04, 0.0, 1.0)
+        w_ = cv2.GaussianBlur(w_.astype(np.float32), (0, 0), max(1.0, r / 6.0))
+        bg = bg + w_ * np.maximum(op - bg, 0.0)
     if k < 1:
         bg = cv2.resize(bg, (w, h), interpolation=cv2.INTER_LINEAR)
     return np.clip(s - bg, 0.0, None)

@@ -1828,8 +1828,67 @@ def band_polarity(gray, max_val=None):
         pol, conf, why = "dark_bands", 0.4, "background is light (%.2f)" % bg
     else:
         pol, conf, why = "ambiguous", 0.0, "background mid-grey (%.2f), no clear tail" % bg
-    return {"polarity": pol, "confidence": round(float(conf), 2),
-            "background_level": round(bg, 3), "reason": why}
+    res = {"polarity": pol, "confidence": round(float(conf), 2),
+           "background_level": round(bg, 3), "reason": why}
+    if pol == "light_bands":
+        # v9.9.7.1: a bright gel / membrane photographed on a dark surround (a colorimetric
+        # blot on the imager tray, the black area outside it) reads 'light' as a whole: the
+        # surround is the most common level and the bright membrane stands out. Its bands
+        # are judged inside the membrane itself.
+        try:
+            inner = _polarity_inside_body(g)
+            if inner is not None and inner["polarity"] == "dark_bands" and inner["confidence"] >= 0.6:
+                res = dict(inner, reason="inside the gel/membrane: " + inner["reason"]
+                           + " (the dark area around it is not the background)")
+        except Exception:
+            pass
+    return res
+
+
+def _polarity_inside_body(g):
+    """band_polarity of the gel / membrane alone when it sits on a clearly DARKER surround
+    (find_gel_body), or None. The body is shrunk by 8 % so its edges are left out."""
+    body = find_gel_body(g)
+    if body is None or body.get("fill", 0) < 0.8:
+        return None
+    H, W = g.shape
+    x, y, w, h = body["x"], body["y"], body["width"], body["height"]
+    mx_, my_ = int(0.08 * w), int(0.08 * h)
+    x0, x1 = max(0, x + mx_), min(W, x + w - mx_)
+    y0, y1 = max(0, y + my_), min(H, y + h - my_)
+    if x1 - x0 < 20 or y1 - y0 < 20:
+        return None
+    inside = g[y0:y1, x0:x1]
+    mask = np.ones(g.shape, bool); mask[y:y + h, x:x + w] = False
+    outside = g[mask]
+    if outside.size < 100:
+        return None
+    lo, hi = np.percentile(g, [0.5, 99.5])
+    rng = max(1e-9, hi - lo)
+    # the surround must be much darker than the body's own background
+    if (float(np.median(inside)) - float(np.median(outside))) / rng < 0.35:
+        return None
+    r = band_polarity_plain(inside)
+    return r
+
+
+def band_polarity_plain(gray):
+    """band_polarity without the gel-on-a-dark-surround check (used inside the gel)."""
+    g = np.asarray(gray, dtype=float)
+    lo, hi = np.percentile(g, [0.5, 99.5])
+    if hi - lo < 1e-9:
+        return {"polarity": "ambiguous", "confidence": 0.0, "background_level": None, "reason": "flat"}
+    n = np.clip((g - lo) / (hi - lo), 0.0, 1.0)
+    bg = float(np.median(n))
+    p2, p98 = np.percentile(n, [2, 98])
+    ratio = max(1e-6, p98 - bg) / max(1e-6, bg - p2)
+    if ratio > 1.25 and bg < 0.55:
+        return {"polarity": "light_bands", "confidence": round(min(1.0, (ratio - 1.0) / 2.0 + (0.55 - bg)), 2),
+                "background_level": round(bg, 3), "reason": "background is dark (%.2f)" % bg}
+    if ratio < 0.8 and bg > 0.45:
+        return {"polarity": "dark_bands", "confidence": round(min(1.0, (1.0 / ratio - 1.0) / 2.0 + (bg - 0.45)), 2),
+                "background_level": round(bg, 3), "reason": "background is light (%.2f) and the dark bands stand out" % bg}
+    return {"polarity": "ambiguous", "confidence": 0.0, "background_level": round(bg, 3), "reason": "no clear tail"}
 
 
 def band_signal(gray, max_val, dark_bands=True):
