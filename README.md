@@ -6,30 +6,26 @@ From precise labeling and molecular weight prediction to powerful densitometric 
 
 > 🤖 **New in v9.8.0 — AI Agent Control:** Starting from version 9.8.0, the full application can be automatically controlled by AI agents such as **Claude Code**, **Cursor**, **Ollama**, and others. Just describe what you want in plain language (e.g., *"crop the gel, label the lanes, add Precision Plus markers on both sides, and point an arrow at the band in lane 3"*) and the agent will operate Gel Blot Analyzer for you. Tested with Claude Opus, DeepSeek v4.1 Flash, llama3.2. Frontier models perform significantly better. Local models need very specific prompt to be more accurate and to prevent hallucination.
 
+> 🛠️ **New in v9.9.7.1:** Auto Gel and Auto Lane Analysis now find a ladder covered by an overlapped blot, colorimetric blots photographed on a dark tray are no longer inverted, and the Channel Mixer has a **Bands** option (Auto / Dark / Light) next to Color, so overlapped images look the same in the main window and in Multi-Image Overlay. See the [release notes](https://github.com/Anindya-Karmaker/Gel-Blot-Analyzer/releases/tag/GBA_v9.9.7.1).
+
 > 🐧 **New in v9.9.7 — Linux and Debian release:** Gel Blot Analyzer now runs on Linux. A Debian package (`.deb`) installs it on Debian, Ubuntu, Linux Mint and other Debian-based systems, and a portable `.tar.gz` runs on other Linux distributions. See [Installation and Usage](#installation-and-usage).
 
 > **Specific Prompt Example:** There are X number of lanes; rotate, crop and then use auto-gel-analysis with a target lane of X and use "Ladder Name e.g Precision Plus All Blue" on lanes 1 and 10 and label it MWM,a,b,c,d,e,f,g,h,MWM. Do densitometry analysis with a minimum prominence of >=0.01 but test to eliminate noise but carefully match the ladder bands. Give me the PDF report after analysis.
 
 <!-- Badges -->
-![GitHub Downloads](https://img.shields.io/github/downloads/Anindya-Karmaker/Gel-Blot-Analyzer/total)
-![Page Views](https://komarev.com/ghpvc/?username=Anindya-Karmaker&repo=Gel-Blot-Analyzer&label=Page%20Views&color=brightgreen&style=flat-square)
-![License](https://img.shields.io/github/license/Anindya-Karmaker/Gel-Blot-Analyzer?style=flat-square&color=orange)
-<br>
+<p>
+  <img src="https://img.shields.io/github/downloads/Anindya-Karmaker/Gel-Blot-Analyzer/total" alt="GitHub Downloads">
+  <img src="https://komarev.com/ghpvc/?username=Anindya-Karmaker&repo=Gel-Blot-Analyzer&label=Page%20Views&color=brightgreen&style=flat-square" alt="Page Views">
+  <img src="https://img.shields.io/github/license/Anindya-Karmaker/Gel-Blot-Analyzer?style=flat-square&color=orange" alt="License">
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey?style=flat-square" alt="Platforms: macOS, Windows, Linux">
+</p>
 
-<!-- Download Button -->
-**DOWNLOAD SIGNED PACKAGE FROM MICROSOFT STORE**
-[![Get it from Microsoft](https://get.microsoft.com/images/en-us%20dark.svg)](https://apps.microsoft.com/detail/9MZPMZ7LLR5R)
-
-</div>
-
-**DOWNLOAD LATEST UNSIGNED PACKAGE** (macOS, Windows and Linux / Debian)
-
-[<img src="https://img.shields.io/badge/⬇%20Download%20Latest%20Release-2ea44f?style=for-the-badge&logo=github&logoColor=white" alt="Download Latest Release">](https://github.com/Anindya-Karmaker/Gel-Blot-Analyzer/releases/latest)
-
-</div>
-
-[![Download from SourceForge](https://img.shields.io/badge/Download%20from-SourceForge-FF6600?logo=sourceforge&logoColor=white)](https://sourceforge.net/projects/gel-blot-analyzer/)
-</div>
+<!-- Download buttons: unsigned packages (GitHub, SourceForge) and the signed Windows package (Microsoft Store) -->
+<p>
+  <a href="https://github.com/Anindya-Karmaker/Gel-Blot-Analyzer/releases/latest" title="Unsigned packages for macOS, Windows and Linux (Debian)"><img src="https://img.shields.io/badge/⬇%20Download-macOS%20%7C%20Windows%20%7C%20Linux-2ea44f?style=for-the-badge&logo=github&logoColor=white" alt="Download the latest release for macOS, Windows and Linux"></a>
+  <a href="https://apps.microsoft.com/detail/9MZPMZ7LLR5R" title="Signed Windows package"><img height="28" src="https://get.microsoft.com/images/en-us%20dark.svg" alt="Get the signed package from the Microsoft Store"></a>
+  <a href="https://sourceforge.net/projects/gel-blot-analyzer/"><img src="https://img.shields.io/badge/Download-SourceForge-FF6600?style=for-the-badge&logo=sourceforge&logoColor=white" alt="Download from SourceForge"></a>
+</p>
 
 <p align="center">
   <img src="docs/images/main_window.png" width="900" alt="Gel Blot Analyzer main window with an annotated gel and the Markers tab">
@@ -52,7 +48,7 @@ From precise labeling and molecular weight prediction to powerful densitometric 
 | **Glycan/Oligomer Analysis**| Visualize and predict different protein bands based on glycosylation sites and dimer, trimer, tetramer or other oligomer configuration.         |
 | **Presets & Workflow**   | Save your favorite molecular weight marker layouts as presets. Undo/Redo support for a non-destructive workflow.                          |
 | **Professional Output**  | Export your final annotated image with a transparent background, perfect for posters and publications.                                    |
-| **Overlap Images** *(Updated in v9.9.7)* | Paste or drop more gels or blots onto an open image to build a multi-image figure; each image stays an editable layer (Image 1, Image 2, Image 3 …). Auto Overlap aligns any two images in one click, and the Multi-Image Overlay window lines up three or more gels by their MW markers or merges them as stain or fluorescence colors. |
+| **Overlap Images** *(Updated in v9.9.7.1)* | Paste or drop more gels or blots onto an open image to build a multi-image figure; each image stays an editable layer (Image 1, Image 2, Image 3 …). Auto Overlap aligns any two images in one click, and the Multi-Image Overlay window lines up three or more gels by their MW markers or merges them as stain or fluorescence colors. Auto Gel and Auto Lane Analysis see every overlapped image, so a ladder under a blot is still measured. |
 | **Robust & Stable**      | Includes a built-in exception logger to help diagnose any issues and ensure a stable user experience.                                       |
 
 ---
