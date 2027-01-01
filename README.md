@@ -6,7 +6,7 @@ From precise labeling and molecular weight prediction to powerful densitometric 
 
 > 🤖 **New in v9.8.0 — AI Agent Control:** Starting from version 9.8.0, the full application can be automatically controlled by AI agents such as **Claude Code**, **Cursor**, **Ollama**, and others. Just describe what you want in plain language (e.g., *"crop the gel, label the lanes, add Precision Plus markers on both sides, and point an arrow at the band in lane 3"*) and the agent will operate Gel Blot Analyzer for you. Tested with Claude Opus, DeepSeek v4.1 Flash, llama3.2. Frontier models perform significantly better. Local models need very specific prompt to be more accurate and to prevent hallucination.
 
-> 🛠️ **New in v9.9.7.1:** Auto Gel and Auto Lane Analysis now find a ladder covered by an overlapped blot, colorimetric blots photographed on a dark tray are no longer inverted, and the Channel Mixer has a **Bands** option (Auto / Dark / Light) next to Color, so overlapped images look the same in the main window and in Multi-Image Overlay. See the [release notes](https://github.com/Anindya-Karmaker/Gel-Blot-Analyzer/releases/tag/GBA_v9.9.7.1).
+> 🛠️ **New in v9.9.8:** Auto Gel and Auto Lane Analysis now find a ladder covered by an overlapped blot, colorimetric blots photographed on a dark tray are no longer inverted, and the Channel Mixer has a **Bands** option (Auto / Dark / Light) next to Color, so overlapped images look the same in the main window and in Multi-Image Overlay. See the [release notes](https://github.com/Anindya-Karmaker/Gel-Blot-Analyzer/releases/tag/GBA_v9.9.8).
 
 > 🐧 **New in v9.9.7 — Linux and Debian release:** Gel Blot Analyzer now runs on Linux. A Debian package (`.deb`) installs it on Debian, Ubuntu, Linux Mint and other Debian-based systems, and a portable `.tar.gz` runs on other Linux distributions. See [Installation and Usage](#installation-and-usage).
 
@@ -48,7 +48,7 @@ From precise labeling and molecular weight prediction to powerful densitometric 
 | **Glycan/Oligomer Analysis**| Visualize and predict different protein bands based on glycosylation sites and dimer, trimer, tetramer or other oligomer configuration.         |
 | **Presets & Workflow**   | Save your favorite molecular weight marker layouts as presets. Undo/Redo support for a non-destructive workflow.                          |
 | **Professional Output**  | Export your final annotated image with a transparent background, perfect for posters and publications.                                    |
-| **Overlap Images** *(Updated in v9.9.7.1)* | Paste or drop more gels or blots onto an open image to build a multi-image figure; each image stays an editable layer (Image 1, Image 2, Image 3 …). Auto Overlap aligns any two images in one click, and the Multi-Image Overlay window lines up three or more gels by their MW markers or merges them as stain or fluorescence colors. Auto Gel and Auto Lane Analysis see every overlapped image, so a ladder under a blot is still measured. |
+| **Overlap Images** *(Updated in v9.9.8)* | Paste or drop more gels or blots onto an open image to build a multi-image figure; each image stays an editable layer (Image 1, Image 2, Image 3 …). Auto Overlap aligns any two images in one click, and the Multi-Image Overlay window lines up three or more gels by their MW markers or merges them as stain or fluorescence colors. Auto Gel and Auto Lane Analysis see every overlapped image, so a ladder under a blot is still measured. |
 | **Robust & Stable**      | Includes a built-in exception logger to help diagnose any issues and ensure a stable user experience.                                       |
 
 ---
@@ -263,7 +263,7 @@ The citation metadata are in [`CITATION.cff`](CITATION.cff): use **Cite this rep
 
 **APA style**
 
-Karmaker, A., Nandi, S., & McDonald, K. (2026). *Gel-Blot-Analyzer (GBA)* (Version 9.9.7.1) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.21963676
+Karmaker, A., Nandi, S., & McDonald, K. (2026). *Gel-Blot-Analyzer (GBA)* (Version 9.9.8) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.21963676
 
 **BibTeX**
 
@@ -271,7 +271,7 @@ Karmaker, A., Nandi, S., & McDonald, K. (2026). *Gel-Blot-Analyzer (GBA)* (Versi
 @software{Karmaker_Gel_Blot_Analyzer_2026,
   author    = {Karmaker, Anindya and Nandi, Somen and McDonald, Karen},
   title     = {Gel-Blot-Analyzer (GBA)},
-  version   = {9.9.7.1},
+  version   = {9.9.8},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.21963676},
@@ -279,7 +279,7 @@ Karmaker, A., Nandi, S., & McDonald, K. (2026). *Gel-Blot-Analyzer (GBA)* (Versi
 }
 ```
 
-The DOI above always resolves to the latest version. To cite exactly v9.9.7.1, use its version DOI [10.5281/zenodo.25853801](https://doi.org/10.5281/zenodo.25853801).
+The DOI above always resolves to the latest version. To cite exactly v9.9.8, use its version DOI [10.5281/zenodo.25860328](https://doi.org/10.5281/zenodo.25860328).
 
 ---
 
