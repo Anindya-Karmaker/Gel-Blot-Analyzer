@@ -86,7 +86,7 @@ else:
 
 # Application metadata used by the splash screen.
 APP_NAME = "Gel Blot Analyzer"
-APP_VERSION = "9.9.7.1"
+APP_VERSION = "9.9.8"
 APP_DEVELOPER = "Anindya Karmaker"
 
 APP_GLOBAL_WINDOW_HEIGHT = 1000
@@ -24725,7 +24725,7 @@ if __name__ == "__main__":
                 if colored:
                     # a display color: the same band signal as here (gba_overlay.signal), with
                     # the band polarity and the brightness of this window
-                    # v9.9.7.1: an explicit Bands choice goes as it is; Auto goes as the
+                    # v9.9.8: an explicit Bands choice goes as it is; Auto goes as the
                     # bands of the picture shown now ('auto_bands'), so the main window keeps
                     # Bands: Auto and a later Invert there turns the colors negative as here
                     if row.get("bands") in ('dark', 'light'):
@@ -36623,7 +36623,7 @@ if __name__ == "__main__":
                     p.drawImage(QRectF(0.0, 0.0, float(W), float(H)), base)
 
                 op = {_i: self._layer_opacity(_i) for _i in self._layer_ids()}
-                # v9.9.7.1: for analysis, overlapping images are combined so that the bands of
+                # v9.9.8: for analysis, overlapping images are combined so that the bands of
                 # EVERY image stay visible (an image on top used to hide the ladder of the one
                 # below it from Auto Gel / Auto Lane): dark bands keep the darker of the two
                 # pixels, light bands the lighter. Each pixel is still a value one of the
@@ -37316,7 +37316,7 @@ if __name__ == "__main__":
                     if cm.get('bands') in ('light', 'dark'):
                         row["bands"] = cm['bands']
                     elif cm.get('color') and cm.get('auto_bands') in ('light', 'dark'):
-                        # v9.9.7.1: Bands Auto in the main window = the bands as the picture
+                        # v9.9.8: Bands Auto in the main window = the bands as the picture
                         # looked when its color was chosen; Auto here goes by the load-time
                         # inversion (inv0), set so both give the same colors
                         dark = cm['auto_bands'] == 'dark'
@@ -41246,7 +41246,7 @@ if __name__ == "__main__":
                 self.cm_color_combo.activated.connect(
                     lambda _i: (_GO.channel_kind(self.cm_color_combo.currentData()) == "fluor"
                                 and self.statusBar().showMessage(_GO.FLUOR_NOTE, 9000)))
-                # v9.9.7.1: which pixels are the bands when a color is shown (as in Multi-Image
+                # v9.9.8: which pixels are the bands when a color is shown (as in Multi-Image
                 # Overlay): Auto follows the image's own polarity and its Invert
                 self.cm_bands_combo = QComboBox()
                 for _k, _lab in (("auto", "Bands: Auto"), ("dark", "Dark bands"), ("light", "Light bands")):
@@ -41487,7 +41487,7 @@ if __name__ == "__main__":
                         old = {}
                     if old.get('color') == key and old.get('color_gain') is not None:
                         d['color_gain'] = old['color_gain']
-                    # v9.9.7.1: the Bands choice. Auto: the bands as the image looks when its
+                    # v9.9.8: the Bands choice. Auto: the bands as the image looks when its
                     # color is chosen are remembered ('auto_bands'), so a later Invert shows
                     # (the colored picture turns negative, as in Multi-Image Overlay) instead
                     # of being undone by deciding the bands again
@@ -41787,7 +41787,7 @@ if __name__ == "__main__":
                     if key == 'original':
                         adjusted_image = plain
                     else:
-                        # v9.9.7.1: the image's Bands choice (Auto: its own polarity and
+                        # v9.9.8: the image's Bands choice (Auto: its own polarity and
                         # Invert) and brightness, as for the main image; they used to be
                         # left out here, so a placed image's colors were re-guessed from the
                         # adjusted picture and Dark / Light bands from Multi-Image Overlay
@@ -41926,7 +41926,7 @@ if __name__ == "__main__":
 
             def _display_color_bands(self, source_image, is_inverted, cm):
                 """'dark' / 'light' / None: the bands of a colored image as shown -- its Bands
-                choice (Channel Mixer, v9.9.7.1), or Auto: the picture's own polarity, then its
+                choice (Channel Mixer, v9.9.8), or Auto: the picture's own polarity, then its
                 Invert. The shown picture is not re-guessed (after Levels / Optimize Levels its
                 statistics can point the wrong way, and Invert must keep its meaning). None
                 when the picture's polarity is undecided (then decided from the picture)."""
@@ -49612,7 +49612,7 @@ if __name__ == "__main__":
                                 m_inv = bool((getattr(self, 'image1_adjustments', None) or {}).get('is_inverted', False))
                             if m is not None and not m.isNull():
                                 mp = self._image_band_polarity(m).get('polarity')
-                                # v9.9.7.1: a colored picture on a light background (stained
+                                # v9.9.8: a colored picture on a light background (stained
                                 # gel, colorimetric blot) has dark bands; only such pictures
                                 # are exempt from the light-band rule, so an image added to one
                                 # is inverted like any other light-band image
@@ -49663,7 +49663,7 @@ if __name__ == "__main__":
                 if user is not None:
                     return bool(user)
                 try:
-                    # v9.9.7.1: several images on the canvas: from each image's own polarity
+                    # v9.9.8: several images on the canvas: from each image's own polarity
                     # and Invert (the composite's grey statistics mislead, see
                     # _composite_shown_polarity)
                     if self._overlay_layers_live():
@@ -56636,7 +56636,7 @@ if __name__ == "__main__":
                 canvas outline, so the corners the turn opened stay transparent."""
                 if img is None or img.isNull():
                     return img
-                # v9.9.7.1: images all in fluorescence colors sit on black (as in
+                # v9.9.8: images all in fluorescence colors sit on black (as in
                 # Multi-Image Overlay), so the gaps between them are black, not white
                 g = 0.0 if self._composite_gaps_black() else 1.0
                 if self._composite_keeps_transparency():

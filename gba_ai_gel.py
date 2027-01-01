@@ -1831,7 +1831,7 @@ def band_polarity(gray, max_val=None):
     res = {"polarity": pol, "confidence": round(float(conf), 2),
            "background_level": round(bg, 3), "reason": why}
     if pol == "light_bands":
-        # v9.9.7.1: a bright gel / membrane photographed on a dark surround (a colorimetric
+        # v9.9.8: a bright gel / membrane photographed on a dark surround (a colorimetric
         # blot on the imager tray, the black area outside it) reads 'light' as a whole: the
         # surround is the most common level and the bright membrane stands out. Its bands
         # are judged inside the membrane itself.

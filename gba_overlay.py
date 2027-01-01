@@ -236,7 +236,7 @@ def bands_are_light(gray01, alpha=None):
     if alpha is not None:
         a = np.asarray(alpha) > 0.5
         v = g[a]
-        # v9.9.7.1: keep the picture 2-D when its visible part is (nearly) a full rectangle, so
+        # v9.9.8: keep the picture 2-D when its visible part is (nearly) a full rectangle, so
         # the polarity rule can see a bright membrane on a dark surround (as on open)
         ys, xs = np.nonzero(a) if v.size else (np.array([]), np.array([]))
         if ys.size and a.ndim == 2:
@@ -268,7 +268,7 @@ def flatten_background(s, frac=0.06):
     ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
     op = cv2.morphologyEx(sm, cv2.MORPH_OPEN, ker, borderType=cv2.BORDER_REPLICATE)
     bg = cv2.GaussianBlur(op, (0, 0), r / 2.0)
-    # v9.9.7.1: beside a large sharp step (a bright membrane on a black tray) smoothing
+    # v9.9.8: beside a large sharp step (a bright membrane on a black tray) smoothing
     # pulls the background far below the opening, which left a glowing rim around it.
     # Only there (the gap is a large part of the picture's range) the background is
     # raised to the opening; elsewhere the smooth background is used as before
